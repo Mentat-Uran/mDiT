@@ -877,14 +877,14 @@ async fn handle_generate(
             None => {
                 return json_error(
                     StatusCode::CONFLICT,
-                    "当前未加载任何 Recipe，请先在界面中选择并加载模型。",
+                    "No recipe is currently loaded. Select and load a recipe first.",
                 );
             }
             Some(ref s) if s.recipe_id != params.recipe => {
                 return json_error(
                     StatusCode::CONFLICT,
                     format!(
-                        "当前已加载 '{}'，与请求绑定的 '{}' 不一致，请先切换 Recipe。",
+                        "Loaded recipe '{}' does not match requested recipe '{}'. Switch recipe first.",
                         s.recipe_id, params.recipe
                     ),
                 );
