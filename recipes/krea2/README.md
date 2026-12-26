@@ -118,14 +118,12 @@ curl -s http://127.0.0.1:8080/v1/generate \
       "height": 1088,
       "steps": 8,
       "seed": 42
-    },
-    "stream": false
+    }
   }'
 
 # I2I (HTTP requires data:image/... base64 URL or output:<filename>)
-curl -N http://127.0.0.1:8080/v1/generate \
+curl -s http://127.0.0.1:8080/v1/generate \
   -H "content-type: application/json" \
-  -H "accept: text/event-stream" \
   -d '{
     "recipe": "krea2/i2i",
     "save_name": "auto",

@@ -51,7 +51,7 @@ cargo build --release
 ./recipes/flux3_klein/download.sh
 ./recipes/moss_image/download.sh --with-edit-lora
 
-# 3. Launch HTTP/SSE server + embedded Web UI (switch T2I / I2I recipes live in the browser)
+# 3. Launch HTTP + WebSocket server + embedded Web UI (switch T2I / I2I recipes live in the browser)
 ./target/release/mdit serve --open
 
 # 4. Or run one-shot CLI generation directly

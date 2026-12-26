@@ -1,6 +1,6 @@
-# Rust 运行时、HTTP/SSE 服务与 Schema 驱动前端设计
+# Rust 运行时、HTTP/WebSocket 服务与 Schema 驱动前端设计
 
-本文描述 `src/`（Rust CLI、`cxx` FFI、Recipe 注册表、Axum HTTP/SSE 服务、元数据模块）与 `web/`（嵌入式前端）的架构设计。
+本文描述 `src/`（Rust CLI、`cxx` FFI、Recipe 注册表、Axum HTTP/WebSocket 服务、元数据模块）与 `web/`（嵌入式前端与 `web/src/client/` 交互层）的架构设计。
 
 ---
 
@@ -51,7 +51,7 @@ C++ 侧通过 `cxx::UniquePtr<...>` 管理 Recipe 生命周期（Drop 时同步�
 
 1. **触发源**（任一事件都会将当前任务的 `Arc<AtomicBool>` 置为 `true`）：
    - 客户端调用 `POST /v1/generate/{request_id}/cancel` 或 `POST /v1/cancel_all`；
-   - 客户端断开 SSE 连接（`Drop` guard 触发取消）；
+   - 客户端断开 WebSocket 连接（`ConnJobsGuard` `Drop` 触发取消）；
    - 发起 `POST /v1/recipes/load`（切换模型/Recipe）或 `POST /v1/recipes/unload`；
    - 进程收到 `SIGINT`（`Ctrl+C`）。
 2. **C++/CUDA 安全中断点**：
@@ -61,20 +61,21 @@ C++ 侧通过 `cxx::UniquePtr<...>` 管理 Recipe 生命周期（Drop 时同步�
 
 ---
 
-## 5. Axum HTTP/SSE 服务、安全与元数据（`src/server.rs`, `src/request.rs`, `src/image_meta.rs`）
+## 5. Axum HTTP/WebSocket 服务、安全与元数据（`src/server.rs`, `src/request.rs`, `src/image_meta.rs`）
 
 ### 5.1 API 路由
 | 方法与路径 | 说明 |
 | --- | --- |
 | `GET /` | 嵌入式 React Studio SPA（`rust-embed`） |
+| `GET /v1/ws` | 长连接 WebSocket 交互信道（64 MiB 帧上限）：支持 `ping`/`pong` 心跳与 RTT、`server_info`/`outputs_changed` 广播同步、Recipe 加载/卸载、模型扫描、产物管理、协作取消与流式 `generate_event`（`accepted` → `queued` → `started` → `progress` → `result` / `cancelled` / `error` 完整错误链） |
 | `GET /health`、`GET /v1/recipe`、`GET /v1/models` | 当前服务状态、已加载 Recipe 信息、活跃管线拓扑与队列状态 |
 | `GET /v1/recipes` | 所有已编译 Recipe 的完整 descriptor（含 `model_schema` 与 `request_schema`） |
 | `GET /v1/models/scan` | 按目录分类扫描本地 `--models-dir` 下的 `.safetensors` 文件 |
 | `POST /v1/recipes/load` | 取消在途任务 → 释放旧显存 → 动态加载指定 Recipe 与模型 |
 | `POST /v1/recipes/unload` | 取消在途任务并释放全部 GPU 显存 |
-| `POST /v1/generate` | 执行推理；`stream: true` 推送 SSE 事件：`accepted` → `queued`（可选）→ `started` → `progress` → `result` / `cancelled` / `error`（每 15s 发送 keepalive）；`stream: false` 返回 JSON |
+| `POST /v1/generate` | 同步 JSON 推理接口（供 CLI / `curl` 脚本调用；流式进度统一走 `/v1/ws`） |
 | `POST /v1/generate/{request_id}/cancel`、`POST /v1/cancel_all` | 协作取消指定或全部排队/运行中任务 |
-| `GET /v1/outputs`、`GET /v1/outputs/{filename}[?download=1]`、`DELETE /v1/outputs/{filename}` | 历史产物画廊列表、下载、删除及 `.meta.json` 读取 |
+| `GET /v1/outputs`、`GET /v1/outputs/{filename}[?download=1]`、`DELETE /v1/outputs/{filename}` | 历史产物画廊列表、二进制图像展示/下载、删除及 `.meta.json` 读取 |
 
 ### 5.2 路径安全 Containment
 - `resolve_model_path`（`src/request.rs`）与 `safe_output_path`（`src/server.rs`）严格校验所有用户输入的模型路径、输出文件名与静态路由：拒绝 `..`、绝对路径逃逸（除非显式启用 CLI 绝对路径模式）与目录穿越，且已通过专门的 Rust 单元测试覆盖。
@@ -88,9 +89,10 @@ C++ 侧通过 `cxx::UniquePtr<...>` 管理 Recipe 生命周期（Drop 时同步�
 
 ## 6. 嵌入式 Web Studio（`web/`）
 
-基于 React + TypeScript + Sass 构建，通过 `rust-embed` 直接打入单一可执行文件，核心组件全部 Schema 驱动：
+基于 React + TypeScript + Sass 模块化构建，通过 `rust-embed` 直接打入单一可执行文件，并划分清晰的前后端交互层边界：
 
-- `RecipeConfigModal.tsx`：基于 `model_schema` 渲染模型与 LoRA 选择器，支持目录扫描与动态切换/卸载 Recipe。
-- `ParamPanel.tsx` & `requestValidation.ts`：完全依据当前 Recipe 的 `request_schema` 渲染控件并校验页面拖放的 Request JSON。
-- `WorkflowPreview.tsx`：基于后端 `pipeline_spec` 实时绘制静态管线拓扑，并在 SSE `progress` 阶段高亮当前活跃阶段。
-- `OutputStage.tsx` & `Lightbox.tsx`：实时预览生成结果、步进进度、取消按钮，支持放大查看、元数据抽屉、一键复制/另存为/删除。
+- `web/src/client/`（纯 TypeScript 交互层，零 React/DOM/i18n 依赖）：`MditWsTransport`（`/v1/ws` 长连接、心跳与断线重连、RPC 复用与流式事件派发）、`MditClient`（统一后端接口与图像二进制拉取）、`types.ts`（协议契约）与 `validation.ts`（纯 Schema 校验）。
+- `RecipeConfigModal.tsx`：双栏统一选择与加载弹窗，按 `family` 自动分组，基于 `model_schema` 动态渲染权重与 LoRA 槽位。
+- `ComposerPanel.tsx` & `requestValidation.ts`：完全依据当前 Recipe 的 `request_schema` 渲染控件并本地化展示校验结果与后端错误链。
+- `WorkflowDrawer.tsx`：基于后端 `pipeline_spec` 实时绘制静态管线拓扑，并在 `progress` 阶段高亮当前活跃阶段。
+- `CanvasStage.tsx`、`GalleryStrip.tsx` & `Lightbox.tsx`：画布优先工作区、历史胶片条与共享元素缩放检视器，支持内嵌元数据查看与一键复制/另存为/删除。

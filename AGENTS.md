@@ -8,12 +8,13 @@ Guidelines for agents working on this repository.
 - **Delete obsolete code aggressively**: Remove dead paths, unused flags, legacy compatibility layers, and stale build artifacts instead of maintaining parallel implementations.
 - **Respect layer boundaries**:
   - `csrc/`: Performance-critical CUDA kernels, model components, and static recipes. No HTTP, UI, or application state.
-  - `src/`: Rust CLI, HTTP/SSE serving, recipe registry, and `cxx` bindings. Always use `cxx` for Rust↔C++ FFI; never hand-write raw C ABI glue.
-  - `web/`: Schema-driven frontend. Never hardcode individual recipe request structs or field lists in shared server or frontend code; drive forms and validation from recipe-declared schemas.
+  - `src/`: Rust CLI, HTTP/WebSocket serving, recipe registry, and `cxx` bindings. Always use `cxx` for Rust↔C++ FFI; never hand-write raw C ABI glue.
+  - `web/src/client/`: Pure TypeScript backend interaction layer (WebSocket `/v1/ws`, wire DTOs, heartbeat, streaming generation, schema validation). No React, DOM, `localStorage`, or UI i18n imports.
+  - `web/`: Schema-driven frontend. Never hardcode individual recipe request structs or field lists in shared server or frontend code; drive forms and validation from recipe-declared schemas. All backend network calls must go through `web/src/client/`.
 - **Single-binary & offline runtime**: Do not add unnecessary dependencies or outbound network calls in the runtime binary. Build-time cached asset downloads are acceptable when explicitly configured and cleanly cached across incremental builds.
 - **Safety & lifecycle**:
   - Validate and contain all user-supplied paths (model paths, output filenames, static routes) against directory traversal.
-  - Support cooperative cancellation across long-running GPU loops so in-flight cancel, recipe switching, SSE disconnect, and `SIGINT` unwind cleanly and release VRAM without corrupting CUDA state.
+  - Support cooperative cancellation across long-running GPU loops so in-flight cancel, recipe switching, WebSocket disconnect, and `SIGINT` unwind cleanly and release VRAM without corrupting CUDA state.
 - **Clean git hygiene**: Keep generated artifacts, caches, model weights, profiles, and media outputs out of version control. Make focused, logical commits.
 
 ## Profiling & Optimization Rules
@@ -33,5 +34,5 @@ Guidelines for agents working on this repository.
 ## Verification
 
 - Always verify a clean release build (including default multi-arch `sm86,sm89,sm120` compilation when touching shared CUDA/model headers) and check `cuobjdump --dump-resource-usage` (`STACK:0` / `LOCAL:0`) on modified hot kernels.
-- Exercise end-to-end paths affected by your change (CLI, API/SSE streaming, dynamic recipe load/unload, cancellation, and error handling).
+- Exercise end-to-end paths affected by your change (CLI, HTTP/WebSocket streaming, dynamic recipe load/unload, cancellation, and error handling).
 - Terminate any temporary background server or test process before finishing so GPU VRAM is released.

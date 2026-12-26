@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | **总览** | [README.md](./README.md)（本文） | 三层静态架构、真实目录布局、单二进制构建链路与扩展指南 |
 | **核心模块** | [cuda-backend.md](./cuda-backend.md) | SM120 / SM89 / SM86 编译期分派与统一精度策略、NVFP4 (`W4A4`/`W4A8-FP8`/`W4A8-INT8`) 与 FP8 (`W8A8`/`W8A16`) GEMM、FP8 FA2 / 融合 RoPE INT8 SageAttention、融合 DiT/VAE 编解码算子与 ComfyUI 权重 I/O |
-| **核心模块** | [runtime-serving.md](./runtime-serving.md) | `cxx` FFI 边界、动态 Recipe 注册表、安全图像输入加载、显存驻留策略、协作式 GPU 取消、Axum HTTP/SSE 服务、内嵌元数据与 Schema 驱动前端 |
+| **核心模块** | [runtime-serving.md](./runtime-serving.md) | `cxx` FFI 边界、动态 Recipe 注册表、安全图像输入加载、显存驻留策略、协作式 GPU 取消、Axum HTTP + WebSocket (`/v1/ws`) 服务、内嵌元数据与 Schema 驱动前端 |
 | **工作流** | [workflows/krea2-t2i.md](./workflows/krea2-t2i.md) | `krea2/t2i`：Qwen3-VL-4B (12-tap) + Krea 2 DiT + Wan2.1 2D VAE（SM120 / SM86 原生 4K 与 FHD 实测） |
 | **工作流** | [workflows/krea2-i2i.md](./workflows/krea2-i2i.md) | `krea2/i2i`：Wan2.1 2D VAE 编解码 + Krea 2 SDEdit / `index_timestep_zero` 参考模式与 SM86 实测优化 |
 | **工作流** | [workflows/flux3-klein-t2i.md](./workflows/flux3-klein-t2i.md) | `flux3_klein/t2i`：Qwen3-VL-4B (8-tap right-pad) + FLUX.3 Klein DiT (SM120 Hybrid W4A4/W4A8 · SM89 W4A8-FP8 · SM86 W4A8-INT8 + 原生 BF16) + FLUX.2 512ch VAE（SM120 / SM86 实测与精度消融） |
@@ -32,7 +32,7 @@ flowchart TD
 
     subgraph RS["src/ — Rust 运行时、CLI 与服务层"]
         CLI["CLI (info / export / generate / serve / bench-gemm)"]
-        SRV["Axum HTTP + SSE Server\n(路径校验 / 协作取消 / PNG+JPEG 元数据)"]
+        SRV["Axum HTTP + WebSocket Server\n(路径校验 / 心跳与重连 / 协作取消 / PNG+JPEG 元数据)"]
         REG["Dynamic Recipe Registry\n(model_schema / request_schema / pipeline_spec)"]
         FFI["cxx Bridges (src/ffi/*.rs)\n零手写 C ABI"]
     end
@@ -43,7 +43,7 @@ flowchart TD
         OPS["Layer 1: 编译期架构分派 CUDA 算子库\ncsrc/mdit/cuda/{arch/sm120,arch/sm89,arch/sm86,dit_ops,vae_ops,attention,nvfp4_linear,int8_convrot,qwen35_ops}"]
     end
 
-    SPA <-->|"/v1/* HTTP + SSE"| SRV
+    SPA <-->|"/v1/ws WebSocket + /v1/outputs"| SRV
     CLI --> REG
     SRV --> REG
     REG --> FFI
@@ -133,7 +133,7 @@ mdit/
 │       └── moss_image/                # {t2i,i2i}.{hpp,cpp} + bridge.{hpp,cpp}
 ├── src/
 │   ├── main.rs                        # CLI 入口（info / export / generate / serve / bench-gemm）
-│   ├── server.rs                      # Axum HTTP/SSE 服务、64MB I2I 请求体、队列调度、协作取消、路径安全
+│   ├── server.rs                      # Axum HTTP + WebSocket (/v1/ws) 服务、64MB I2I 帧限制、队列调度、协作取消、路径安全
 │   ├── request.rs                     # Request JSON 解析、models/ 扫描与路径收敛校验
 │   ├── image_input.rs                 # 安全图像输入解码（data URL / output:<filename> / CLI 路径）与 Lanczos3 缩放
 │   ├── image_meta.rs                  # PNG tEXt/iTXt 与 JPEG COM/EXIF 元数据读写
@@ -161,9 +161,9 @@ mdit/
 
 ## 5. 新增 Recipe 接入规范
 
-新增一个模型族或工作流时，按以下 4 步接入即可自动获得 CLI、HTTP/SSE、Web UI 与协作取消支持：
+新增一个模型族或工作流时，按以下 4 步接入即可自动获得 CLI、HTTP/WebSocket、Web UI 与协作取消支持：
 
 1. 在 `csrc/mdit/models/` 复用或新增单模型组件；通用算子沉淀到 `csrc/mdit/cuda/`。
 2. 在 `csrc/mdit-recipes/<family>/` 实现静态 Recipe（支持 `ResidencyMode`、`ProgressCallback`、`CancelCheck`）与 `cxx` 桥接 `*_bridge.{hpp,cpp}`。
 3. 在 `src/ffi/` 添加 `cxx::bridge` 模块，在 `src/recipes/<family>/` 实现 `RegisteredRecipe` / `LoadedRecipe`（声明 `model_schema`、`request_schema`、`pipeline_spec`），并在 `src/recipes/mod.rs`、`build.rs`、`csrc/CMakeLists.txt` 中接入静态库与桥接。
-4. 在 `examples/` 提供标准 Request JSON 示例，并补充 Rust schema/validation 单测与端到端 CLI/SSE 验证——**无需修改 `src/server.rs` 或 `web/` 前端代码**。
+4. 在 `examples/` 提供标准 Request JSON 示例，并补充 Rust schema/validation 单测与端到端 CLI/WebSocket 验证——**无需修改 `src/server.rs` 或 `web/` 前端代码**。

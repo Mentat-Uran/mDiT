@@ -2,15 +2,15 @@ use crate::recipes::{is_cancelled_err, GenerateContext, LoadedRecipe, RecipeRegi
 use crate::request::{scan_models_dir, LoadRecipeRequest, MditRequestFile};
 
 use anyhow::{bail, Result};
+use axum::body::Bytes;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
-use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
 use chrono::Local;
-use futures_core::Stream;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::codecs::webp::WebPEncoder;
@@ -20,17 +20,13 @@ use rand::RngCore;
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
-use std::convert::Infallible;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
-use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::{mpsc, Mutex as AsyncMutex, Notify};
-use tokio_stream::wrappers::UnboundedReceiverStream;
+use tokio::sync::{broadcast, mpsc, Mutex as AsyncMutex, Notify};
 use tower_http::cors::{Any, CorsLayer};
 
 #[derive(RustEmbed)]
@@ -135,8 +131,6 @@ pub struct GenerateApiBody {
     /// Opaque recipe-specific request parameters validated and consumed by the bound recipe.
     pub params: Value,
     #[serde(default = "default_true")]
-    pub stream: bool,
-    #[serde(default = "default_true")]
     pub return_base64: bool,
     #[serde(default)]
     pub save_name: Option<String>,
@@ -144,6 +138,10 @@ pub struct GenerateApiBody {
 
 fn default_true() -> bool {
     true
+}
+
+fn format_err_chain(err: &anyhow::Error) -> String {
+    format!("{err:#}")
 }
 
 impl GenerateApiBody {
@@ -188,6 +186,8 @@ pub struct ServerState {
     snapshot: RwLock<Option<LoadedSnapshot>>,
     loading_recipe: RwLock<Option<String>>,
     jobs: StdMutex<HashMap<String, JobEntry>>,
+    ws_broadcast: broadcast::Sender<String>,
+    shutdown_notify: Notify,
     shutting_down: AtomicBool,
 }
 
@@ -206,6 +206,7 @@ impl ServerState {
             None => None,
         };
         let models_dir = models_dir.canonicalize().unwrap_or(models_dir);
+        let (ws_broadcast, _) = broadcast::channel(64);
         Ok(Self {
             registry: Arc::new(registry),
             device_id,
@@ -215,7 +216,30 @@ impl ServerState {
             snapshot: RwLock::new(None),
             loading_recipe: RwLock::new(None),
             jobs: StdMutex::new(HashMap::new()),
+            ws_broadcast,
+            shutdown_notify: Notify::new(),
             shutting_down: AtomicBool::new(false),
+        })
+    }
+
+    fn broadcast_ws(&self, msg_type: &str, data: Value) {
+        let payload = json!({ "type": msg_type, "data": data }).to_string();
+        let _ = self.ws_broadcast.send(payload);
+    }
+
+    pub fn broadcast_server_info(&self) {
+        self.broadcast_ws("server_info", self.info_json());
+    }
+
+    pub fn broadcast_outputs_changed(&self) {
+        self.broadcast_ws("outputs_changed", self.outputs_json());
+    }
+
+    pub fn outputs_json(&self) -> Value {
+        let out_dir = self.output_dir.as_ref().map(|d| d.display().to_string());
+        json!({
+            "output_dir": out_dir,
+            "items": self.list_outputs(),
         })
     }
 
@@ -290,15 +314,19 @@ impl ServerState {
         if let Ok(mut lr) = self.loading_recipe.write() {
             *lr = Some(req.recipe.clone());
         }
-        struct LoadingGuard<'a>(&'a RwLock<Option<String>>);
+        self.broadcast_server_info();
+        struct LoadingGuard<'a> {
+            state: &'a ServerState,
+        }
         impl Drop for LoadingGuard<'_> {
             fn drop(&mut self) {
-                if let Ok(mut lr) = self.0.write() {
+                if let Ok(mut lr) = self.state.loading_recipe.write() {
                     *lr = None;
                 }
+                self.state.broadcast_server_info();
             }
         }
-        let _loading_guard = LoadingGuard(&self.loading_recipe);
+        let _loading_guard = LoadingGuard { state: self };
 
         let mut slot = self.gpu_slot.lock().await;
         if self.shutting_down.load(Ordering::SeqCst) {
@@ -365,7 +393,9 @@ impl ServerState {
             *s = None;
         }
         drop(slot);
-        self.info_json()
+        let info = self.info_json();
+        self.broadcast_ws("server_info", info.clone());
+        info
     }
 
     pub fn info_json(&self) -> Value {
@@ -522,7 +552,9 @@ impl ServerState {
         if mp.is_file() {
             let _ = fs::remove_file(mp);
         }
-        Ok(json!({ "deleted": true, "filename": file_basename(&dest) }))
+        let res = json!({ "deleted": true, "filename": file_basename(&dest) });
+        self.broadcast_outputs_changed();
+        Ok(res)
     }
 
     async fn execute_generate(
@@ -693,6 +725,7 @@ impl ServerState {
 
             saved_path = Some(dest.display().to_string());
             saved_filename = Some(fname);
+            self.broadcast_outputs_changed();
         }
 
         let mut result = serde_json::Map::new();
@@ -720,34 +753,408 @@ impl ServerState {
     }
 }
 
-/// Automatically cancels the underlying GPU/queued request if the client disconnects
-/// from the SSE stream before completion!
-struct CancelOnDropSseStream {
-    inner: UnboundedReceiverStream<(String, String)>,
-    cancel: Arc<AtomicBool>,
-    notify: Arc<Notify>,
-    completed: Arc<AtomicBool>,
+/// Automatically cancels any in-flight GPU requests initiated on a WebSocket
+/// connection when that connection closes or drops before completion.
+struct ConnJobsGuard {
+    state: Arc<ServerState>,
+    jobs: Arc<StdMutex<HashSet<String>>>,
 }
 
-impl Stream for CancelOnDropSseStream {
-    type Item = std::result::Result<Event, Infallible>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        match Pin::new(&mut self.inner).poll_next(cx) {
-            Poll::Ready(Some((ev_name, data))) => {
-                Poll::Ready(Some(Ok(Event::default().event(ev_name).data(data))))
-            }
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Pending => Poll::Pending,
+impl Drop for ConnJobsGuard {
+    fn drop(&mut self) {
+        let ids: Vec<String> = self
+            .jobs
+            .lock()
+            .map(|mut set| set.drain().collect())
+            .unwrap_or_default();
+        for id in ids {
+            self.state.cancel_job(&id);
         }
     }
 }
 
-impl Drop for CancelOnDropSseStream {
-    fn drop(&mut self) {
-        if !self.completed.load(Ordering::SeqCst) {
-            self.cancel.store(true, Ordering::SeqCst);
-            self.notify.notify_waiters();
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum WsClientMessage {
+    Ping {
+        #[serde(default)]
+        ts: Option<u64>,
+    },
+    GetState {
+        #[serde(default)]
+        id: Option<String>,
+    },
+    ScanModels {
+        #[serde(default)]
+        id: Option<String>,
+    },
+    ListOutputs {
+        #[serde(default)]
+        id: Option<String>,
+    },
+    DeleteOutput {
+        #[serde(default)]
+        id: Option<String>,
+        filename: String,
+    },
+    LoadRecipe {
+        #[serde(default)]
+        id: Option<String>,
+        payload: LoadRecipeRequest,
+    },
+    UnloadRecipe {
+        #[serde(default)]
+        id: Option<String>,
+    },
+    Generate {
+        #[serde(default)]
+        id: Option<String>,
+        recipe: String,
+        params: Value,
+        #[serde(default)]
+        save_name: Option<String>,
+        #[serde(default)]
+        return_base64: bool,
+    },
+    Cancel {
+        #[serde(default)]
+        id: Option<String>,
+        request_id: String,
+    },
+    CancelAll {
+        #[serde(default)]
+        id: Option<String>,
+    },
+}
+
+fn ws_response_ok(id: Option<String>, data: Value) -> String {
+    json!({
+        "type": "response",
+        "id": id,
+        "ok": true,
+        "data": data,
+    })
+    .to_string()
+}
+
+fn ws_response_err(id: Option<String>, error: impl Into<String>) -> String {
+    json!({
+        "type": "response",
+        "id": id,
+        "ok": false,
+        "error": error.into(),
+    })
+    .to_string()
+}
+
+fn ws_generate_event(id: Option<&str>, event: &str, data: Value) -> String {
+    json!({
+        "type": "generate_event",
+        "id": id,
+        "event": event,
+        "data": data,
+    })
+    .to_string()
+}
+
+async fn handle_ws(
+    State(st): State<Arc<ServerState>>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    ws.max_message_size(64 * 1024 * 1024)
+        .max_frame_size(64 * 1024 * 1024)
+        .on_upgrade(move |socket| handle_ws_connection(socket, st))
+}
+
+async fn handle_ws_connection(mut socket: WebSocket, st: Arc<ServerState>) {
+    let conn_jobs = Arc::new(StdMutex::new(HashSet::<String>::new()));
+    let _jobs_guard = ConnJobsGuard {
+        state: Arc::clone(&st),
+        jobs: Arc::clone(&conn_jobs),
+    };
+
+    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    let mut bcast_rx = st.ws_broadcast.subscribe();
+    let mut ping_interval = tokio::time::interval(Duration::from_secs(20));
+    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Skip immediate first tick.
+    ping_interval.tick().await;
+
+    // Push initial state snapshot immediately on connect.
+    let initial = json!({ "type": "server_info", "data": st.info_json() }).to_string();
+    if socket.send(Message::Text(initial.into())).await.is_err() {
+        return;
+    }
+
+    loop {
+        tokio::select! {
+            _ = st.shutdown_notify.notified() => {
+                let _ = socket.send(Message::Close(None)).await;
+                break;
+            }
+            Some(out) = rx.recv() => {
+                if socket.send(Message::Text(out.into())).await.is_err() {
+                    break;
+                }
+            }
+            bcast = bcast_rx.recv() => {
+                match bcast {
+                    Ok(msg) => {
+                        if socket.send(Message::Text(msg.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let refresh = json!({ "type": "server_info", "data": st.info_json() }).to_string();
+                        if socket.send(Message::Text(refresh.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            _ = ping_interval.tick() => {
+                if socket.send(Message::Ping(Bytes::new())).await.is_err() {
+                    break;
+                }
+            }
+            incoming = socket.recv() => {
+                let Some(frame) = incoming else {
+                    break;
+                };
+                let msg = match frame {
+                    Ok(m) => m,
+                    Err(_) => break,
+                };
+                match msg {
+                    Message::Text(text) => {
+                        handle_ws_text_message(text.as_str(), &st, &tx, &conn_jobs);
+                    }
+                    Message::Ping(payload) => {
+                        if socket.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Message::Pong(_) | Message::Binary(_) => {}
+                    Message::Close(_) => break,
+                }
+            }
+        }
+    }
+}
+
+fn handle_ws_text_message(
+    raw: &str,
+    st: &Arc<ServerState>,
+    tx: &mpsc::UnboundedSender<String>,
+    conn_jobs: &Arc<StdMutex<HashSet<String>>>,
+) {
+    let parsed: WsClientMessage = match serde_json::from_str(raw) {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = tx.send(ws_response_err(None, format!("Invalid WebSocket message: {e}")));
+            return;
+        }
+    };
+
+    match parsed {
+        WsClientMessage::Ping { ts } => {
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let _ = tx.send(
+                json!({
+                    "type": "pong",
+                    "ts": ts,
+                    "server_time_ms": now_ms,
+                })
+                .to_string(),
+            );
+        }
+        WsClientMessage::GetState { id } => {
+            let _ = tx.send(ws_response_ok(id, st.info_json()));
+        }
+        WsClientMessage::ScanModels { id } => {
+            let st_c = Arc::clone(st);
+            let tx_c = tx.clone();
+            tokio::spawn(async move {
+                let models_dir = st_c.models_dir.clone();
+                let res = tokio::task::spawn_blocking(move || scan_models_dir(&models_dir)).await;
+                match res {
+                    Ok(scanned) => {
+                        let val = serde_json::to_value(scanned).unwrap_or_else(|_| json!({}));
+                        let _ = tx_c.send(ws_response_ok(id, val));
+                    }
+                    Err(e) => {
+                        let _ = tx_c.send(ws_response_err(id, format!("Model scan failed: {e}")));
+                    }
+                }
+            });
+        }
+        WsClientMessage::ListOutputs { id } => {
+            let st_c = Arc::clone(st);
+            let tx_c = tx.clone();
+            tokio::spawn(async move {
+                let res = tokio::task::spawn_blocking(move || st_c.outputs_json()).await;
+                match res {
+                    Ok(val) => {
+                        let _ = tx_c.send(ws_response_ok(id, val));
+                    }
+                    Err(e) => {
+                        let _ = tx_c.send(ws_response_err(id, format!("List outputs failed: {e}")));
+                    }
+                }
+            });
+        }
+        WsClientMessage::DeleteOutput { id, filename } => match st.delete_output(&filename) {
+            Ok(val) => {
+                let _ = tx.send(ws_response_ok(id, val));
+            }
+            Err((_, msg)) => {
+                let _ = tx.send(ws_response_err(id, msg));
+            }
+        },
+        WsClientMessage::LoadRecipe { id, payload } => {
+            let st_c = Arc::clone(st);
+            let tx_c = tx.clone();
+            tokio::spawn(async move {
+                match st_c.load_recipe(payload, false).await {
+                    Ok(info) => {
+                        let _ = tx_c.send(ws_response_ok(id, info));
+                    }
+                    Err(e) => {
+                        let _ = tx_c.send(ws_response_err(id, format_err_chain(&e)));
+                    }
+                }
+            });
+        }
+        WsClientMessage::UnloadRecipe { id } => {
+            let st_c = Arc::clone(st);
+            let tx_c = tx.clone();
+            tokio::spawn(async move {
+                let info = st_c.unload_recipe().await;
+                let _ = tx_c.send(ws_response_ok(id, info));
+            });
+        }
+        WsClientMessage::Cancel { id, request_id } => {
+            let found = st.cancel_job(&request_id);
+            let _ = tx.send(ws_response_ok(
+                id,
+                json!({ "request_id": request_id, "cancelled": found }),
+            ));
+        }
+        WsClientMessage::CancelAll { id } => {
+            let count = st.cancel_all("WS cancel_all");
+            let _ = tx.send(ws_response_ok(id, json!({ "cancelled_count": count })));
+        }
+        WsClientMessage::Generate {
+            id,
+            recipe,
+            params,
+            save_name,
+            return_base64,
+        } => {
+            let body = GenerateApiBody {
+                recipe,
+                params,
+                return_base64,
+                save_name: save_name.or_else(|| Some("auto".to_string())),
+            };
+            if let Err(msg) = body.validate_envelope() {
+                let _ = tx.send(ws_generate_event(
+                    id.as_deref(),
+                    "error",
+                    json!({ "error": msg }),
+                ));
+                return;
+            }
+            if st.shutting_down.load(Ordering::SeqCst) {
+                let _ = tx.send(ws_generate_event(
+                    id.as_deref(),
+                    "error",
+                    json!({ "error": "Server is shutting down." }),
+                ));
+                return;
+            }
+
+            {
+                let snap = st.snapshot.read().ok().and_then(|g| g.clone());
+                match snap {
+                    None => {
+                        let _ = tx.send(ws_generate_event(
+                            id.as_deref(),
+                            "error",
+                            json!({
+                                "error": "No recipe is currently loaded. Select and load a recipe first."
+                            }),
+                        ));
+                        return;
+                    }
+                    Some(ref s) if s.recipe_id != body.recipe => {
+                        let _ = tx.send(ws_generate_event(
+                            id.as_deref(),
+                            "error",
+                            json!({
+                                "error": format!(
+                                    "Loaded recipe '{}' does not match requested recipe '{}'. Switch recipe first.",
+                                    s.recipe_id, body.recipe
+                                )
+                            }),
+                        ));
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+
+            let request_id = format!("{:012x}", rand::rng().next_u64() & 0xFFFF_FFFF_FFFF);
+            let (cancel, notify) = st.register_job(&request_id);
+            if let Ok(mut set) = conn_jobs.lock() {
+                set.insert(request_id.clone());
+            }
+
+            let st_c = Arc::clone(st);
+            let tx_c = tx.clone();
+            let jobs_c = Arc::clone(conn_jobs);
+            let req_id_c = request_id.clone();
+
+            tokio::spawn(async move {
+                let tx_ev = tx_c.clone();
+                let id_ev = id.clone();
+                let emit: Arc<dyn Fn(&str, Value) + Send + Sync> = Arc::new(move |ev_name, payload| {
+                    let _ = tx_ev.send(ws_generate_event(id_ev.as_deref(), ev_name, payload));
+                });
+
+                let outcome = Arc::clone(&st_c)
+                    .execute_generate(req_id_c.clone(), body, cancel, notify, emit)
+                    .await;
+
+                st_c.unregister_job(&req_id_c);
+                if let Ok(mut set) = jobs_c.lock() {
+                    set.remove(&req_id_c);
+                }
+
+                match outcome {
+                    Ok(val) => {
+                        let _ = tx_c.send(ws_generate_event(id.as_deref(), "result", val));
+                    }
+                    Err(e) if is_cancelled_err(&e) => {
+                        let _ = tx_c.send(ws_generate_event(
+                            id.as_deref(),
+                            "cancelled",
+                            json!({ "request_id": req_id_c, "reason": format_err_chain(&e) }),
+                        ));
+                    }
+                    Err(e) => {
+                        let _ = tx_c.send(ws_generate_event(
+                            id.as_deref(),
+                            "error",
+                            json!({ "request_id": req_id_c, "error": format_err_chain(&e) }),
+                        ));
+                    }
+                }
+            });
         }
     }
 }
@@ -789,7 +1196,7 @@ async fn handle_load_recipe(
     };
     match st.load_recipe(req, false).await {
         Ok(info) => (StatusCode::OK, Json(info)).into_response(),
-        Err(e) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, format_err_chain(&e)),
     }
 }
 
@@ -814,12 +1221,7 @@ async fn handle_cancel_all(State(st): State<Arc<ServerState>>) -> Json<Value> {
 }
 
 async fn handle_list_outputs(State(st): State<Arc<ServerState>>) -> Json<Value> {
-    let out_dir = st.output_dir.as_ref().map(|d| d.display().to_string());
-    let items = st.list_outputs();
-    Json(json!({
-        "output_dir": out_dir,
-        "items": items,
-    }))
+    Json(st.outputs_json())
 }
 
 async fn handle_get_output(
@@ -895,74 +1297,19 @@ async fn handle_generate(
 
     let request_id = format!("{:012x}", rand::rng().next_u64() & 0xFFFF_FFFF_FFFF);
     let (cancel, notify) = st.register_job(&request_id);
-
-    if !params.stream {
-        let noop: Arc<dyn Fn(&str, Value) + Send + Sync> = Arc::new(|_, _| {});
-        let res = Arc::clone(&st)
-            .execute_generate(request_id.clone(), params, cancel, notify, noop)
-            .await;
-        st.unregister_job(&request_id);
-        return match res {
-            Ok(val) => (StatusCode::OK, Json(val)).into_response(),
-            Err(e) if is_cancelled_err(&e) => {
-                json_error(StatusCode::from_u16(499).unwrap_or(StatusCode::CONFLICT), e.to_string())
-            }
-            Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-        };
+    let noop: Arc<dyn Fn(&str, Value) + Send + Sync> = Arc::new(|_, _| {});
+    let res = Arc::clone(&st)
+        .execute_generate(request_id.clone(), params, cancel, notify, noop)
+        .await;
+    st.unregister_job(&request_id);
+    match res {
+        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+        Err(e) if is_cancelled_err(&e) => json_error(
+            StatusCode::from_u16(499).unwrap_or(StatusCode::CONFLICT),
+            format_err_chain(&e),
+        ),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, format_err_chain(&e)),
     }
-
-    let (tx, rx) = mpsc::unbounded_channel::<(String, String)>();
-    let completed = Arc::new(AtomicBool::new(false));
-    let st_c = Arc::clone(&st);
-    let req_id_c = request_id.clone();
-    let cancel_c = Arc::clone(&cancel);
-    let notify_c = Arc::clone(&notify);
-    let completed_c = Arc::clone(&completed);
-
-    tokio::spawn(async move {
-        let tx_ev = tx.clone();
-        let emit: Arc<dyn Fn(&str, Value) + Send + Sync> = Arc::new(move |ev_name, payload| {
-            let _ = tx_ev.send((ev_name.to_string(), payload.to_string()));
-        });
-        let outcome = Arc::clone(&st_c)
-            .execute_generate(req_id_c.clone(), params, cancel_c, notify_c, emit)
-            .await;
-        st_c.unregister_job(&req_id_c);
-        completed_c.store(true, Ordering::SeqCst);
-
-        match outcome {
-            Ok(val) => {
-                let _ = tx.send(("result".to_string(), val.to_string()));
-            }
-            Err(e) if is_cancelled_err(&e) => {
-                let _ = tx.send((
-                    "cancelled".to_string(),
-                    json!({ "request_id": req_id_c, "reason": e.to_string() }).to_string(),
-                ));
-            }
-            Err(e) => {
-                let _ = tx.send((
-                    "error".to_string(),
-                    json!({ "request_id": req_id_c, "error": e.to_string() }).to_string(),
-                ));
-            }
-        }
-    });
-
-    let stream = CancelOnDropSseStream {
-        inner: UnboundedReceiverStream::new(rx),
-        cancel,
-        notify,
-        completed,
-    };
-
-    Sse::new(stream)
-        .keep_alive(
-            KeepAlive::new()
-                .interval(Duration::from_secs(15))
-                .text("keepalive"),
-        )
-        .into_response()
 }
 
 fn static_content_type(path: &str) -> &'static str {
@@ -1050,6 +1397,7 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
 
     Router::new()
         .route("/health", get(handle_info))
+        .route("/v1/ws", get(handle_ws))
         .route("/v1/recipe", get(handle_info))
         .route("/v1/models", get(handle_info))
         .route("/v1/models/scan", get(handle_scan_models))
@@ -1122,6 +1470,7 @@ pub async fn run_server(
         }
         shutdown_state.shutting_down.store(true, Ordering::SeqCst);
         let n = shutdown_state.cancel_all("SIGINT (Ctrl+C)");
+        shutdown_state.shutdown_notify.notify_waiters();
         println!(
             "\n[mdit-server] SIGINT received (cancelled {n} active request(s)); stopping server..."
         );
@@ -1236,8 +1585,7 @@ mod tests {
                     .uri("/v1/generate")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
-                        json!({"recipe": "krea2/t2i", "params": {"prompt": "hi"}, "stream": false})
-                            .to_string(),
+                        json!({"recipe": "krea2/t2i", "params": {"prompt": "hi"}}).to_string(),
                     ))
                     .unwrap(),
             )
@@ -1322,6 +1670,62 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+
+        let _ = fs::remove_dir_all(&tmp_root);
+    }
+
+    #[tokio::test]
+    async fn ws_text_dispatch_handles_ping_state_scan_and_errors() {
+        let (state, tmp_root) = make_test_state();
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let jobs = Arc::new(StdMutex::new(HashSet::<String>::new()));
+
+        // 1. Ping -> Pong
+        handle_ws_text_message(r#"{"type":"ping","ts":12345}"#, &state, &tx, &jobs);
+        let pong: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+        assert_eq!(pong["type"], "pong");
+        assert_eq!(pong["ts"], 12345);
+        assert!(pong["server_time_ms"].as_u64().unwrap() > 0);
+
+        // 2. GetState -> response with available_recipes
+        handle_ws_text_message(r#"{"type":"get_state","id":"req-1"}"#, &state, &tx, &jobs);
+        let st_msg: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+        assert_eq!(st_msg["type"], "response");
+        assert_eq!(st_msg["id"], "req-1");
+        assert_eq!(st_msg["ok"], true);
+        assert!(!st_msg["data"]["available_recipes"].as_array().unwrap().is_empty());
+
+        // 3. ScanModels -> async response with temp model
+        handle_ws_text_message(r#"{"type":"scan_models","id":"req-2"}"#, &state, &tx, &jobs);
+        let scan_msg: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+        assert_eq!(scan_msg["id"], "req-2");
+        assert_eq!(scan_msg["ok"], true);
+        assert_eq!(
+            scan_msg["data"]["categories"]["diffusion_models"],
+            json!(["diffusion_models/demo.safetensors"])
+        );
+
+        // 4. Generate while unloaded -> generate_event error
+        handle_ws_text_message(
+            r#"{"type":"generate","id":"gen-1","recipe":"krea2/t2i","params":{"prompt":"hi"}}"#,
+            &state,
+            &tx,
+            &jobs,
+        );
+        let gen_err: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+        assert_eq!(gen_err["type"], "generate_event");
+        assert_eq!(gen_err["id"], "gen-1");
+        assert_eq!(gen_err["event"], "error");
+        assert!(gen_err["data"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("No recipe is currently loaded"));
+
+        // 5. Malformed message -> error response
+        handle_ws_text_message("{not-json", &state, &tx, &jobs);
+        let bad: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+        assert_eq!(bad["type"], "response");
+        assert_eq!(bad["ok"], false);
 
         let _ = fs::remove_dir_all(&tmp_root);
     }

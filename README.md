@@ -4,11 +4,11 @@ A single-binary static C++20/CUDA + Rust text-to-image and image-to-image infere
 
 ## Highlights
 
-- **Single Executable**: Compiles into a standalone `mdit` binary bundling static C++/CUDA kernels, all built-in recipes, the Axum HTTP/SSE server, the embedded Web UI, and gzip-compressed Qwen tokenizer assets.
+- **Single Executable**: Compiles into a standalone `mdit` binary bundling static C++/CUDA kernels, all built-in recipes, the Axum HTTP/WebSocket server, the embedded Web UI, and gzip-compressed Qwen tokenizer assets.
 - **Multi-Arch CUDA Backend**: Unified architecture precision policy across SM120 Blackwell (`W4A4` / `W4A8-FP8` hybrid NVFP4 GEMM, `W8A8` FP8 GEMM, FP8→FP16 GQA FA2), SM89 Ada Lovelace (`W4A8-FP8` NVFP4 GEMM, `W8A8` FP8 GEMM, FP8→FP16 GQA FA2), and SM86 Ampere (`W4A8-INT8` `BK=128` zero-SMEM-B NVFP4 GEMM + `W8A16` bit-exact FP8→BF16 GEMM + fused Q/K RoPE `BR=128` direct-INT32 Full-INT8 SageAttention & short-seq BF16→FP32 FA2), plus K-loop fused multi-LoRA, single parameterized static CUDA Graphs, and 2D NHWC Implicit-GEMM tiled VAE encoders & decoders (`Wan2.1 VAE` and `FLUX.2 Full VAE`, BF16/FP16 templated).
 - **Compile-Time GPU Arch Selection**: Default builds bundle all supported GPU architectures (`sm86` + `sm89` + `sm120`) and all static recipes into one multi-arch binary via `cxx` (zero hand-written C ABI); single-arch builds remain selectable via Cargo features (`sm86`, `sm89`, `sm120`).
 - **Dynamic Recipe Registry & Schema-Driven UI**: `mdit serve` starts immediately without preloading weights; each recipe declares its own `model_schema`, `request_schema` (including `image` and multi-reference `image_list` upload/gallery widgets), and `pipeline_spec`, and the Web UI renders controls dynamically, scans local `models/`, embeds PNG/JPEG metadata, and validates drag-and-drop Request JSON files.
-- **Cooperative GPU Cancellation**: Cancelling an active request, disconnecting SSE, switching/unloading a recipe, or sending `SIGINT` (`Ctrl+C`) cleanly interrupts running CUDA loops at the next step/tile boundary and releases VRAM.
+- **Cooperative GPU Cancellation**: Cancelling an active request, disconnecting WebSocket, switching/unloading a recipe, or sending `SIGINT` (`Ctrl+C`) cleanly interrupts running CUDA loops at the next step/tile boundary and releases VRAM.
 
 ## Supported Recipes
 
@@ -90,7 +90,7 @@ REF_IMAGES=output/moss_image_t2i.png ./recipes/moss_image/generate_i2i.sh
 ./target/release/mdit serve --preload-request recipes/flux3_klein/request_t2i.json --residency dit_resident --open
 ```
 
-In the Web UI, open **Model Config** (or drop a Request JSON directly onto the page) to pick models/LoRAs, load or switch recipes, preview the live static pipeline graph, stream per-step SSE progress, cancel in-flight jobs, inspect embedded image metadata, and zoom/copy/save-as/delete generated images.
+In the Web UI, open **Recipes & Models** (or drop a Request JSON directly onto the page) to pick models/LoRAs, load or switch recipes, preview the live static pipeline graph, stream per-step WebSocket progress, cancel in-flight jobs, inspect embedded image metadata, and zoom/copy/save-as/delete generated images.
 
 ### 2. One-Shot CLI Generation
 
@@ -127,13 +127,14 @@ Requests bind a registered `recipe`, its `residency` policy (`stage_partitioned`
 - [examples/moss_image_t2i_request.example.json](examples/moss_image_t2i_request.example.json)
 - [examples/moss_image_i2i_request.example.json](examples/moss_image_i2i_request.example.json)
 
-## HTTP / SSE API
+## HTTP & WebSocket API
 
 - `GET /` — Embedded React Studio SPA
+- `GET /v1/ws` — Persistent WebSocket control & streaming channel (`ping`/`pong` heartbeat, live `server_info` & `outputs_changed` push, recipe load/unload, model scan, outputs management, cooperative cancel, and streaming `generate` events: `accepted`, `queued`, `started`, `progress`, `result`, `cancelled`, `error`)
 - `GET /health`, `GET /v1/recipe`, `GET /v1/models`, `GET /v1/recipes` — Server state, registered recipes, `model_schema`, `request_schema`, and active pipeline topology
 - `GET /v1/models/scan` — Scan local `models/` directory by category
 - `POST /v1/recipes/load`, `POST /v1/recipes/unload` — Cancel active jobs, release VRAM, and dynamically load/unload a recipe
-- `POST /v1/generate` — Run inference (`stream: true` emits SSE events: `accepted`, `queued`, `started`, `progress`, `result`, `cancelled`, `error`)
+- `POST /v1/generate` — Synchronous JSON inference endpoint for CLI/scripts (use `/v1/ws` for real-time streaming progress)
 - `POST /v1/generate/{request_id}/cancel`, `POST /v1/cancel_all` — Cooperatively cancel queued or running GPU jobs
 - `GET /v1/outputs`, `GET /v1/outputs/{filename}[?download=1]`, `DELETE /v1/outputs/{filename}` — Manage generated images, embedded metadata, and `.meta.json` sidecars
 
@@ -143,7 +144,7 @@ Design docs are split by core module and workflow under [`docs/design/`](docs/de
 
 - [Architecture Overview](docs/design/README.md) — Three-layer static architecture, directory layout, build pipeline, and recipe onboarding guide
 - [CUDA Backend & Multi-Arch Kernels](docs/design/cuda-backend.md) — SM120/SM89/SM86 dispatch & unified precision policy, NVFP4/FP8 Tensor Core GEMM, K-loop multi-LoRA, FP8 FA2 / INT8 SageAttention, fused DiT/VAE ops, and ComfyUI weight I/O
-- [Runtime, HTTP/SSE Serving & Web UI](docs/design/runtime-serving.md) — `cxx` FFI boundaries, SM120/SM89/SM86 precision labels, dynamic recipe registry, residency modes, cooperative GPU cancellation, metadata, and schema-driven SPA
+- [Runtime, HTTP/WebSocket Serving & Web UI](docs/design/runtime-serving.md) — `cxx` FFI boundaries, SM120/SM89/SM86 precision labels, dynamic recipe registry, residency modes, cooperative GPU cancellation, metadata, and schema-driven SPA
 - [Workflow: `krea2/t2i`](docs/design/workflows/krea2-t2i.md) — Krea 2 Turbo 4K pipeline and SM120/SM86 benchmarks
 - [Workflow: `krea2/i2i`](docs/design/workflows/krea2-i2i.md) — Krea 2 Turbo Image-to-Image (Wan2.1 VAE Encoder, SDEdit & `index_timestep_zero`, SM86 benchmarks)
 - [Workflow: `flux3_klein/t2i`](docs/design/workflows/flux3-klein-t2i.md) — FLUX.3 Klein Flow-Map pipeline, precision ablation, static parameterized CUDA Graph, and SM120/SM86 benchmarks
@@ -159,8 +160,8 @@ Design docs are split by core module and workflow under [`docs/design/`](docs/de
 ├── csrc/
 │   ├── mdit/               # Reusable CUDA kernels, arch dispatch, and model components
 │   └── mdit-recipes/       # Per-family static recipes (krea2, flux3_klein, moss_image) and cxx bridges
-├── src/                    # Rust CLI, Axum HTTP/SSE server, recipe registry, exporter, tokenizer
-├── web/                    # Schema-driven React + TypeScript + Sass frontend
+├── src/                    # Rust CLI, Axum HTTP/WebSocket server, recipe registry, exporter, tokenizer
+├── web/                    # Modular Studio SPA (`web/src/client/` WebSocket layer + `web/src/` UI)
 ├── recipes/                # Per-model download & T2I/I2I CLI generation scripts + manifests
 ├── examples/               # Sample Request JSON files
 └── docs/design/            # Modular architecture and workflow design documents
