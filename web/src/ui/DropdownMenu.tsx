@@ -1,5 +1,11 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
+import {
+  computeFloatingPos,
+  handleExitAnimationEnd,
+  useFloatingDismiss,
+  type FloatingPos,
+} from "./floating";
 import { IconCheck } from "./Icons";
 import { useAnimatedPresence } from "./useAnimatedPresence";
 import styles from "./DropdownMenu.module.scss";
@@ -28,57 +34,28 @@ export interface DropdownMenuProps {
 
 export function DropdownMenu({ trigger, entries, align = "end" }: DropdownMenuProps) {
   const [open, setOpen] = useState(false);
-  const { mounted, state } = useAnimatedPresence(open, 150);
-  const [pos, setPos] = useState<{ top: number; left: number; side: "bottom" | "top" }>({
-    top: 0,
-    left: 0,
-    side: "bottom",
-  });
+  const { mounted, state, finishExit } = useAnimatedPresence(open, 220);
+  const [pos, setPos] = useState<FloatingPos>({ top: 0, left: 0, side: "bottom" });
   const wrapRef = useRef<HTMLDivElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
 
-  const updatePos = () => {
+  const updatePos = useCallback(() => {
     const el = wrapRef.current;
     if (!el) return;
-    const rect = el.getBoundingClientRect();
     const menuW = menuRef.current?.offsetWidth || 200;
     const menuH = menuRef.current?.offsetHeight || 220;
-    const left =
-      align === "end"
-        ? Math.max(8, Math.min(rect.right - menuW, window.innerWidth - menuW - 8))
-        : Math.max(8, Math.min(rect.left, window.innerWidth - menuW - 8));
-    const flipTop =
-      window.innerHeight - rect.bottom < menuH + 12 && rect.top > menuH + 12;
-    const top = flipTop ? rect.top - menuH - 6 : rect.bottom + 6;
-    setPos({ top, left, side: flipTop ? "top" : "bottom" });
-  };
+    setPos(computeFloatingPos(el.getBoundingClientRect(), menuW, menuH, { align, gap: 6 }));
+  }, [align]);
 
   useLayoutEffect(() => {
     if (open) updatePos();
-  }, [open, entries.length]);
+  }, [open, entries.length, updatePos]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onDown = (e: MouseEvent) => {
-      const t = e.target as Node;
-      if (wrapRef.current?.contains(t) || menuRef.current?.contains(t)) return;
-      setOpen(false);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
-    };
-    document.addEventListener("mousedown", onDown);
-    window.addEventListener("keydown", onKey);
-    window.addEventListener("resize", updatePos);
-    return () => {
-      document.removeEventListener("mousedown", onDown);
-      window.removeEventListener("keydown", onKey);
-      window.removeEventListener("resize", updatePos);
-    };
-  }, [open]);
+  const close = useCallback(() => setOpen(false), []);
+  useFloatingDismiss(open, [wrapRef, menuRef], close, updatePos);
 
   return (
-    <div ref={wrapRef} style={{ display: "inline-flex" }}>
+    <div ref={wrapRef} className={styles.anchor}>
       {trigger({ open, onClick: () => setOpen((v) => !v) })}
       {mounted &&
         createPortal(
@@ -89,6 +66,7 @@ export function DropdownMenu({ trigger, entries, align = "end" }: DropdownMenuPr
             data-state={state}
             className={styles.menu}
             style={{ top: pos.top, left: pos.left }}
+            onAnimationEnd={(e) => handleExitAnimationEnd(e, open, finishExit)}
           >
             {entries.map((entry, idx) => {
               if (entry.kind === "separator") {

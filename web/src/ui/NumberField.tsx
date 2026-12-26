@@ -9,7 +9,6 @@ export interface NumberFieldProps {
   max?: number;
   step?: number;
   integer?: boolean;
-  showSlider?: boolean;
   ariaLabel?: string;
   onChange: (value: number) => void;
 }
@@ -28,7 +27,6 @@ export function NumberField({
   max,
   step = 1,
   integer = false,
-  showSlider = false,
   ariaLabel,
   onChange,
 }: NumberFieldProps) {
@@ -43,10 +41,6 @@ export function NumberField({
 
   const canDec = min === undefined || safeVal > min;
   const canInc = max === undefined || safeVal < max;
-  const hasRange = showSlider && min !== undefined && max !== undefined && max > min;
-  const pct = hasRange
-    ? Math.max(0, Math.min(100, ((safeVal - min!) / (max! - min!)) * 100))
-    : 0;
 
   return (
     <div className={styles.wrap}>
@@ -91,26 +85,6 @@ export function NumberField({
           <IconPlus size={12} />
         </button>
       </div>
-
-      {hasRange && (
-        <div className={styles.sliderRow}>
-          <div className={styles.rangeTrack}>
-            <div className={styles.rangeRail} />
-            <div className={styles.rangeFill} style={{ width: `${pct}%` }} />
-            <input
-              type="range"
-              className={styles.rangeInput}
-              min={min}
-              max={max}
-              step={step}
-              value={safeVal}
-              tabIndex={-1}
-              aria-hidden="true"
-              onChange={(e) => commit(parseFloat(e.target.value))}
-            />
-          </div>
-        </div>
-      )}
     </div>
   );
 }

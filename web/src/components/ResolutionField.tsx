@@ -1,6 +1,6 @@
-import type { FieldSpec } from "../api";
+import type { FieldSpec } from "../client";
 import { useI18n } from "../i18n";
-import { Button, IconSwap } from "../ui";
+import { Button, IconSwap, Tooltip } from "../ui";
 import styles from "./ResolutionField.module.scss";
 
 export interface ResolutionFieldProps {
@@ -33,16 +33,19 @@ export function ResolutionField({ field, params, onChange }: ResolutionFieldProp
           {presets.map((p) => {
             const active = w === p.width && h === p.height;
             return (
-              <button
+              <Tooltip
                 key={`${p.label}-${p.width}x${p.height}`}
-                type="button"
-                className={`${styles.chip} ${active ? styles.active : ""}`}
-                onClick={() => onChange({ [wk]: p.width, [hk]: p.height })}
-                title={`${p.width}×${p.height}`}
+                content={`${p.width}×${p.height}`}
               >
-                <strong>{p.label}</strong>
-                <span>{p.tag}</span>
-              </button>
+                <button
+                  type="button"
+                  className={`${styles.chip} ${active ? styles.active : ""}`}
+                  onClick={() => onChange({ [wk]: p.width, [hk]: p.height })}
+                >
+                  <strong>{p.label}</strong>
+                  <span>{p.tag}</span>
+                </button>
+              </Tooltip>
             );
           })}
         </div>

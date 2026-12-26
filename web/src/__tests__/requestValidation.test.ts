@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
-import type { RecipeEntry, ScannedModels } from "../api";
-import { validateRequestJsonText } from "../requestValidation";
+import type { RecipeEntry, ScannedModels } from "../client";
+import {
+  isExternalFileDrag,
+  isJsonRequestFile,
+  isPotentialJsonFileDrag,
+  validateRequestJsonText,
+} from "../requestValidation";
 
 const SAMPLE_RECIPES: RecipeEntry[] = [
   {
@@ -190,5 +195,41 @@ describe("validateRequestJsonText", () => {
     expect(bad.errors.length).toBeGreaterThanOrEqual(9);
     expect(bad.errors.some((e) => e.includes("multiple of 16"))).toBe(true);
     expect(bad.errors.some((e) => e.includes("extra_bogus"))).toBe(true);
+  });
+
+  it("distinguishes external JSON file drags from in-page gallery/image drags", () => {
+    expect(isJsonRequestFile({ name: "request.json", type: "application/json" })).toBe(true);
+    expect(isJsonRequestFile({ name: "request.JSON", type: "" })).toBe(true);
+    expect(isJsonRequestFile({ name: "output_001.png", type: "image/png" })).toBe(false);
+    expect(isJsonRequestFile({ name: "photo.jpg", type: "image/jpeg" })).toBe(false);
+
+    // In-page dragged <img> carries text/uri-list or text/html alongside Files -> rejected
+    const inPageImgDrag = {
+      types: ["text/uri-list", "text/html", "Files"],
+      items: [{ kind: "file", type: "image/png" }],
+    } as unknown as DataTransfer;
+    expect(isExternalFileDrag(inPageImgDrag)).toBe(false);
+    expect(isPotentialJsonFileDrag(inPageImgDrag)).toBe(false);
+
+    // External OS PNG drag -> external file, NOT a JSON drag
+    const externalPngDrag = {
+      types: ["Files"],
+      items: [{ kind: "file", type: "image/png" }],
+    } as unknown as DataTransfer;
+    expect(isExternalFileDrag(externalPngDrag)).toBe(true);
+    expect(isPotentialJsonFileDrag(externalPngDrag)).toBe(false);
+
+    // External OS JSON drag (with application/json or empty MIME during dragover) -> accepted
+    const externalJsonDrag = {
+      types: ["Files"],
+      items: [{ kind: "file", type: "application/json" }],
+    } as unknown as DataTransfer;
+    expect(isPotentialJsonFileDrag(externalJsonDrag)).toBe(true);
+
+    const externalJsonEmptyMime = {
+      types: ["Files"],
+      items: [{ kind: "file", type: "" }],
+    } as unknown as DataTransfer;
+    expect(isPotentialJsonFileDrag(externalJsonEmptyMime)).toBe(true);
   });
 });

@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
-import type { FieldSpec, ModelFieldSpec, RecipeEntry, SelectOption } from "../api";
+import type { FieldSpec, ModelFieldSpec, RecipeEntry, SelectOption } from "../client";
 import { en } from "./locales/en";
 import { zhCN } from "./locales/zh-CN";
 import type { Locale, Messages } from "./types";

@@ -1,3 +1,4 @@
+export * from "./Alert";
 export * from "./Badge";
 export * from "./Button";
 export * from "./Collapse";
@@ -8,8 +9,10 @@ export * from "./Drawer";
 export * from "./DropdownMenu";
 export * from "./Icons";
 export * from "./Input";
+export * from "./InspectorSection";
 export * from "./NumberField";
 export * from "./Popover";
+export * from "./ResizeHandle";
 export * from "./ScrollArea";
 export * from "./SegmentedControl";
 export * from "./Select";

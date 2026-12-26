@@ -61,6 +61,7 @@ export const zhCN: Messages = {
     loadedRecipe: "当前 Recipe",
     modelsDir: "模型目录",
     outputDir: "输出目录",
+    heartbeat: "心跳延迟",
     notLoaded: "未加载",
     disabled: "未启用",
     resetLocal: "恢复本地",
@@ -92,6 +93,7 @@ export const zhCN: Messages = {
     customSize: "自定义",
     resPresets: "画幅与分辨率",
     resizeHandle: "拖拽调节宽度 · 双击恢复默认",
+    generationErrorTitle: "生成失败",
   },
 
   stage: {

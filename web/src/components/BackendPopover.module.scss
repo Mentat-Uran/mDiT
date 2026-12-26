@@ -85,15 +85,6 @@
   color: $text-secondary;
 }
 
-.error {
-  padding: 8px 10px;
-  border-radius: $radius-sm;
-  background: $status-danger-soft;
-  color: $status-danger;
-  font-size: $text-xs;
-  word-break: break-all;
-}
-
 .meta {
   display: flex;
   flex-direction: column;

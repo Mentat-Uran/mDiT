@@ -5,6 +5,7 @@
 // global @keyframes definition.
 
 $ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+$ease-exit: cubic-bezier(0.4, 0, 0.2, 1);
 $ease-in: cubic-bezier(0.4, 0, 1, 1);
 $ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
 
@@ -19,7 +20,7 @@ $dur-slow: 280ms;
 }
 
 // Symmetric backdrop enter + exit (controlled by data-state="open" | "closed")
-@mixin motion-backdrop($enter: 200ms, $exit: 180ms) {
+@mixin motion-backdrop($enter: 200ms, $exit: 200ms) {
   &[data-state="open"] {
     animation: $enter $ease-out both;
     animation-name: var(--kf-fade-in);
@@ -27,13 +28,13 @@ $dur-slow: 280ms;
 
   &[data-state="closed"] {
     pointer-events: none;
-    animation: $exit $ease-out both;
+    animation: $exit $ease-exit both;
     animation-name: var(--kf-fade-out);
   }
 }
 
 // Symmetric centered modal card enter + exit
-@mixin motion-modal($enter: 220ms, $exit: 180ms) {
+@mixin motion-modal($enter: 220ms, $exit: 200ms) {
   &[data-state="open"] {
     animation: $enter $ease-out both;
     animation-name: var(--kf-modal-in);
@@ -41,7 +42,7 @@ $dur-slow: 280ms;
 
   &[data-state="closed"] {
     pointer-events: none;
-    animation: $exit $ease-out both;
+    animation: $exit $ease-exit both;
     animation-name: var(--kf-modal-out);
   }
 }

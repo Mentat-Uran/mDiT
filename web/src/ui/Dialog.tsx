@@ -1,6 +1,7 @@
 import { useEffect, type DragEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Button } from "./Button";
+import { handleExitAnimationEnd } from "./floating";
 import { IconClose } from "./Icons";
 import { ScrollArea } from "./ScrollArea";
 import { useAnimatedPresence } from "./useAnimatedPresence";
@@ -37,7 +38,7 @@ export function Dialog({
   onDragLeave,
   onDrop,
 }: DialogProps) {
-  const { mounted, state } = useAnimatedPresence(open, 190);
+  const { mounted, state, finishExit } = useAnimatedPresence(open, 320);
 
   useEffect(() => {
     if (!open) return;
@@ -52,21 +53,27 @@ export function Dialog({
 
   return createPortal(
     <div
-      className={styles.backdrop}
+      className={styles.root}
       data-state={state}
       role="dialog"
       aria-modal="true"
       aria-label={ariaLabel || title}
-      onMouseDown={(e) => {
-        if (open && e.target === e.currentTarget) onClose();
-      }}
       onDragOver={onDragOver}
       onDragLeave={onDragLeave}
       onDrop={onDrop}
     >
       <div
+        className={styles.backdrop}
+        data-state={state}
+        aria-hidden="true"
+        onMouseDown={() => {
+          if (open) onClose();
+        }}
+      />
+      <div
         className={`${styles.card} ${size === "lg" ? styles.lg : ""}`}
         data-state={state}
+        onAnimationEnd={(e) => handleExitAnimationEnd(e, open, finishExit)}
       >
         <div className={styles.head}>
           <div className={styles.titleGroup}>

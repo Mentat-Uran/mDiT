@@ -1,8 +1,9 @@
 import { useState, type RefObject } from "react";
-import type { OutputItem } from "../api";
-import { resolveApiUrl } from "../api";
+import type { OutputItem } from "../client";
+import { resolveApiUrl } from "../client";
 import { useI18n } from "../i18n";
 import { formatDurationMs } from "../imageActions";
+import { buildExportableRequestJson, extractPromptText } from "../outputMeta";
 import {
   Button,
   DropdownMenu,
@@ -14,6 +15,7 @@ import {
   IconReuse,
   IconSpark,
   IconTrash,
+  Tooltip,
   type MenuEntry,
 } from "../ui";
 import { GalleryStrip } from "./GalleryStrip";
@@ -58,24 +60,9 @@ export function CanvasStage({
   const selectedUrl = selected ? resolveApiUrl(baseUrl, selected.url) : null;
   const meta = selected?.meta;
   const metaParams = meta?.params;
-  const metaPrompt =
-    (typeof metaParams?.prompt === "string" ? metaParams.prompt : undefined) ??
-    meta?.prompt ??
-    "";
+  const metaPrompt = extractPromptText(meta);
   const canReuse = Boolean(metaParams && Object.keys(metaParams).length > 0);
-  const requestJson =
-    meta && meta.recipe
-      ? JSON.stringify(
-          {
-            recipe: meta.recipe,
-            residency: meta.residency,
-            models: meta.models,
-            params: meta.params,
-          },
-          null,
-          2,
-        )
-      : null;
+  const requestJson = buildExportableRequestJson(meta);
 
   const overflowEntries: MenuEntry[] = selected
     ? [
@@ -137,9 +124,9 @@ export function CanvasStage({
         {selected && (
           <div className={styles.floatingTop}>
             <div className={styles.infoPill}>
-              <span className={styles.filename} title={selected.filename}>
-                {selected.filename}
-              </span>
+              <Tooltip content={selected.filename}>
+                <span className={styles.filename}>{selected.filename}</span>
+              </Tooltip>
               {metaBits.length > 0 && (
                 <span className={styles.metaText}>{metaBits.join(" · ")}</span>
               )}
@@ -213,16 +200,15 @@ export function CanvasStage({
         )}
 
         {selected && selectedUrl ? (
-          <div
-            className={styles.frame}
-            onClick={onZoom}
-            title={messages.stage.zoomPreview}
-          >
+          <div className={styles.frame}>
             <img
               ref={imageRef}
               key={selected.filename}
               src={selectedUrl}
               alt={selected.filename}
+              width={selected.width || undefined}
+              height={selected.height || undefined}
+              onClick={onZoom}
               className={`${styles.image} ${hideImage ? styles.imageHidden : ""}`}
               draggable={false}
             />

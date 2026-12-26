@@ -1,8 +1,9 @@
 import { useState } from "react";
-import type { FieldSpec, OutputItem } from "../api";
-import { resolveApiUrl } from "../api";
+import type { FieldSpec, OutputItem } from "../client";
+import { resolveApiUrl } from "../client";
 import { useI18n } from "../i18n";
-import { Button, IconClose, IconImage, IconUpload, Popover, ScrollArea } from "../ui";
+import { Button, IconClose, IconImage, IconUpload, Popover, ScrollArea, Tooltip } from "../ui";
+import { isExternalFileDrag, isInPageDrag } from "../requestValidation";
 import styles from "./ImageInputField.module.scss";
 
 function readFileAsDataUrl(file: File): Promise<string> {
@@ -133,31 +134,38 @@ export function ImageInputField({
             return (
               <div key={`${idx}-${spec.slice(0, 20)}`} className={styles.card}>
                 {src ? (
-                  <img src={src} alt={labelForSpec(spec)} className={styles.thumb} />
+                  <img
+                    src={src}
+                    alt={labelForSpec(spec)}
+                    className={styles.thumb}
+                    draggable={false}
+                  />
                 ) : (
                   <div className={styles.placeholder}>{labelForSpec(spec)}</div>
                 )}
                 {isMulti && <span className={styles.refTag}>{`#${idx}`}</span>}
                 <div className={styles.cardOverlay}>
                   {field.width_key && field.height_key && src && (
+                    <Tooltip content={messages.common.matchSize}>
+                      <button
+                        type="button"
+                        className={styles.cardAction}
+                        onClick={() => void applyImageSize(spec)}
+                      >
+                        {messages.common.matchSize}
+                      </button>
+                    </Tooltip>
+                  )}
+                  <Tooltip content={messages.common.remove}>
                     <button
                       type="button"
                       className={styles.cardAction}
-                      onClick={() => void applyImageSize(spec)}
-                      title={messages.common.matchSize}
+                      onClick={() => commit(items.filter((_, i) => i !== idx))}
+                      aria-label={fmt(messages.composer.removeImageAria, { index: idx + 1 })}
                     >
-                      {messages.common.matchSize}
+                      <IconClose size={12} />
                     </button>
-                  )}
-                  <button
-                    type="button"
-                    className={styles.cardAction}
-                    onClick={() => commit(items.filter((_, i) => i !== idx))}
-                    aria-label={fmt(messages.composer.removeImageAria, { index: idx + 1 })}
-                    title={messages.common.remove}
-                  >
-                    <IconClose size={12} />
-                  </button>
+                  </Tooltip>
                 </div>
               </div>
             );
@@ -171,16 +179,18 @@ export function ImageInputField({
             htmlFor={`f-${field.key}`}
             className={`${styles.dropzone} ${dragOver ? styles.dragOver : ""}`}
             onDragOver={(e) => {
+              if (!isExternalFileDrag(e.dataTransfer)) return;
               e.preventDefault();
               e.stopPropagation();
               setDragOver(true);
             }}
             onDragLeave={() => setDragOver(false)}
             onDrop={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
               setDragOver(false);
+              if (isInPageDrag(e.dataTransfer)) return;
               if (e.dataTransfer.files?.length) {
+                e.preventDefault();
+                e.stopPropagation();
                 void addFiles(e.dataTransfer.files);
               }
             }}
@@ -192,7 +202,7 @@ export function ImageInputField({
               type="file"
               accept="image/png,image/jpeg,image/webp"
               multiple={isMulti}
-              style={{ display: "none" }}
+              className={styles.hiddenInput}
               onChange={(e) => {
                 if (e.target.files?.length) void addFiles(e.target.files);
                 e.target.value = "";
@@ -214,7 +224,7 @@ export function ImageInputField({
                   onClick={() => setGalleryOpen((v) => !v)}
                   title={messages.composer.pickFromGallery}
                   aria-label={messages.composer.pickFromGallery}
-                  style={{ height: 44, width: 44 }}
+                  className={styles.galleryBtn}
                 >
                   <IconImage size={16} />
                 </Button>
@@ -226,23 +236,24 @@ export function ImageInputField({
                 contentClassName={styles.galleryGrid}
               >
                 {outputs.slice(0, 24).map((o) => (
-                  <button
-                    key={o.filename}
-                    type="button"
-                    className={styles.galleryItem}
-                    title={o.filename}
-                    onClick={() => {
-                      const ref = `output:${o.filename}`;
-                      commit(isMulti ? [...items, ref] : [ref]);
-                      setGalleryOpen(false);
-                    }}
-                  >
-                    <img
-                      src={resolveApiUrl(baseUrl, o.url)}
-                      alt={o.filename}
-                      loading="lazy"
-                    />
-                  </button>
+                  <Tooltip key={o.filename} content={o.filename}>
+                    <button
+                      type="button"
+                      className={styles.galleryItem}
+                      onClick={() => {
+                        const ref = `output:${o.filename}`;
+                        commit(isMulti ? [...items, ref] : [ref]);
+                        setGalleryOpen(false);
+                      }}
+                    >
+                      <img
+                        src={resolveApiUrl(baseUrl, o.url)}
+                        alt={o.filename}
+                        draggable={false}
+                        loading="lazy"
+                      />
+                    </button>
+                  </Tooltip>
                 ))}
               </ScrollArea>
             </Popover>

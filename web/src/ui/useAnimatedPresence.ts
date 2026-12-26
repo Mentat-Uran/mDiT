@@ -1,10 +1,12 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 
 export type PresenceState = "open" | "closed";
 
 export interface AnimatedPresence {
   mounted: boolean;
   state: PresenceState;
+  /** Call from the exiting element's `onAnimationEnd` to unmount on the exact completion frame. */
+  finishExit: () => void;
 }
 
 /**
@@ -12,15 +14,21 @@ export interface AnimatedPresence {
  * animation while immediately exposing `state: "open" | "closed"` for CSS
  * `data-state` symmetric enter/exit transitions.
  */
-export function useAnimatedPresence(open: boolean, exitMs = 200): AnimatedPresence {
+export function useAnimatedPresence(open: boolean, exitMs = 240): AnimatedPresence {
   const [stayingMounted, setStayingMounted] = useState(open);
 
+  // Latch synchronously during render so an immediate close before passive effects
+  // flush never skips the exit animation.
+  if (open && !stayingMounted) {
+    setStayingMounted(true);
+  }
+
+  const finishExit = useCallback(() => {
+    if (!open) setStayingMounted(false);
+  }, [open]);
+
   useEffect(() => {
-    if (open) {
-      setStayingMounted(true);
-      return;
-    }
-    if (!stayingMounted) return;
+    if (open || !stayingMounted) return;
     const id = window.setTimeout(() => setStayingMounted(false), exitMs);
     return () => window.clearTimeout(id);
   }, [open, exitMs, stayingMounted]);
@@ -28,5 +36,6 @@ export function useAnimatedPresence(open: boolean, exitMs = 200): AnimatedPresen
   return {
     mounted: open || stayingMounted,
     state: open ? "open" : "closed",
+    finishExit,
   };
 }

@@ -1,4 +1,4 @@
-import type { RecipeEntry, ServerInfo } from "../api";
+import type { RecipeEntry, ServerInfo } from "../client";
 import { useI18n } from "../i18n";
 import { useTheme } from "../theme";
 import {
@@ -14,6 +14,7 @@ import {
   IconSun,
   IconUpload,
   IconWorkflow,
+  Tooltip,
   type MenuEntry,
 } from "../ui";
 import { BackendPopover } from "./BackendPopover";
@@ -34,6 +35,7 @@ export interface HeaderBarProps {
   onChangeBackendUrl: (url: string) => void;
   connectionState: "connecting" | "online" | "offline";
   connectionError: string | null;
+  heartbeatLatencyMs?: number | null;
   onReconnect: () => void;
 }
 
@@ -52,6 +54,7 @@ export function HeaderBar({
   onChangeBackendUrl,
   connectionState,
   connectionError,
+  heartbeatLatencyMs,
   onReconnect,
 }: HeaderBarProps) {
   const { locale, messages, setLocale, toggleLocale, recipeLabel, residencyLabel } =
@@ -188,18 +191,25 @@ export function HeaderBar({
 
         <div className={styles.divider} />
 
-        <button
-          type="button"
-          className={styles.recipeTrigger}
-          disabled={recipes.length === 0 || isLoadingRecipe || connectionState !== "online"}
-          onClick={onOpenRecipeConfig}
-          aria-label={messages.header.selectRecipe}
-          title={selectedRecipe ? `${selectedRecipe.id} — ${messages.configModal.modalTitle}` : messages.header.waitingBackend}
+        <Tooltip
+          content={
+            selectedRecipe
+              ? `${selectedRecipe.id} — ${messages.configModal.modalTitle}`
+              : messages.header.waitingBackend
+          }
         >
-          <span className={`${styles.recipeDot} ${dotClass}`} aria-hidden="true" />
-          <span className={styles.recipeName}>{triggerText}</span>
-          {triggerMeta && <span className={styles.recipeMeta}>{triggerMeta}</span>}
-        </button>
+          <button
+            type="button"
+            className={styles.recipeTrigger}
+            disabled={recipes.length === 0 || isLoadingRecipe || connectionState !== "online"}
+            onClick={onOpenRecipeConfig}
+            aria-label={messages.header.selectRecipe}
+          >
+            <span className={`${styles.recipeDot} ${dotClass}`} aria-hidden="true" />
+            <span className={styles.recipeName}>{triggerText}</span>
+            {triggerMeta && <span className={styles.recipeMeta}>{triggerMeta}</span>}
+          </button>
+        </Tooltip>
       </div>
 
       <div className={styles.right}>
@@ -247,6 +257,7 @@ export function HeaderBar({
           backendUrl={backendUrl}
           connectionState={connectionState}
           connectionError={connectionError}
+          heartbeatLatencyMs={heartbeatLatencyMs}
           onChangeBackendUrl={onChangeBackendUrl}
           onReconnect={onReconnect}
         />

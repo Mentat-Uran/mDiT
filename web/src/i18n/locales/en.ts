@@ -61,6 +61,7 @@ export const en: Messages = {
     loadedRecipe: "Active recipe",
     modelsDir: "Models dir",
     outputDir: "Output dir",
+    heartbeat: "Heartbeat",
     notLoaded: "Not loaded",
     disabled: "Disabled",
     resetLocal: "Use local",
@@ -92,6 +93,7 @@ export const en: Messages = {
     customSize: "Custom",
     resPresets: "Aspect & Size",
     resizeHandle: "Drag to resize · Double-click to reset",
+    generationErrorTitle: "Generation failed",
   },
 
   stage: {

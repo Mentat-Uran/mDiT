@@ -1,0 +1,33 @@
+@use "../styles/tokens" as *;
+
+.handle {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 6px;
+  cursor: col-resize;
+  z-index: 15;
+  touch-action: none;
+
+  &::after {
+    content: "";
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    right: 0;
+    width: 2px;
+    background: transparent;
+    transition: background-color 180ms $ease-out;
+  }
+
+  &:hover::after,
+  &:focus-visible::after,
+  &.active::after {
+    background: $accent;
+  }
+
+  &:focus-visible {
+    outline: none;
+  }
+}

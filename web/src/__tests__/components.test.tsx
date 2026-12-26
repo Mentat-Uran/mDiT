@@ -1,15 +1,15 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { describe, expect, it, vi } from "vitest";
-import type { OutputItem, RecipeEntry, ScannedModels } from "../api";
+import type { OutputItem, RecipeEntry, ScannedModels } from "../client";
 import { ComposerPanel } from "../components/ComposerPanel";
 import { HeaderBar } from "../components/HeaderBar";
-import { Lightbox } from "../components/Lightbox";
+import { computeFlipTransformFromRects, Lightbox } from "../components/Lightbox";
 import { RecipeConfigModal } from "../components/RecipeConfigModal";
 import { WorkflowDrawer } from "../components/WorkflowDrawer";
 import { I18nProvider, type Locale } from "../i18n";
 import { ThemeProvider } from "../theme";
-import { Dialog, DropdownMenu, ScrollArea } from "../ui";
+import { Button, Dialog, DropdownMenu, ScrollArea } from "../ui";
 
 function wrap(ui: ReactNode, locale: Locale = "en") {
   return render(
@@ -113,6 +113,7 @@ describe("Modular Studio UI components & i18n", () => {
 
     expect(screen.getByLabelText("Edit Instruction")).toHaveValue("make it snow");
     expect(screen.getByLabelText("Denoise Strength")).toHaveValue(0.65);
+    expect(document.querySelectorAll('input[type="range"]').length).toBe(0);
 
     fireEvent.click(screen.getByText("Advanced"));
     expect(screen.getByText("Tiled Mode")).toBeInTheDocument();
@@ -277,7 +278,14 @@ describe("Modular Studio UI components & i18n", () => {
     const file = new File(['{"recipe":"custom/i2i_demo"}'], "req.json", {
       type: "application/json",
     });
+    const pngFile = new File([new Uint8Array([137, 80, 78, 71])], "history.png", {
+      type: "image/png",
+    });
     const dialog = screen.getByRole("dialog");
+    // Dropping a PNG or an in-page dragged image must NOT trigger JSON import
+    fireEvent.drop(dialog, { dataTransfer: { files: [pngFile] } });
+    expect(onDropJsonFile).not.toHaveBeenCalled();
+
     fireEvent.drop(dialog, { dataTransfer: { files: [file] } });
     expect(onDropJsonFile).toHaveBeenCalledWith(file);
 
@@ -438,6 +446,259 @@ describe("Modular Studio UI components & i18n", () => {
     await waitFor(() => expect(onDelete).toHaveBeenCalledWith(item));
   });
 
+  it("Lightbox computes exact FLIP transform from actual baseRect and resets zoom on reopen", () => {
+    // 1. Exact center & scale mapping even when baseRect is oversized / off-center (e.g. 4K zoomed)
+    const transform = computeFlipTransformFromRects(
+      { left: -400, top: -300, width: 3840, height: 2160 },
+      { left: 420, top: 180, width: 960, height: 540 },
+    );
+    // base center = (-400 + 1920, -300 + 1080) = (1520, 780)
+    // anchor center = (420 + 480, 180 + 270) = (900, 450)
+    // dx = -620, dy = -330, scale = 960 / 3840 = 0.25
+    expect(transform).toBe("translate3d(-620.00px, -330.00px, 0) scale(0.25000)");
+
+    // 2. Zooming in, closing, and reopening the same image always resets back to Fit mode
+    vi.useFakeTimers();
+    try {
+      const item: OutputItem = {
+        filename: "fit_reset.png",
+        url: "/v1/outputs/fit_reset.png",
+        mime_type: "image/png",
+        size_bytes: 1024,
+        width: 2048,
+        height: 2048,
+        modified_ms: Date.now(),
+        meta: null,
+      };
+      const { rerender } = wrap(
+        <Lightbox
+          open={true}
+          baseUrl=""
+          items={[item]}
+          current={item}
+          onSelect={vi.fn()}
+          onClose={vi.fn()}
+          onCopy={vi.fn()}
+          onSaveAs={vi.fn()}
+          onDelete={vi.fn().mockResolvedValue(undefined)}
+          onReuseParams={vi.fn()}
+          onCopyText={vi.fn()}
+        />,
+        "en",
+      );
+
+      fireEvent.click(screen.getByText("1:1"));
+      expect(screen.getByText("100%")).toBeInTheDocument();
+
+      // Zooming in/out from Fit uses actual fit scale instead of jumping through 100%
+      fireEvent.click(screen.getByText("Fit"));
+      const lbImg = screen.getByAltText("fit_reset.png") as HTMLImageElement;
+      vi.spyOn(lbImg, "getBoundingClientRect").mockReturnValue({
+        left: 200,
+        top: 100,
+        right: 712,
+        bottom: 612,
+        width: 512,
+        height: 512,
+        x: 200,
+        y: 100,
+        toJSON: () => ({}),
+      });
+      Object.defineProperty(lbImg, "offsetWidth", { value: 2048, configurable: true });
+      fireEvent.click(screen.getByLabelText("Zoom in (+)"));
+      // Fit width 512 / natural 2048 = 0.25 -> 0.25 * 1.25 = 31% (NOT 125%!)
+      expect(screen.getByText("31%")).toBeInTheDocument();
+      expect(lbImg.style.transform).toContain("scale(0.3125)");
+
+      // Return to Fit and zoom out -> 0.25 * 0.8 = 20%
+      fireEvent.click(screen.getByText("Fit"));
+      fireEvent.click(screen.getByLabelText("Zoom out (-)"));
+      expect(screen.getByText("20%")).toBeInTheDocument();
+      expect(lbImg.style.transform).toContain("scale(0.2)");
+
+      // Close and wait for unmount
+      rerender(
+        <ThemeProvider>
+          <I18nProvider initialLocale="en">
+            <Lightbox
+              open={false}
+              baseUrl=""
+              items={[item]}
+              current={item}
+              onSelect={vi.fn()}
+              onClose={vi.fn()}
+              onCopy={vi.fn()}
+              onSaveAs={vi.fn()}
+              onDelete={vi.fn().mockResolvedValue(undefined)}
+              onReuseParams={vi.fn()}
+              onCopyText={vi.fn()}
+            />
+          </I18nProvider>
+        </ThemeProvider>,
+      );
+      act(() => {
+        vi.advanceTimersByTime(400);
+      });
+
+      // Reopen same item -> must be back in Fit mode, not stuck at 100%
+      rerender(
+        <ThemeProvider>
+          <I18nProvider initialLocale="en">
+            <Lightbox
+              open={true}
+              baseUrl=""
+              items={[item]}
+              current={item}
+              onSelect={vi.fn()}
+              onClose={vi.fn()}
+              onCopy={vi.fn()}
+              onSaveAs={vi.fn()}
+              onDelete={vi.fn().mockResolvedValue(undefined)}
+              onReuseParams={vi.fn()}
+              onCopyText={vi.fn()}
+            />
+          </I18nProvider>
+        </ThemeProvider>,
+      );
+      expect(screen.queryByText("100%")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("Lightbox prev/next buttons work in zoomed (non-fit) mode and WAAPI drives open/close FLIP", () => {
+    const item1: OutputItem = {
+      filename: "first.png",
+      url: "/v1/outputs/first.png",
+      mime_type: "image/png",
+      size_bytes: 1024,
+      width: 2048,
+      height: 2048,
+      modified_ms: Date.now(),
+      meta: null,
+    };
+    const item2: OutputItem = {
+      ...item1,
+      filename: "second.png",
+      url: "/v1/outputs/second.png",
+    };
+
+    const onSelect = vi.fn();
+    const animateCalls: Keyframe[][] = [];
+    const origAnimate = HTMLElement.prototype.animate;
+    HTMLElement.prototype.animate = vi.fn(function (keyframes: Keyframe[] | PropertyIndexedKeyframes | null) {
+      if (Array.isArray(keyframes)) animateCalls.push(keyframes);
+      return {
+        cancel: vi.fn(),
+        onfinish: null,
+        oncancel: null,
+      } as unknown as Animation;
+    }) as typeof HTMLElement.prototype.animate;
+
+    try {
+      const { rerender } = wrap(
+        <Lightbox
+          open={true}
+          baseUrl=""
+          items={[item1, item2]}
+          current={item1}
+          getAnchorRect={() =>
+            ({
+              left: 300,
+              top: 120,
+              right: 700,
+              bottom: 520,
+              width: 400,
+              height: 400,
+              x: 300,
+              y: 120,
+              toJSON: () => ({}),
+            }) as DOMRect
+          }
+          onSelect={onSelect}
+          onClose={vi.fn()}
+          onCopy={vi.fn()}
+          onSaveAs={vi.fn()}
+          onDelete={vi.fn().mockResolvedValue(undefined)}
+          onReuseParams={vi.fn()}
+          onCopyText={vi.fn()}
+        />,
+        "en",
+      );
+
+      // Open FLIP ran via WAAPI
+      expect(animateCalls.length).toBeGreaterThanOrEqual(1);
+
+      // Enter 1:1 (non-fit) zoomed mode
+      fireEvent.click(screen.getByText("1:1"));
+      expect(screen.getByText("100%")).toBeInTheDocument();
+
+      // Clicking Next while zoomed MUST NOT be swallowed by viewport pointer capture
+      const nextBtn = screen.getByLabelText("Next (Right)");
+      const viewportEl = nextBtn.parentElement!;
+      const captureSpy = vi.fn();
+      viewportEl.setPointerCapture = captureSpy;
+      fireEvent.pointerDown(nextBtn, { button: 0, pointerId: 1 });
+      fireEvent.pointerUp(nextBtn, { button: 0, pointerId: 1 });
+      fireEvent.click(nextBtn);
+      expect(captureSpy).not.toHaveBeenCalled();
+      expect(onSelect).toHaveBeenCalledWith(item2);
+      // Switching images immediately resets back to Fit mode
+      expect(screen.queryByText("100%")).toBeNull();
+
+      // Close runs reverse FLIP via WAAPI
+      const beforeClose = animateCalls.length;
+      rerender(
+        <ThemeProvider>
+          <I18nProvider initialLocale="en">
+            <Lightbox
+              open={false}
+              baseUrl=""
+              items={[item1, item2]}
+              current={item1}
+              onSelect={onSelect}
+              onClose={vi.fn()}
+              onCopy={vi.fn()}
+              onSaveAs={vi.fn()}
+              onDelete={vi.fn().mockResolvedValue(undefined)}
+              onReuseParams={vi.fn()}
+              onCopyText={vi.fn()}
+            />
+          </I18nProvider>
+        </ThemeProvider>,
+      );
+      expect(animateCalls.length).toBeGreaterThan(beforeClose);
+    } finally {
+      HTMLElement.prototype.animate = origAnimate;
+    }
+  });
+
+  it("Button uses custom Tooltip instead of native title attribute and hides on click", () => {
+    vi.useFakeTimers();
+    try {
+      wrap(<Button title="Custom hint">Action</Button>, "en");
+      const btn = screen.getByText("Action").closest("button")!;
+      // Native browser title attribute must NOT be emitted
+      expect(btn.getAttribute("title")).toBeNull();
+
+      fireEvent.mouseEnter(btn);
+      act(() => {
+        vi.advanceTimersByTime(300);
+      });
+      expect(screen.getByRole("tooltip")).toHaveTextContent("Custom hint");
+
+      // Clicking dismisses the tooltip immediately
+      fireEvent.pointerDown(btn);
+      expect(screen.getByRole("tooltip")).toHaveAttribute("data-state", "closed");
+      act(() => {
+        vi.advanceTimersByTime(200);
+      });
+      expect(screen.queryByRole("tooltip")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("ScrollArea renders zero-footprint overlay scrollbar, supports thumb drag, wheel-to-horizontal, and auto-hides", () => {
     vi.useFakeTimers();
     try {
@@ -538,7 +799,7 @@ describe("Modular Studio UI components & i18n", () => {
       // Still mounted during exit animation with data-state="closed"
       expect(screen.getByRole("dialog")).toHaveAttribute("data-state", "closed");
       act(() => {
-        vi.advanceTimersByTime(220);
+        vi.advanceTimersByTime(340);
       });
       expect(screen.queryByRole("dialog")).toBeNull();
 
@@ -563,7 +824,7 @@ describe("Modular Studio UI components & i18n", () => {
       fireEvent.click(screen.getByText("Item A"));
       expect(screen.getByRole("menu")).toHaveAttribute("data-state", "closed");
       act(() => {
-        vi.advanceTimersByTime(180);
+        vi.advanceTimersByTime(240);
       });
       expect(screen.queryByRole("menu")).toBeNull();
     } finally {

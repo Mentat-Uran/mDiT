@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { Tooltip } from "./Tooltip";
 import styles from "./SegmentedControl.module.scss";
 
 export interface SegmentOption<T extends string> {
@@ -90,22 +91,25 @@ export function SegmentedControl<T extends string>({
       )}
       {options.map((opt, idx) => {
         const active = opt.value === value;
-        return (
+        const btn = (
           <button
-            key={opt.value}
             ref={(el) => {
               itemRefs.current[idx] = el;
             }}
             type="button"
             role="radio"
             aria-checked={active}
-            title={opt.title}
             className={`${styles.item} ${active ? styles.active : ""}`}
             onClick={() => onChange(opt.value)}
           >
             {opt.icon}
             <span>{opt.label}</span>
           </button>
+        );
+        return (
+          <Tooltip key={opt.value} content={opt.title}>
+            {btn}
+          </Tooltip>
         );
       })}
     </div>

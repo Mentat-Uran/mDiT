@@ -1,9 +1,9 @@
 import { forwardRef, type ButtonHTMLAttributes } from "react";
+import { Tooltip, type TooltipSide } from "./Tooltip";
 import styles from "./Button.module.scss";
 
 export type ButtonVariant =
   | "primary"
-  | "accent"
   | "secondary"
   | "ghost"
   | "danger"
@@ -16,6 +16,9 @@ export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   iconOnly?: boolean;
   active?: boolean;
   fullWidth?: boolean;
+  /** Custom themed tooltip text (also intercepts `title` so native OS tooltips never appear). */
+  tooltip?: string;
+  tooltipSide?: TooltipSide;
 }
 
 export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button(
@@ -25,6 +28,9 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
     iconOnly = false,
     active = false,
     fullWidth = false,
+    tooltip,
+    tooltipSide = "auto",
+    title,
     type = "button",
     className = "",
     ...rest
@@ -43,5 +49,14 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
     .filter(Boolean)
     .join(" ");
 
-  return <button ref={ref} type={type} className={cls} {...rest} />;
+  const tipText = tooltip ?? title;
+  const buttonEl = <button ref={ref} type={type} className={cls} {...rest} />;
+
+  return tipText ? (
+    <Tooltip content={tipText} side={tooltipSide}>
+      {buttonEl}
+    </Tooltip>
+  ) : (
+    buttonEl
+  );
 });

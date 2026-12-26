@@ -1,5 +1,11 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
+import {
+  computeFloatingPos,
+  handleExitAnimationEnd,
+  useFloatingDismiss,
+  type FloatingPos,
+} from "./floating";
 import { useAnimatedPresence } from "./useAnimatedPresence";
 import styles from "./Popover.module.scss";
 
@@ -20,59 +26,28 @@ export function Popover({
   align = "end",
   width = 320,
 }: PopoverProps) {
-  const { mounted, state } = useAnimatedPresence(open, 150);
+  const { mounted, state, finishExit } = useAnimatedPresence(open, 220);
   const anchorRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
-  const [pos, setPos] = useState<{ top: number; left: number; side: "bottom" | "top" }>({
-    top: 0,
-    left: 0,
-    side: "bottom",
-  });
+  const [pos, setPos] = useState<FloatingPos>({ top: 0, left: 0, side: "bottom" });
 
-  const updatePos = () => {
+  const updatePos = useCallback(() => {
     const el = anchorRef.current;
     if (!el) return;
-    const rect = el.getBoundingClientRect();
     const w = Math.min(width, window.innerWidth - 16);
-    const left =
-      align === "end"
-        ? Math.max(8, Math.min(rect.right - w, window.innerWidth - w - 8))
-        : Math.max(8, Math.min(rect.left, window.innerWidth - w - 8));
     const estH = panelRef.current?.offsetHeight || 260;
-    const flipTop =
-      window.innerHeight - rect.bottom < estH + 12 && rect.top > estH + 12;
-    const top = flipTop ? Math.max(8, rect.top - estH - 8) : rect.bottom + 8;
-    setPos({ top, left, side: flipTop ? "top" : "bottom" });
-  };
+    setPos(computeFloatingPos(el.getBoundingClientRect(), w, estH, { align, gap: 8 }));
+  }, [align, width]);
 
   useLayoutEffect(() => {
     if (open) updatePos();
-  }, [open, width]);
+  }, [open, updatePos]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onDown = (e: MouseEvent) => {
-      const target = e.target as Node;
-      if (anchorRef.current?.contains(target) || panelRef.current?.contains(target)) {
-        return;
-      }
-      onOpenChange(false);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onOpenChange(false);
-    };
-    document.addEventListener("mousedown", onDown);
-    window.addEventListener("keydown", onKey);
-    window.addEventListener("resize", updatePos);
-    return () => {
-      document.removeEventListener("mousedown", onDown);
-      window.removeEventListener("keydown", onKey);
-      window.removeEventListener("resize", updatePos);
-    };
-  }, [open, onOpenChange]);
+  const close = useCallback(() => onOpenChange(false), [onOpenChange]);
+  useFloatingDismiss(open, [anchorRef, panelRef], close, updatePos);
 
   return (
-    <div ref={anchorRef} style={{ display: "inline-flex" }}>
+    <div ref={anchorRef} className={styles.anchor}>
       {trigger}
       {mounted &&
         createPortal(
@@ -86,6 +61,7 @@ export function Popover({
               left: pos.left,
               width: Math.min(width, window.innerWidth - 16),
             }}
+            onAnimationEnd={(e) => handleExitAnimationEnd(e, open, finishExit)}
           >
             {children}
           </div>,

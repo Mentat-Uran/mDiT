@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
-import type { ServerInfo } from "../api";
+import type { ServerInfo } from "../client";
 import { useI18n } from "../i18n";
-import { Badge, Button, IconRefresh, Input, Popover } from "../ui";
+import { Alert, Badge, Button, IconRefresh, Input, Popover, Tooltip } from "../ui";
 import styles from "./BackendPopover.module.scss";
 
 export interface BackendPopoverProps {
@@ -9,6 +9,7 @@ export interface BackendPopoverProps {
   backendUrl: string;
   connectionState: "connecting" | "online" | "offline";
   connectionError: string | null;
+  heartbeatLatencyMs?: number | null;
   onChangeBackendUrl: (url: string) => void;
   onReconnect: () => void;
 }
@@ -18,6 +19,7 @@ export function BackendPopover({
   backendUrl,
   connectionState,
   connectionError,
+  heartbeatLatencyMs = null,
   onChangeBackendUrl,
   onReconnect,
 }: BackendPopoverProps) {
@@ -72,15 +74,16 @@ export function BackendPopover({
       width={340}
       align="end"
       trigger={
-        <button
-          type="button"
-          className={`${styles.connBtn} ${styles[connectionState]}`}
-          onClick={() => setOpen((v) => !v)}
-          title={connectionError || displayBackend}
-        >
-          <span className={styles.dot} aria-hidden="true" />
-          <span>{statusText}</span>
-        </button>
+        <Tooltip content={connectionError || displayBackend}>
+          <button
+            type="button"
+            className={`${styles.connBtn} ${styles[connectionState]}`}
+            onClick={() => setOpen((v) => !v)}
+          >
+            <span className={styles.dot} aria-hidden="true" />
+            <span>{statusText}</span>
+          </button>
+        </Tooltip>
       }
     >
       <div className={styles.body}>
@@ -106,13 +109,15 @@ export function BackendPopover({
           />
         </div>
 
-        {connectionError && <div className={styles.error}>{connectionError}</div>}
+        {connectionError && <Alert tone="error">{connectionError}</Alert>}
 
         {serverInfo && (
           <div className={styles.meta}>
             <div className={styles.metaRow}>
               <span>{messages.backend.currentUrl}</span>
-              <code title={displayBackend}>{displayBackend}</code>
+              <Tooltip content={displayBackend}>
+                <code>{displayBackend}</code>
+              </Tooltip>
             </div>
             <div className={styles.metaRow}>
               <span>{messages.backend.loadedRecipe}</span>
@@ -120,14 +125,22 @@ export function BackendPopover({
             </div>
             <div className={styles.metaRow}>
               <span>{messages.backend.modelsDir}</span>
-              <code title={serverInfo.models_dir}>{serverInfo.models_dir}</code>
+              <Tooltip content={serverInfo.models_dir}>
+                <code>{serverInfo.models_dir}</code>
+              </Tooltip>
             </div>
             <div className={styles.metaRow}>
               <span>{messages.backend.outputDir}</span>
-              <code title={serverInfo.output_dir || ""}>
-                {serverInfo.output_dir || messages.backend.disabled}
-              </code>
+              <Tooltip content={serverInfo.output_dir || undefined}>
+                <code>{serverInfo.output_dir || messages.backend.disabled}</code>
+              </Tooltip>
             </div>
+            {heartbeatLatencyMs !== null && connectionState === "online" && (
+              <div className={styles.metaRow}>
+                <span>{messages.backend.heartbeat}</span>
+                <code>{heartbeatLatencyMs} ms</code>
+              </div>
+            )}
           </div>
         )}
 

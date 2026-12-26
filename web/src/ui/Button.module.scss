@@ -71,16 +71,6 @@
 }
 
 .primary {
-  background: $cta-bg;
-  color: $cta-fg;
-  font-weight: 600;
-
-  &:hover:not(:disabled) {
-    background: $cta-bg-hover;
-  }
-}
-
-.accent {
   background: $accent;
   color: $text-on-accent;
   font-weight: 600;
@@ -112,8 +102,13 @@
 }
 
 .ghostActive {
-  background: $bg-active;
-  color: $text-primary;
+  background: $accent-soft;
+  color: $accent;
+
+  &:hover:not(:disabled) {
+    background: $accent-soft;
+    color: $accent-hover;
+  }
 }
 
 .danger {

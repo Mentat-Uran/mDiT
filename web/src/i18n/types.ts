@@ -77,6 +77,7 @@ export interface Messages {
     loadedRecipe: string;
     modelsDir: string;
     outputDir: string;
+    heartbeat: string;
     notLoaded: string;
     disabled: string;
     resetLocal: string;
@@ -109,6 +110,7 @@ export interface Messages {
     customSize: string;
     resPresets: string;
     resizeHandle: string;
+    generationErrorTitle: string;
   };
 
   // Canvas & gallery stage

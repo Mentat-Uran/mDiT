@@ -23,15 +23,20 @@
 .tip {
   position: fixed;
   z-index: $z-tooltip;
-  max-width: 240px;
-  padding: 7px 10px;
+  max-width: 260px;
+  padding: 5px 9px;
   border-radius: $radius-sm;
   background: $bg-elevated;
   border: 1px solid $border-strong;
   box-shadow: $shadow-md;
   color: $text-primary;
+  font-family: $font-sans;
   font-size: $text-xs;
+  font-weight: 450;
   line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
   pointer-events: none;
-  @include motion-popover(150ms, 120ms);
+  user-select: none;
+  @include motion-popover(140ms, 110ms);
 }

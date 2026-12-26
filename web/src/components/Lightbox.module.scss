@@ -96,7 +96,7 @@
 }
 
 .body {
-  flex: 1;
+  flex: 1 1 0%;
   min-height: 0;
   display: flex;
   overflow: hidden;
@@ -109,10 +109,9 @@
 .viewport {
   position: relative;
   z-index: 1;
-  flex: 1;
+  flex: 1 1 0%;
   min-width: 0;
-  display: grid;
-  place-items: center;
+  min-height: 0;
   overflow: hidden;
   user-select: none;
 
@@ -134,21 +133,47 @@
   z-index: 5;
 }
 
+.stage {
+  position: absolute;
+  inset: 24px 32px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
 .img {
-  max-width: calc(100% - 64px);
-  max-height: calc(100% - 48px);
+  display: block;
   object-fit: contain;
   border-radius: $radius-sm;
-  transition: transform 80ms ease-out;
+  transform-origin: center center;
+  user-select: none;
 }
 
 .imgSwitch {
   @include motion-media;
 }
 
+.fit .img {
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  max-width: 100%;
+  max-height: 100%;
+  width: auto;
+  height: auto;
+  transition: none;
+}
+
 .zoomed .img {
+  position: relative;
+  inset: auto;
+  margin: 0;
+  flex: 0 0 auto;
   max-width: none;
   max-height: none;
+  width: auto;
+  height: auto;
+  transition: transform 110ms $ease-out;
 }
 
 .dragging .img {
@@ -157,6 +182,7 @@
 
 .navBtn {
   position: absolute;
+  z-index: 2;
   top: 50%;
   transform: translateY(-50%);
   width: 38px;
@@ -223,24 +249,6 @@
   gap: 16px;
 }
 
-.section {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.sectionHead {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: $text-xs;
-  font-weight: 600;
-  color: $text-secondary;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-}
-
 .promptBox {
   padding: 10px 12px;
   border-radius: $radius-sm;
@@ -257,61 +265,8 @@
   color: $text-secondary;
 }
 
-.kvGrid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
-}
-
-.kv {
-  padding: 8px 10px;
-  border-radius: $radius-sm;
-  background: $bg-subtle;
-  border: 1px solid $border-hairline;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-
-  span {
-    font-size: 10.5px;
-    color: $text-tertiary;
-    @include truncate;
-  }
-
-  code {
-    font-family: $font-mono;
-    font-size: $text-xs;
-    color: $text-primary;
-    @include truncate;
-  }
-}
-
 .kvFull {
   grid-column: 1 / -1;
-}
-
-.loraRow {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 6px 9px;
-  border-radius: $radius-xs;
-  background: $bg-subtle;
-  border: 1px solid $border-hairline;
-  font-family: $font-mono;
-  font-size: $text-xs;
-
-  code {
-    color: $text-primary;
-    @include truncate;
-  }
-
-  span {
-    color: $accent;
-    flex-shrink: 0;
-  }
 }
 
 .emptyMeta {

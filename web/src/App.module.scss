@@ -8,6 +8,10 @@
   background: $bg-canvas;
 }
 
+.hiddenInput {
+  display: none;
+}
+
 .workspace {
   flex: 1;
   min-height: 0;

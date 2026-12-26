@@ -1,0 +1,239 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { loadSavedBackendUrl, saveBackendUrl } from "../backend";
+import {
+  MditApiError,
+  createMditClient,
+  resolveApiUrl,
+  resolveWsUrl,
+  type ConnectionSnapshot,
+  type WebSocketLike,
+} from "../client";
+import { formatBytes, formatDurationMs } from "../imageActions";
+
+class MockWebSocket implements WebSocketLike {
+  readyState = 0; // CONNECTING
+  onopen: ((ev: Event) => void) | null = null;
+  onmessage: ((ev: MessageEvent) => void) | null = null;
+  onerror: ((ev: Event) => void) | null = null;
+  onclose: ((ev: CloseEvent) => void) | null = null;
+  sent: Array<Record<string, unknown>> = [];
+  closedWith: { code?: number; reason?: string } | null = null;
+
+  constructor(public readonly url: string) {}
+
+  send(data: string): void {
+    this.sent.push(JSON.parse(data) as Record<string, unknown>);
+  }
+
+  close(code?: number, reason?: string): void {
+    this.closedWith = { code, reason };
+    this.readyState = 3;
+    this.onclose?.({ code: code ?? 1000, reason: reason ?? "" } as CloseEvent);
+  }
+
+  open(): void {
+    this.readyState = 1;
+    this.onopen?.(new Event("open"));
+  }
+
+  receive(payload: Record<string, unknown>): void {
+    this.onmessage?.({ data: JSON.stringify(payload) } as MessageEvent);
+  }
+
+  drop(code = 1006, reason = "abnormal disconnect"): void {
+    this.readyState = 3;
+    this.onclose?.({ code, reason } as CloseEvent);
+  }
+}
+
+describe("web/src/client WebSocket transport, heartbeat, and streaming", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    localStorage.clear();
+  });
+
+  it("normalizes backend URLs and resolves HTTP and WebSocket endpoints", () => {
+    expect(resolveApiUrl("", "/v1/outputs/a.png")).toBe("/v1/outputs/a.png");
+    expect(resolveApiUrl("http://127.0.0.1:8080/", "v1/outputs/a.png")).toBe(
+      "http://127.0.0.1:8080/v1/outputs/a.png",
+    );
+    expect(resolveWsUrl("http://127.0.0.1:8080/")).toBe("ws://127.0.0.1:8080/v1/ws");
+    expect(resolveWsUrl("https://gpu.example.com")).toBe("wss://gpu.example.com/v1/ws");
+
+    expect(saveBackendUrl(" http://127.0.0.1:9000/// ")).toBe("http://127.0.0.1:9000");
+    expect(loadSavedBackendUrl()).toBe("http://127.0.0.1:9000");
+    expect(saveBackendUrl("")).toBe("");
+    expect(loadSavedBackendUrl()).toBe("");
+  });
+
+  it("handles heartbeat ping/pong RTT, timeout disconnect, and automatic reconnection", () => {
+    vi.useFakeTimers();
+    const sockets: MockWebSocket[] = [];
+    const client = createMditClient({
+      baseUrl: "http://127.0.0.1:8080",
+      heartbeatIntervalMs: 5000,
+      heartbeatTimeoutMs: 2000,
+      reconnectBaseDelayMs: 500,
+      webSocketFactory: (url) => {
+        const ws = new MockWebSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+    });
+
+    const snapshots: ConnectionSnapshot[] = [];
+    client.onConnectionChange((s) => snapshots.push(s));
+    client.connect();
+
+    expect(sockets).toHaveLength(1);
+    expect(sockets[0].url).toBe("ws://127.0.0.1:8080/v1/ws");
+    expect(snapshots[snapshots.length - 1].state).toBe("connecting");
+
+    // Socket opens -> online + immediate ping
+    sockets[0].open();
+    expect(snapshots[snapshots.length - 1].state).toBe("online");
+    expect(sockets[0].sent[0]).toMatchObject({ type: "ping" });
+
+    // Pong arrives after 25ms -> RTT latency updated
+    const pingTs = Number(sockets[0].sent[0].ts);
+    vi.advanceTimersByTime(25);
+    sockets[0].receive({ type: "pong", ts: pingTs, server_time_ms: Date.now() });
+    expect(snapshots[snapshots.length - 1].latencyMs).toBe(25);
+
+    // Next heartbeat fires at +5s, server never replies -> timeout marks offline after 2s
+    vi.advanceTimersByTime(5000);
+    expect(sockets[0].sent.filter((m) => m.type === "ping")).toHaveLength(2);
+    vi.advanceTimersByTime(2000);
+    expect(snapshots[snapshots.length - 1].state).toBe("offline");
+    expect(snapshots[snapshots.length - 1].error).toMatch(/heartbeat timed out/i);
+
+    // Auto-reconnect fires after 500ms
+    vi.advanceTimersByTime(500);
+    expect(sockets).toHaveLength(2);
+    sockets[1].open();
+    expect(snapshots[snapshots.length - 1].state).toBe("online");
+
+    client.disconnect();
+  });
+
+  it("multiplexes RPC calls, receives server_info push, and streams generate events + errors", async () => {
+    const sockets: MockWebSocket[] = [];
+    const client = createMditClient({
+      baseUrl: "http://127.0.0.1:8080",
+      webSocketFactory: (url) => {
+        const ws = new MockWebSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+    });
+
+    const pushedInfos: string[] = [];
+    client.onServerInfo((info) => pushedInfos.push(info.status));
+    client.connect();
+    const ws = sockets[0];
+    ws.open();
+
+    // Server pushes initial state
+    ws.receive({
+      type: "server_info",
+      data: { status: "ok", device: 0, available_recipes: [] },
+    });
+    expect(pushedInfos).toEqual(["ok"]);
+
+    // RPC call + response
+    const scanPromise = client.scanModels();
+    const scanReq = ws.sent.find((m) => m.type === "scan_models")!;
+    ws.receive({
+      type: "response",
+      id: scanReq.id,
+      ok: true,
+      data: { models_dir: "models", categories: { vae: ["vae/a.safetensors"] } },
+    });
+    const scan = await scanPromise;
+    expect(scan.categories.vae).toEqual(["vae/a.safetensors"]);
+
+    // Generate stream: accepted -> progress -> result
+    const accepted: string[] = [];
+    const stages: string[] = [];
+    const genPromise = client.generateStream(
+      { recipe: "krea2/t2i", params: { prompt: "test" } },
+      {
+        onAccepted: (id) => accepted.push(id),
+        onProgress: (ev) => stages.push(ev.stage),
+      },
+    );
+    const genReq = ws.sent.find((m) => m.type === "generate")!;
+    ws.receive({
+      type: "generate_event",
+      id: genReq.id,
+      event: "accepted",
+      data: { request_id: "req123" },
+    });
+    ws.receive({
+      type: "generate_event",
+      id: genReq.id,
+      event: "progress",
+      data: { stage: "denoise", step: 2, total_steps: 8, step_ms: 420, progress: 0.25 },
+    });
+    ws.receive({
+      type: "generate_event",
+      id: genReq.id,
+      event: "result",
+      data: {
+        request_id: "req123",
+        recipe: "krea2/t2i",
+        width: 1024,
+        height: 1024,
+        seed: 42,
+        mime_type: "image/png",
+        image_bytes: 1234,
+        timings: { total_ms: 2000 },
+        filename: "out.png",
+        url: "/v1/outputs/out.png",
+      },
+    });
+    const out = await genPromise;
+    expect(out.cancelled).toBe(false);
+    expect(accepted).toEqual(["req123"]);
+    expect(stages).toEqual(["denoise"]);
+    expect(out.result?.filename).toBe("out.png");
+
+    // Backend generation error propagates full message via MditApiError
+    const errPromise = client.generateStream({ recipe: "krea2/t2i", params: { prompt: "oom" } });
+    const errReq = ws.sent.filter((m) => m.type === "generate")[1]!;
+    ws.receive({
+      type: "generate_event",
+      id: errReq.id,
+      event: "error",
+      data: { request_id: "req124", error: "CUDA out of memory: alloc 4096 MB" },
+    });
+    await expect(errPromise).rejects.toMatchObject({
+      name: "MditApiError",
+      code: "GENERATION_ERROR",
+      message: "CUDA out of memory: alloc 4096 MB",
+    });
+
+    // Abrupt server disconnect mid-generation rejects with WS_DISCONNECTED (never silent!)
+    const dropPromise = client.generateStream({ recipe: "krea2/t2i", params: { prompt: "drop" } });
+    ws.drop(1006, "server crashed");
+    try {
+      await dropPromise;
+      expect.unreachable("should reject on disconnect");
+    } catch (err) {
+      expect(err).toBeInstanceOf(MditApiError);
+      expect((err as MditApiError).code).toBe("WS_DISCONNECTED");
+    }
+
+    client.disconnect();
+  });
+
+  it("formats byte sizes and durations", () => {
+    expect(formatBytes(512)).toBe("512 B");
+    expect(formatBytes(2048)).toBe("2.0 KB");
+    expect(formatBytes(5 * 1024 * 1024)).toBe("5.00 MB");
+    expect(formatDurationMs(undefined)).toBe("-");
+    expect(formatDurationMs(420)).toBe("420 ms");
+    expect(formatDurationMs(4560)).toBe("4.56 s");
+  });
+});

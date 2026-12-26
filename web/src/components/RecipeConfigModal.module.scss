@@ -75,10 +75,9 @@
   @include motion-press;
 
   &.active {
-    background: $bg-surface;
-    border-color: $border-strong;
+    background: $accent-soft;
+    border-color: $accent;
     color: $text-primary;
-    box-shadow: $shadow-sm;
   }
 }
 
@@ -128,11 +127,10 @@
   padding: 18px 20px;
 }
 
-.detailAnim {
+.detailBody {
   display: flex;
   flex-direction: column;
   gap: 15px;
-  @include motion-step;
 }
 
 .detailHead {
@@ -212,52 +210,6 @@
     font-size: 11px;
     color: $text-tertiary;
   }
-}
-
-.alert {
-  padding: 10px 12px;
-  border-radius: $radius-md;
-  font-size: $text-xs;
-  line-height: 1.45;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.alertError {
-  background: $status-danger-soft;
-  border: 1px solid rgba(242, 108, 108, 0.3);
-  color: $status-danger;
-
-  ul {
-    margin: 0;
-    padding-left: 16px;
-    display: flex;
-    flex-direction: column;
-    gap: 3px;
-  }
-}
-
-.alertSuccess {
-  background: $status-ok-soft;
-  border: 1px solid rgba(52, 211, 153, 0.3);
-  color: $status-ok;
-  flex-direction: row;
-  align-items: center;
-  justify-content: space-between;
-}
-
-.alertWarn {
-  background: $status-warn-soft;
-  border: 1px solid rgba(245, 185, 66, 0.3);
-  color: $status-warn;
-}
-
-.alertHead {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
 }
 
 .field {

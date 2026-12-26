@@ -1,3 +1,4 @@
+import { MditApiError, type MditClient } from "./client";
 import { formatMessage, getMessages, type Locale } from "./i18n";
 
 interface FilePickerAcceptType {
@@ -27,6 +28,22 @@ declare global {
   }
 }
 
+async function fetchImageBlob(
+  client: MditClient,
+  imagePathOrUrl: string,
+  locale: Locale,
+): Promise<Blob> {
+  try {
+    return await client.fetchAssetBlob(imagePathOrUrl);
+  } catch (err) {
+    if (err instanceof MditApiError && err.status !== undefined) {
+      const errMsgs = getMessages(locale).errors;
+      throw new Error(formatMessage(errMsgs.fetchImageFailed, { status: err.status }));
+    }
+    throw err;
+  }
+}
+
 async function blobToPngBlob(blob: Blob, locale: Locale): Promise<Blob> {
   if (blob.type === "image/png") {
     return blob;
@@ -52,34 +69,27 @@ async function blobToPngBlob(blob: Blob, locale: Locale): Promise<Blob> {
 }
 
 export async function copyImageToClipboard(
-  imageUrl: string,
+  client: MditClient,
+  imagePathOrUrl: string,
   locale: Locale = "en",
 ): Promise<void> {
   const errMsgs = getMessages(locale).errors;
   if (!navigator.clipboard || typeof ClipboardItem === "undefined") {
     throw new Error(errMsgs.imageClipboardUnsupported);
   }
-  const resp = await fetch(imageUrl, { cache: "no-store" });
-  if (!resp.ok) {
-    throw new Error(formatMessage(errMsgs.fetchImageFailed, { status: resp.status }));
-  }
-  const rawBlob = await resp.blob();
+  const rawBlob = await fetchImageBlob(client, imagePathOrUrl, locale);
   const pngBlob = await blobToPngBlob(rawBlob, locale);
   await navigator.clipboard.write([new ClipboardItem({ "image/png": pngBlob })]);
 }
 
 export async function saveImageAs(
-  imageUrl: string,
+  client: MditClient,
+  imagePathOrUrl: string,
   filename: string,
   mimeType: string,
   locale: Locale = "en",
 ): Promise<"saved" | "cancelled"> {
-  const errMsgs = getMessages(locale).errors;
-  const resp = await fetch(imageUrl, { cache: "no-store" });
-  if (!resp.ok) {
-    throw new Error(formatMessage(errMsgs.fetchImageFailed, { status: resp.status }));
-  }
-  const blob = await resp.blob();
+  const blob = await fetchImageBlob(client, imagePathOrUrl, locale);
 
   if (typeof window.showSaveFilePicker === "function") {
     const ext = filename.includes(".")

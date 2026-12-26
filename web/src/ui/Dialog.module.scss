@@ -1,19 +1,31 @@
 @use "../styles/tokens" as *;
 
-.backdrop {
+.root {
   position: fixed;
   inset: 0;
   z-index: $z-modal;
-  background: $bg-backdrop;
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
   display: grid;
   place-items: center;
   padding: 20px;
+
+  &[data-state="closed"] {
+    pointer-events: none;
+  }
+}
+
+.backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  background: $bg-backdrop;
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
   @include motion-backdrop;
 }
 
 .card {
+  position: relative;
+  z-index: 1;
   width: min(560px, 100%);
   max-height: min(86vh, 780px);
   background: $bg-surface;
@@ -23,6 +35,7 @@
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  will-change: transform, opacity;
   @include motion-modal;
 }
 

@@ -1,37 +1,24 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type {
-  LoadRecipePayload,
-  MditRequestDocument,
-  OutputItem,
-  RecipeEntry,
-  ScannedModels,
-  ServerInfo,
-  SseProgressEvent,
-} from "./api";
-import {
-  cancelAllRequests,
-  cancelRequest,
-  deleteOutput,
-  fetchOutputs,
-  fetchScannedModels,
-  fetchServerInfo,
-  generateStream,
-  loadRecipe,
-  loadSavedBackendUrl,
-  resolveApiUrl,
-  saveBackendUrl,
-  unloadRecipe,
-} from "./api";
+import type { LoadRecipePayload, OutputItem } from "./client";
 import { CanvasStage } from "./components/CanvasStage";
 import { ComposerPanel } from "./components/ComposerPanel";
 import { HeaderBar } from "./components/HeaderBar";
 import { Lightbox } from "./components/Lightbox";
 import { RecipeConfigModal } from "./components/RecipeConfigModal";
 import { WorkflowDrawer } from "./components/WorkflowDrawer";
+import { useGeneration } from "./hooks/useGeneration";
+import { useRequestJsonIO } from "./hooks/useRequestJsonIO";
+import { useStudioBackend } from "./hooks/useStudioBackend";
+import { useToasts } from "./hooks/useToasts";
 import { useI18n } from "./i18n";
 import { copyImageToClipboard, saveImageAs } from "./imageActions";
-import { validateRequestJsonText } from "./requestValidation";
-import { ToastStack, type ToastMessage } from "./ui";
+import {
+  isExternalFileDrag,
+  isInPageDrag,
+  isJsonRequestFile,
+  isPotentialJsonFileDrag,
+} from "./requestValidation";
+import { ToastStack } from "./ui";
 import styles from "./App.module.scss";
 
 const COMPOSER_WIDTH_KEY = "mdit_composer_width";
@@ -52,23 +39,9 @@ function loadSavedComposerWidth(): number {
 }
 
 export function App() {
-  const { locale, messages, fmt, residencyLabel } = useI18n();
-
-  const [backendUrl, setBackendUrl] = useState<string>(() => loadSavedBackendUrl());
-  const [connectionState, setConnectionState] = useState<
-    "connecting" | "online" | "offline"
-  >("connecting");
-  const [connectionError, setConnectionError] = useState<string | null>(null);
-  const [serverInfo, setServerInfo] = useState<ServerInfo | null>(null);
-  const [scannedModels, setScannedModels] = useState<ScannedModels | null>(null);
-
-  const [selectedRecipeId, setSelectedRecipeId] = useState<string>("");
-  const [paramsByRecipe, setParamsByRecipe] = useState<
-    Record<string, Record<string, unknown>>
-  >({});
-  const [loadDraftByRecipe, setLoadDraftByRecipe] = useState<
-    Record<string, LoadRecipePayload>
-  >({});
+  const { locale, messages, fmt } = useI18n();
+  const { toasts, pushToast } = useToasts();
+  const studio = useStudioBackend();
 
   const [composerOpen, setComposerOpen] = useState(true);
   const [composerWidth, setComposerWidth] = useState<number>(loadSavedComposerWidth);
@@ -78,125 +51,43 @@ export function App() {
   const [workflowOpen, setWorkflowOpen] = useState(false);
   const [configModalOpen, setConfigModalOpen] = useState(false);
   const [isLoadingRecipe, setIsLoadingRecipe] = useState(false);
-  const [importErrors, setImportErrors] = useState<string[]>([]);
-  const [importSuccess, setImportSuccess] = useState<string | null>(null);
   const [globalDragOver, setGlobalDragOver] = useState(false);
-
-  const [outputs, setOutputs] = useState<OutputItem[]>([]);
-  const [selectedFilename, setSelectedFilename] = useState<string | null>(null);
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const [lightboxMounted, setLightboxMounted] = useState(false);
 
-  const [isGenerating, setIsGenerating] = useState(false);
-  const [isCancelling, setIsCancelling] = useState(false);
-  const [activeRequestId, setActiveRequestId] = useState<string | null>(null);
-  const [activeStage, setActiveStage] = useState<string | null>(null);
-  const [progress, setProgress] = useState<SseProgressEvent | null>(null);
-  const [elapsedSec, setElapsedSec] = useState(0);
-  const [lastTimings, setLastTimings] = useState<Record<string, number> | null>(null);
-
-  const abortRef = useRef<AbortController | null>(null);
   const importInputRef = useRef<HTMLInputElement>(null);
   const canvasImageRef = useRef<HTMLImageElement | null>(null);
 
-  const [toasts, setToasts] = useState<ToastMessage[]>([]);
-  const toastSeq = useRef(0);
-
-  const pushToast = useCallback((kind: ToastMessage["kind"], text: string) => {
-    const id = ++toastSeq.current;
-    setToasts((prev) => [...prev, { id, kind, text, closing: false }]);
-    window.setTimeout(() => {
-      setToasts((prev) =>
-        prev.map((t) => (t.id === id ? { ...t, closing: true } : t)),
-      );
-    }, 3400);
-    window.setTimeout(() => {
-      setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 3620);
-  }, []);
-
-  const hydrateFromServerInfo = useCallback((info: ServerInfo) => {
-    setServerInfo(info);
-    setSelectedRecipeId((prev) => {
-      if (info.recipe) return info.recipe;
-      if (prev && info.available_recipes.some((r) => r.id === prev)) return prev;
-      return info.available_recipes[0]?.id ?? "";
-    });
-    setParamsByRecipe((prev) => {
-      const next = { ...prev };
-      for (const r of info.available_recipes) {
-        if (!next[r.id]) {
-          next[r.id] = structuredClone(r.default_params || {});
-        }
-      }
-      return next;
-    });
-    setLoadDraftByRecipe((prev) => {
-      const next = { ...prev };
-      for (const r of info.available_recipes) {
-        if (r.loaded && r.active_models) {
-          next[r.id] = {
-            recipe: r.id,
-            residency: r.residency || r.default_load.residency,
-            models: structuredClone(r.active_models),
-          };
-        } else if (!next[r.id]) {
-          next[r.id] = structuredClone(r.default_load);
-        }
-      }
-      return next;
-    });
-  }, []);
-
-  const loadOutputs = useCallback(
-    async (url: string, selectFilename?: string) => {
-      try {
-        const res = await fetchOutputs(url);
-        setOutputs(res.items);
-        if (selectFilename) {
-          setSelectedFilename(selectFilename);
-        } else {
-          setSelectedFilename((prev) => {
-            if (prev && res.items.some((i) => i.filename === prev)) return prev;
-            return res.items[0]?.filename ?? null;
-          });
-        }
-      } catch (err) {
-        console.error(err);
-      }
+  const gen = useGeneration({
+    client: studio.client,
+    connectionState: studio.connectionState,
+    selectedRecipe: studio.selectedRecipe,
+    isSelectedLoaded: studio.isSelectedLoaded,
+    currentParams: studio.currentParams,
+    onGenerated: async (filename) => {
+      if (filename) studio.setSelectedFilename(filename);
+      await studio.loadOutputs(filename);
     },
-    [],
-  );
+    pushToast,
+  });
 
-  const refreshModelsScan = useCallback(async (url: string) => {
-    try {
-      const scan = await fetchScannedModels(url);
-      setScannedModels(scan);
-    } catch (err) {
-      console.error(err);
-    }
-  }, []);
+  const openConfigModal = useCallback(() => setConfigModalOpen(true), []);
 
-  const connect = useCallback(
-    async (url: string) => {
-      setConnectionState("connecting");
-      setConnectionError(null);
-      try {
-        const info = await fetchServerInfo(url);
-        hydrateFromServerInfo(info);
-        setConnectionState("online");
-        await Promise.all([loadOutputs(url), refreshModelsScan(url)]);
-      } catch (err) {
-        setConnectionState("offline");
-        setConnectionError(err instanceof Error ? err.message : String(err));
-      }
-    },
-    [hydrateFromServerInfo, loadOutputs, refreshModelsScan],
-  );
-
-  useEffect(() => {
-    void connect(backendUrl);
-  }, [backendUrl, connect]);
+  const jsonIO = useRequestJsonIO({
+    serverInfo: studio.serverInfo,
+    scannedModels: studio.scannedModels,
+    selectedRecipe: studio.selectedRecipe,
+    selectedRecipeId: studio.selectedRecipeId,
+    currentLoadDraft: studio.currentLoadDraft,
+    currentParams: studio.currentParams,
+    isGenerating: gen.isGenerating,
+    interruptGeneration: gen.interrupt,
+    setSelectedRecipeId: studio.setSelectedRecipeId,
+    setParamsByRecipe: studio.setParamsByRecipe,
+    setLoadDraftByRecipe: studio.setLoadDraftByRecipe,
+    openConfigModal,
+    pushToast,
+  });
 
   useEffect(() => {
     const onResize = () => setViewportWidth(window.innerWidth);
@@ -231,63 +122,23 @@ export function App() {
     }
   }, []);
 
-  useEffect(() => {
-    if (!isGenerating) return;
-    const startedAt = Date.now();
-    setElapsedSec(0);
-    const id = window.setInterval(() => {
-      setElapsedSec((Date.now() - startedAt) / 1000);
-    }, 150);
-    return () => window.clearInterval(id);
-  }, [isGenerating]);
-
-  const selectedRecipe: RecipeEntry | null =
-    serverInfo?.available_recipes.find((r) => r.id === selectedRecipeId) ??
-    serverInfo?.available_recipes[0] ??
-    null;
-
-  const isSelectedLoaded = Boolean(
-    selectedRecipe && serverInfo?.recipe === selectedRecipe.id,
-  );
-
-  const currentParams: Record<string, unknown> = selectedRecipe
-    ? paramsByRecipe[selectedRecipe.id] ?? selectedRecipe.default_params ?? {}
-    : {};
-
-  const currentLoadDraft: LoadRecipePayload | null = selectedRecipe
-    ? loadDraftByRecipe[selectedRecipe.id] ?? selectedRecipe.default_load
-    : null;
-
-  const selectedItem =
-    outputs.find((item) => item.filename === selectedFilename) ?? outputs[0] ?? null;
-
-  const handleChangeBackendUrl = (next: string) => {
-    setBackendUrl(saveBackendUrl(next));
+  const openRecipeConfig = () => {
+    void studio.refreshModelsScan();
+    setConfigModalOpen(true);
   };
-
-  const interruptActiveGeneration = useCallback(async () => {
-    if (!isGenerating) return;
-    setIsCancelling(true);
-    try {
-      if (activeRequestId) await cancelRequest(backendUrl, activeRequestId);
-      else await cancelAllRequests(backendUrl);
-    } catch {
-      // fallback to aborting stream
-    }
-    abortRef.current?.abort();
-  }, [activeRequestId, backendUrl, isGenerating]);
 
   const handleLoadRecipe = async (payload: LoadRecipePayload) => {
     setIsLoadingRecipe(true);
-    if (isGenerating) {
+    gen.setGenerationError(null);
+    if (gen.isGenerating) {
       pushToast("info", messages.toasts.switchingRecipe);
-      await interruptActiveGeneration();
+      await gen.interrupt();
     }
     try {
-      const info = await loadRecipe(backendUrl, payload);
-      setSelectedRecipeId(payload.recipe);
-      setLoadDraftByRecipe((prev) => ({ ...prev, [payload.recipe]: payload }));
-      hydrateFromServerInfo(info);
+      const info = await studio.client.loadRecipe(payload);
+      studio.setSelectedRecipeId(payload.recipe);
+      studio.setLoadDraftByRecipe((prev) => ({ ...prev, [payload.recipe]: payload }));
+      studio.hydrateFromServerInfo(info);
       setConfigModalOpen(false);
       pushToast(
         "success",
@@ -305,215 +156,23 @@ export function App() {
 
   const handleUnloadRecipe = async () => {
     setIsLoadingRecipe(true);
-    if (isGenerating) await interruptActiveGeneration();
+    gen.setGenerationError(null);
+    if (gen.isGenerating) await gen.interrupt();
     try {
-      const info = await unloadRecipe(backendUrl);
-      hydrateFromServerInfo(info);
+      const info = await studio.client.unloadRecipe();
+      studio.hydrateFromServerInfo(info);
       setConfigModalOpen(false);
       pushToast("info", messages.toasts.unloadedRecipe);
     } catch (err) {
-      pushToast(
-        "error",
-        err instanceof Error ? err.message : messages.toasts.unloadFailed,
-      );
+      pushToast("error", err instanceof Error ? err.message : messages.toasts.unloadFailed);
     } finally {
       setIsLoadingRecipe(false);
     }
   };
 
-  const handleGenerate = async () => {
-    if (!selectedRecipe || !isSelectedLoaded || isGenerating || connectionState !== "online") {
-      return;
-    }
-
-    const controller = new AbortController();
-    abortRef.current = controller;
-    setIsGenerating(true);
-    setIsCancelling(false);
-    setActiveRequestId(null);
-    setActiveStage("accepted");
-    setProgress(null);
-
-    try {
-      const { result, cancelled } = await generateStream(
-        backendUrl,
-        selectedRecipe.id,
-        currentParams,
-        {
-          onAccepted: (reqId) => setActiveRequestId(reqId),
-          onQueued: () => setActiveStage("queued"),
-          onStarted: () => setActiveStage("started"),
-          onProgress: (ev) => {
-            setActiveStage(ev.stage);
-            setProgress(ev);
-          },
-          onCancelled: () => pushToast("info", messages.toasts.generationCancelled),
-        },
-        controller.signal,
-      );
-
-      if (result && !cancelled) {
-        setLastTimings(result.timings);
-        await loadOutputs(backendUrl, result.filename);
-        const totalSec = ((result.timings.total_ms ?? 0) / 1000).toFixed(2);
-        pushToast(
-          "success",
-          fmt(messages.toasts.generationDone, {
-            width: result.width,
-            height: result.height,
-            sec: totalSec,
-          }),
-        );
-      }
-    } catch (err) {
-      if (err instanceof DOMException && err.name === "AbortError") {
-        pushToast("info", messages.toasts.generationAborted);
-      } else {
-        pushToast(
-          "error",
-          err instanceof Error ? err.message : messages.toasts.generationFailed,
-        );
-      }
-    } finally {
-      abortRef.current = null;
-      setIsGenerating(false);
-      setIsCancelling(false);
-      setActiveRequestId(null);
-      setActiveStage(null);
-    }
-  };
-
-  const handleCancelGenerate = async () => {
-    if (!isGenerating || isCancelling) return;
-    setIsCancelling(true);
-    try {
-      if (activeRequestId) await cancelRequest(backendUrl, activeRequestId);
-      else await cancelAllRequests(backendUrl);
-    } catch {
-      abortRef.current?.abort();
-    }
-  };
-
-  const processImportedJsonFile = useCallback(
-    async (file: File) => {
-      setImportErrors([]);
-      setImportSuccess(null);
-
-      const lowerName = file.name.toLowerCase();
-      if (!lowerName.endsWith(".json") && file.type && !file.type.includes("json")) {
-        const msg = fmt(messages.toasts.unsupportedFile, { name: file.name });
-        setImportErrors([msg]);
-        setConfigModalOpen(true);
-        pushToast("error", msg);
-        return;
-      }
-
-      if (file.size > 4 * 1024 * 1024) {
-        const msg = fmt(messages.toasts.fileTooLarge, { name: file.name });
-        setImportErrors([msg]);
-        setConfigModalOpen(true);
-        pushToast("error", msg);
-        return;
-      }
-
-      let rawText: string;
-      try {
-        rawText = await file.text();
-      } catch (err) {
-        const msg = fmt(messages.toasts.fileReadFailed, {
-          error: err instanceof Error ? err.message : String(err),
-        });
-        setImportErrors([msg]);
-        setConfigModalOpen(true);
-        pushToast("error", msg);
-        return;
-      }
-
-      const recipes = serverInfo?.available_recipes ?? [];
-      if (recipes.length === 0) {
-        setImportErrors([messages.toasts.notConnected]);
-        setConfigModalOpen(true);
-        pushToast("error", messages.toasts.notConnected);
-        return;
-      }
-
-      const outcome = validateRequestJsonText(rawText, recipes, scannedModels, locale);
-      if (!outcome.ok || !outcome.recipe || !outcome.loadPayload || !outcome.params) {
-        setImportErrors(outcome.errors);
-        setConfigModalOpen(true);
-        pushToast(
-          "error",
-          fmt(messages.toasts.validationFailedCount, { count: outcome.errors.length }),
-        );
-        return;
-      }
-
-      const targetRecipe = outcome.recipe;
-      if (isGenerating && targetRecipe.id !== selectedRecipeId) {
-        await interruptActiveGeneration();
-      }
-      setSelectedRecipeId(targetRecipe.id);
-      setParamsByRecipe((prev) => ({
-        ...prev,
-        [targetRecipe.id]: outcome.params!,
-      }));
-      setLoadDraftByRecipe((prev) => ({
-        ...prev,
-        [targetRecipe.id]: outcome.loadPayload!,
-      }));
-
-      const lorasCount = Array.isArray(outcome.loadPayload.models?.loras)
-        ? (outcome.loadPayload.models.loras as unknown[]).length
-        : 0;
-      setImportSuccess(
-        fmt(messages.toasts.importSuccessSummary, {
-          name: file.name,
-          recipe: targetRecipe.id,
-          residency: residencyLabel(outcome.loadPayload.residency),
-          loras: lorasCount,
-        }),
-      );
-      setConfigModalOpen(true);
-      pushToast("success", fmt(messages.toasts.importSuccessToast, { name: file.name }));
-    },
-    [
-      fmt,
-      interruptActiveGeneration,
-      isGenerating,
-      locale,
-      messages.toasts,
-      pushToast,
-      residencyLabel,
-      scannedModels,
-      selectedRecipeId,
-      serverInfo,
-    ],
-  );
-
-  const handleExportRequestJson = () => {
-    if (!selectedRecipe) return;
-    const loadCfg = currentLoadDraft ?? selectedRecipe.default_load;
-    const doc: MditRequestDocument = {
-      recipe: selectedRecipe.id,
-      residency: loadCfg.residency,
-      models: loadCfg.models,
-      params: currentParams,
-    };
-    const blob = new Blob([JSON.stringify(doc, null, 2)], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `${selectedRecipe.id.replace("/", "_")}_request.json`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-    pushToast("success", messages.toasts.exportedJson);
-  };
-
   const handleCopy = async (item: OutputItem) => {
     try {
-      await copyImageToClipboard(resolveApiUrl(backendUrl, item.url), locale);
+      await copyImageToClipboard(studio.client, item.url, locale);
       pushToast("success", messages.toasts.copiedImage);
     } catch (err) {
       pushToast("error", err instanceof Error ? err.message : messages.toasts.copyFailed);
@@ -523,7 +182,8 @@ export function App() {
   const handleSaveAs = async (item: OutputItem) => {
     try {
       const status = await saveImageAs(
-        resolveApiUrl(backendUrl, item.url),
+        studio.client,
+        item.url,
         item.filename,
         item.mime_type,
         locale,
@@ -538,13 +198,13 @@ export function App() {
 
   const handleDelete = async (item: OutputItem) => {
     try {
-      await deleteOutput(backendUrl, item.filename);
-      setOutputs((prev) => {
+      await studio.client.deleteOutput(item.filename);
+      studio.setOutputs((prev) => {
         const idx = prev.findIndex((x) => x.filename === item.filename);
         const nextList = prev.filter((x) => x.filename !== item.filename);
-        if (selectedFilename === item.filename) {
+        if (studio.selectedFilename === item.filename) {
           const fallback = nextList[idx] ?? nextList[idx - 1] ?? null;
-          setSelectedFilename(fallback ? fallback.filename : null);
+          studio.setSelectedFilename(fallback ? fallback.filename : null);
           if (!fallback) setLightboxOpen(false);
         }
         return nextList;
@@ -558,11 +218,11 @@ export function App() {
   const handleReuseParams = (item: OutputItem) => {
     const m = item.meta;
     if (!m?.params) return;
-    const targetId = m.recipe || selectedRecipeId;
-    const match = serverInfo?.available_recipes.find((r) => r.id === targetId);
+    const targetId = m.recipe || studio.selectedRecipeId;
+    const match = studio.serverInfo?.available_recipes.find((r) => r.id === targetId);
     if (match) {
-      setSelectedRecipeId(match.id);
-      setParamsByRecipe((prev) => ({
+      studio.setSelectedRecipeId(match.id);
+      studio.setParamsByRecipe((prev) => ({
         ...prev,
         [match.id]: {
           ...structuredClone(match.default_params || {}),
@@ -589,9 +249,15 @@ export function App() {
     <div
       className={styles.shell}
       onDragOver={(e) => {
-        if (configModalOpen) return;
+        if (configModalOpen || !isExternalFileDrag(e.dataTransfer)) return;
         e.preventDefault();
-        if (!globalDragOver) setGlobalDragOver(true);
+        if (isPotentialJsonFileDrag(e.dataTransfer)) {
+          e.dataTransfer.dropEffect = "copy";
+          if (!globalDragOver) setGlobalDragOver(true);
+        } else {
+          e.dataTransfer.dropEffect = "none";
+          if (globalDragOver) setGlobalDragOver(false);
+        }
       }}
       onDragLeave={(e) => {
         if (configModalOpen) return;
@@ -600,10 +266,13 @@ export function App() {
       }}
       onDrop={(e) => {
         if (configModalOpen) return;
-        e.preventDefault();
         setGlobalDragOver(false);
-        const file = e.dataTransfer.files?.[0];
-        if (file) void processImportedJsonFile(file);
+        if (isInPageDrag(e.dataTransfer)) return;
+        const files = Array.from(e.dataTransfer.files ?? []);
+        if (files.length === 0) return;
+        e.preventDefault();
+        const jsonFile = files.find(isJsonRequestFile);
+        if (jsonFile) void jsonIO.importJsonFile(jsonFile);
       }}
     >
       {globalDragOver && !configModalOpen && (
@@ -619,60 +288,60 @@ export function App() {
         ref={importInputRef}
         type="file"
         accept=".json,application/json"
-        style={{ display: "none" }}
+        className={styles.hiddenInput}
         onChange={(e) => {
           const file = e.target.files?.[0];
           e.target.value = "";
-          if (file) void processImportedJsonFile(file);
+          if (file) void jsonIO.importJsonFile(file);
         }}
       />
 
       <HeaderBar
-        serverInfo={serverInfo}
-        selectedRecipeId={selectedRecipeId}
-        onOpenRecipeConfig={() => {
-          void refreshModelsScan(backendUrl);
-          setConfigModalOpen(true);
-        }}
-        isLoadingRecipe={isLoadingRecipe || Boolean(serverInfo?.loading_recipe)}
+        serverInfo={studio.serverInfo}
+        selectedRecipeId={studio.selectedRecipeId}
+        onOpenRecipeConfig={openRecipeConfig}
+        isLoadingRecipe={isLoadingRecipe || Boolean(studio.serverInfo?.loading_recipe)}
         composerOpen={composerOpen}
         onToggleComposer={() => setComposerOpen((v) => !v)}
         workflowOpen={workflowOpen}
         onToggleWorkflow={() => setWorkflowOpen((v) => !v)}
         onImportRequestJson={() => importInputRef.current?.click()}
-        onExportRequestJson={handleExportRequestJson}
-        backendUrl={backendUrl}
-        onChangeBackendUrl={handleChangeBackendUrl}
-        connectionState={connectionState}
-        connectionError={connectionError}
-        onReconnect={() => void connect(backendUrl)}
+        onExportRequestJson={jsonIO.exportJson}
+        backendUrl={studio.backendUrl}
+        onChangeBackendUrl={studio.changeBackendUrl}
+        connectionState={studio.connectionState}
+        connectionError={studio.connectionError}
+        heartbeatLatencyMs={studio.heartbeatLatencyMs}
+        onReconnect={() => studio.client.reconnect()}
       />
 
       <main className={styles.workspace}>
         <ComposerPanel
           open={composerOpen}
-          recipe={selectedRecipe}
-          params={currentParams}
+          recipe={studio.selectedRecipe}
+          params={studio.currentParams}
           onChangeParams={(next) => {
-            if (!selectedRecipe) return;
-            setParamsByRecipe((prev) => ({ ...prev, [selectedRecipe.id]: next }));
+            if (!studio.selectedRecipe) return;
+            studio.setParamsByRecipe((prev) => ({
+              ...prev,
+              [studio.selectedRecipe!.id]: next,
+            }));
           }}
-          baseUrl={backendUrl}
-          outputs={outputs}
-          isLoaded={isSelectedLoaded}
+          baseUrl={studio.backendUrl}
+          outputs={studio.outputs}
+          isLoaded={studio.isSelectedLoaded}
           isLoadingRecipe={isLoadingRecipe}
-          isGenerating={isGenerating}
-          isCancelling={isCancelling}
-          canGenerate={connectionState === "online"}
-          progress={progress}
-          activeStage={activeStage}
-          elapsedSec={elapsedSec}
-          onGenerate={() => void handleGenerate()}
-          onCancel={() => void handleCancelGenerate()}
-          onOpenRecipeConfig={() => {
-            void refreshModelsScan(backendUrl);
-            setConfigModalOpen(true);
-          }}
+          isGenerating={gen.isGenerating}
+          isCancelling={gen.isCancelling}
+          canGenerate={studio.connectionState === "online"}
+          progress={gen.progress}
+          activeStage={gen.activeStage}
+          elapsedSec={gen.elapsedSec}
+          generationError={gen.generationError}
+          onDismissError={() => gen.setGenerationError(null)}
+          onGenerate={() => void gen.generate()}
+          onCancel={() => void gen.cancel()}
+          onOpenRecipeConfig={openRecipeConfig}
           width={effectiveComposerWidth}
           minWidth={MIN_COMPOSER_WIDTH}
           maxWidth={maxComposerWidth}
@@ -681,15 +350,15 @@ export function App() {
         />
 
         <CanvasStage
-          baseUrl={backendUrl}
-          items={outputs}
-          selected={selectedItem}
-          isGenerating={isGenerating}
+          baseUrl={studio.backendUrl}
+          items={studio.outputs}
+          selected={studio.selectedItem}
+          isGenerating={gen.isGenerating}
           hideImage={lightboxOpen || lightboxMounted}
           imageRef={canvasImageRef}
-          onSelect={(item) => setSelectedFilename(item.filename)}
-          onRefresh={() => void loadOutputs(backendUrl)}
-          onZoom={() => selectedItem && setLightboxOpen(true)}
+          onSelect={(item) => studio.setSelectedFilename(item.filename)}
+          onRefresh={() => void studio.loadOutputs()}
+          onZoom={() => studio.selectedItem && setLightboxOpen(true)}
           onCopy={(item) => void handleCopy(item)}
           onSaveAs={(item) => void handleSaveAs(item)}
           onDelete={handleDelete}
@@ -701,58 +370,51 @@ export function App() {
       <WorkflowDrawer
         open={workflowOpen}
         onClose={() => setWorkflowOpen(false)}
-        recipe={selectedRecipe}
-        params={currentParams}
-        activeStage={activeStage}
-        isGenerating={isGenerating}
-        progress={progress}
-        lastTimings={lastTimings ?? selectedItem?.meta?.timings ?? null}
-        onOpenRecipeConfig={() => {
-          void refreshModelsScan(backendUrl);
-          setConfigModalOpen(true);
-        }}
+        recipe={studio.selectedRecipe}
+        params={studio.currentParams}
+        activeStage={gen.activeStage}
+        isGenerating={gen.isGenerating}
+        progress={gen.progress}
+        lastTimings={gen.lastTimings ?? studio.selectedItem?.meta?.timings ?? null}
+        onOpenRecipeConfig={openRecipeConfig}
       />
 
-      {(serverInfo?.available_recipes.length ?? 0) > 0 && (
+      {(studio.serverInfo?.available_recipes.length ?? 0) > 0 && (
         <RecipeConfigModal
           open={configModalOpen}
-          recipes={serverInfo!.available_recipes}
-          activeRecipeId={selectedRecipeId}
-          loadedRecipeId={serverInfo?.recipe ?? null}
-          scanned={scannedModels}
-          draftsByRecipe={loadDraftByRecipe}
+          recipes={studio.serverInfo!.available_recipes}
+          activeRecipeId={studio.selectedRecipeId}
+          loadedRecipeId={studio.serverInfo?.recipe ?? null}
+          scanned={studio.scannedModels}
+          draftsByRecipe={studio.loadDraftByRecipe}
           isLoading={isLoadingRecipe}
-          isGenerating={isGenerating}
-          importErrors={importErrors}
-          importSuccess={importSuccess}
+          isGenerating={gen.isGenerating}
+          importErrors={jsonIO.importErrors}
+          importSuccess={jsonIO.importSuccess}
           onUpdateDraft={(recipeId, draft) =>
-            setLoadDraftByRecipe((prev) => ({ ...prev, [recipeId]: draft }))
+            studio.setLoadDraftByRecipe((prev) => ({ ...prev, [recipeId]: draft }))
           }
-          onClearImportFeedback={() => {
-            setImportErrors([]);
-            setImportSuccess(null);
-          }}
-          onRefreshScan={() => void refreshModelsScan(backendUrl)}
+          onClearImportFeedback={jsonIO.clearImportFeedback}
+          onRefreshScan={() => void studio.refreshModelsScan()}
           onLoad={handleLoadRecipe}
           onUnload={handleUnloadRecipe}
           onImportRequestJson={() => importInputRef.current?.click()}
-          onDropJsonFile={processImportedJsonFile}
+          onDropJsonFile={jsonIO.importJsonFile}
           onClose={() => {
-            setImportErrors([]);
-            setImportSuccess(null);
+            jsonIO.clearImportFeedback();
             setConfigModalOpen(false);
           }}
         />
       )}
 
       <Lightbox
-        open={lightboxOpen && Boolean(selectedItem)}
-        baseUrl={backendUrl}
-        items={outputs}
-        current={selectedItem}
+        open={lightboxOpen && Boolean(studio.selectedItem)}
+        baseUrl={studio.backendUrl}
+        items={studio.outputs}
+        current={studio.selectedItem}
         getAnchorRect={() => canvasImageRef.current?.getBoundingClientRect() ?? null}
         onMountedChange={setLightboxMounted}
-        onSelect={(item) => setSelectedFilename(item.filename)}
+        onSelect={(item) => studio.setSelectedFilename(item.filename)}
         onClose={() => setLightboxOpen(false)}
         onCopy={(item) => void handleCopy(item)}
         onSaveAs={(item) => void handleSaveAs(item)}

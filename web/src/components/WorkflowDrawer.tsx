@@ -1,8 +1,8 @@
 import { useMemo, useState } from "react";
-import type { PipelineNode, RecipeEntry, SseProgressEvent } from "../api";
+import type { GenerateProgressEvent, PipelineNode, RecipeEntry } from "../client";
 import { useI18n } from "../i18n";
 import { formatDurationMs } from "../imageActions";
-import { Badge, Button, Drawer } from "../ui";
+import { Badge, Button, Drawer, Tooltip } from "../ui";
 import styles from "./WorkflowDrawer.module.scss";
 
 export interface WorkflowDrawerProps {
@@ -12,7 +12,7 @@ export interface WorkflowDrawerProps {
   params: Record<string, unknown>;
   activeStage: string | null;
   isGenerating: boolean;
-  progress: SseProgressEvent | null;
+  progress: GenerateProgressEvent | null;
   lastTimings: Record<string, number> | null;
   onOpenRecipeConfig: () => void;
 }
@@ -208,9 +208,9 @@ export function WorkflowDrawer({
                     </div>
                     <span className={styles.nodePrecision}>{node.precision}</span>
                     {node.subtitle && (
-                      <span className={styles.nodeSub} title={node.subtitle}>
-                        {node.subtitle}
-                      </span>
+                      <Tooltip content={node.subtitle}>
+                        <span className={styles.nodeSub}>{node.subtitle}</span>
+                      </Tooltip>
                     )}
                   </button>
 
@@ -251,7 +251,9 @@ export function WorkflowDrawer({
                       const name = lora.name || lora.path || "";
                       return (
                         <div key={`${name}-${idx}`} className={styles.loraItem}>
-                          <code title={name}>{name}</code>
+                          <Tooltip content={name}>
+                            <code>{name}</code>
+                          </Tooltip>
                           <span>{lora.strength.toFixed(2)}</span>
                         </div>
                       );

@@ -1,7 +1,9 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { handleExitAnimationEnd } from "./floating";
 import { IconCheck, IconChevronDown } from "./Icons";
 import { ScrollArea } from "./ScrollArea";
+import { Tooltip } from "./Tooltip";
 import { useAnimatedPresence } from "./useAnimatedPresence";
 import styles from "./Select.module.scss";
 
@@ -38,7 +40,7 @@ export function Select({
   onChange,
 }: SelectProps) {
   const [open, setOpen] = useState(false);
-  const { mounted, state } = useAnimatedPresence(open, 150);
+  const { mounted, state, finishExit } = useAnimatedPresence(open, 220);
   const [focusIdx, setFocusIdx] = useState(0);
   const [pos, setPos] = useState<{
     top: number;
@@ -183,6 +185,7 @@ export function Select({
               minWidth: pos.width,
               maxWidth: Math.max(pos.width, 340),
             }}
+            onAnimationEnd={(e) => handleExitAnimationEnd(e, open, finishExit)}
           >
             <ScrollArea className={styles.menuScroll} contentClassName={styles.menuList}>
               {options.map((opt, idx) => {
@@ -208,12 +211,11 @@ export function Select({
                     }}
                   >
                     <div className={styles.optionMain}>
-                      <span
-                        className={`${styles.optionLabel} ${mono ? styles.mono : ""}`}
-                        title={opt.label}
-                      >
-                        {opt.label}
-                      </span>
+                      <Tooltip content={opt.label}>
+                        <span className={`${styles.optionLabel} ${mono ? styles.mono : ""}`}>
+                          {opt.label}
+                        </span>
+                      </Tooltip>
                       {opt.subtitle && (
                         <span className={styles.optionSub}>{opt.subtitle}</span>
                       )}

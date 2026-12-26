@@ -1,0 +1,82 @@
+@use "../styles/tokens" as *;
+
+.section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: $text-xs;
+  font-weight: 600;
+  color: $text-secondary;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.kvGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.kv {
+  padding: 8px 10px;
+  border-radius: $radius-sm;
+  background: $bg-subtle;
+  border: 1px solid $border-hairline;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+
+  span {
+    font-size: 10.5px;
+    color: $text-tertiary;
+    @include truncate;
+  }
+
+  code {
+    font-family: $font-mono;
+    font-size: $text-xs;
+    color: $text-primary;
+    @include truncate;
+  }
+}
+
+.kvFull {
+  grid-column: 1 / -1;
+}
+
+.loraList {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.loraRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: $radius-xs;
+  background: $bg-subtle;
+  border: 1px solid $border-hairline;
+  font-family: $font-mono;
+  font-size: $text-xs;
+
+  code {
+    color: $text-primary;
+    @include truncate;
+  }
+
+  span {
+    color: $accent;
+    flex-shrink: 0;
+  }
+}

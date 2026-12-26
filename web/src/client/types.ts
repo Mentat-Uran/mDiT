@@ -1,0 +1,229 @@
+// Wire protocol DTOs & schema contracts mirroring `src/server.rs` and `src/recipes/*`.
+// Layer boundary: zero React, DOM, localStorage, or UI i18n dependencies.
+
+export type ConnectionState = "connecting" | "online" | "offline";
+
+export interface ConnectionSnapshot {
+  state: ConnectionState;
+  error: string | null;
+  latencyMs: number | null;
+}
+
+export interface SelectOption {
+  value: string;
+  label: string;
+}
+
+export interface ResolutionPreset {
+  label: string;
+  tag: string;
+  width: number;
+  height: number;
+}
+
+export interface FieldSpec {
+  key: string;
+  label: string;
+  group: "primary" | "sampling" | "advanced" | string;
+  widget:
+    | "textarea"
+    | "text"
+    | "integer"
+    | "number"
+    | "seed"
+    | "boolean"
+    | "select"
+    | "resolution"
+    | "image"
+    | "image_list"
+    | string;
+  default: unknown;
+  required?: boolean;
+  placeholder?: string;
+  description?: string;
+  rows?: number;
+  min?: number;
+  max?: number;
+  step?: number;
+  options?: SelectOption[];
+  width_key?: string;
+  height_key?: string;
+  presets?: ResolutionPreset[];
+}
+
+export interface ModelFieldSpec {
+  key: string;
+  label: string;
+  kind: "model_file" | "lora_list" | string;
+  category: string;
+  required: boolean;
+}
+
+export interface LoraEntry {
+  name?: string;
+  path?: string;
+  strength: number;
+}
+
+export interface PipelineNode {
+  id: string;
+  stage: string;
+  title: string;
+  subtitle: string;
+  kind: "input" | "encoder" | "adapter" | "diffusion" | "decoder" | "output";
+  precision: string;
+  items?: LoraEntry[];
+  details: Record<string, string>;
+}
+
+export interface PipelineEdge {
+  from: string;
+  to: string;
+  label: string;
+}
+
+export interface PipelineSpec {
+  nodes: PipelineNode[];
+  edges: PipelineEdge[];
+}
+
+export interface LoadRecipePayload {
+  recipe: string;
+  residency: string;
+  models: Record<string, unknown>;
+}
+
+export interface MditRequestDocument {
+  recipe: string;
+  residency?: string;
+  models?: Record<string, unknown>;
+  params?: Record<string, unknown>;
+}
+
+export interface RecipeEntry {
+  id: string;
+  family: string;
+  label: string;
+  description: string;
+  active: boolean;
+  loaded: boolean;
+  residency_options: string[];
+  model_schema: ModelFieldSpec[];
+  request_schema: FieldSpec[];
+  default_load: LoadRecipePayload;
+  default_params: Record<string, unknown>;
+  residency: string | null;
+  startup_load_ms: number | null;
+  active_models: Record<string, unknown> | null;
+  pipeline: PipelineSpec | null;
+}
+
+export interface ServerInfo {
+  status: string;
+  runtime?: string;
+  device: number;
+  recipe: string | null;
+  residency: string | null;
+  startup_load_ms: number;
+  loading_recipe: string | null;
+  busy: boolean;
+  active_requests: number;
+  models_dir: string;
+  output_dir: string | null;
+  active_models: Record<string, unknown> | null;
+  pipeline: PipelineSpec | null;
+  available_recipes: RecipeEntry[];
+}
+
+export interface ScannedModels {
+  models_dir: string;
+  categories: Record<string, string[]>;
+}
+
+export interface OutputMeta {
+  recipe?: string;
+  residency?: string;
+  models?: Record<string, unknown>;
+  params?: Record<string, unknown>;
+  // Backward-read tolerance for previously saved outputs
+  prompt?: string;
+  seed?: number;
+  timings?: Record<string, number>;
+  created_at_ms?: number;
+}
+
+export interface OutputItem {
+  filename: string;
+  url: string;
+  mime_type: string;
+  size_bytes: number;
+  width: number | null;
+  height: number | null;
+  modified_ms: number;
+  meta: OutputMeta | null;
+}
+
+export interface OutputsListResponse {
+  output_dir: string | null;
+  items: OutputItem[];
+}
+
+export interface DeleteOutputResponse {
+  deleted: boolean;
+  filename: string;
+}
+
+export interface CancelRequestResponse {
+  request_id: string;
+  cancelled: boolean;
+}
+
+export interface CancelAllResponse {
+  cancelled_count: number;
+}
+
+export interface GenerateProgressEvent {
+  request_id?: string;
+  stage: string;
+  step: number;
+  total_steps: number;
+  step_ms: number;
+  progress: number;
+}
+
+export interface GenerateRequest {
+  recipe: string;
+  params: Record<string, unknown>;
+  save_name?: string | null;
+  return_base64?: boolean;
+}
+
+export interface GenerateResult {
+  request_id: string;
+  recipe: string;
+  width: number;
+  height: number;
+  seed: number;
+  mime_type: string;
+  image_bytes: number;
+  timings: Record<string, number>;
+  saved_path?: string;
+  filename?: string;
+  url?: string;
+  image_base64?: string;
+}
+
+export interface StreamCallbacks {
+  onAccepted?: (requestId: string) => void;
+  onQueued?: (payload: { request_id: string }) => void;
+  onStarted?: (payload: Record<string, unknown>) => void;
+  onProgress?: (payload: GenerateProgressEvent) => void;
+  onResult?: (payload: GenerateResult) => void;
+  onCancelled?: (reason: string) => void;
+  onError?: (message: string) => void;
+}
+
+export interface StreamOutcome {
+  result: GenerateResult | null;
+  cancelled: boolean;
+}

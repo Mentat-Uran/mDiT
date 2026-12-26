@@ -24,15 +24,11 @@
   --text-tertiary: #6a6d7b;
   --text-on-accent: #ffffff;
 
-  // Restrained studio indigo for focus/selection; clean monochrome white for primary CTA
-  --accent: #7c85f5;
-  --accent-hover: #8f97fa;
-  --accent-soft: rgba(124, 133, 245, 0.15);
-  --accent-ring: rgba(124, 133, 245, 0.55);
-
-  --cta-bg: #f4f4f6;
-  --cta-bg-hover: #ffffff;
-  --cta-fg: #0c0c0f;
+  // Unified studio indigo theme accent
+  --accent: #6870f4;
+  --accent-hover: #7b83f8;
+  --accent-soft: rgba(104, 112, 244, 0.16);
+  --accent-ring: rgba(104, 112, 244, 0.55);
 
   --status-ok: #34d399;
   --status-ok-soft: rgba(52, 211, 153, 0.13);
@@ -77,10 +73,6 @@
   --accent-hover: #4249c7;
   --accent-soft: rgba(79, 87, 220, 0.12);
   --accent-ring: rgba(79, 87, 220, 0.4);
-
-  --cta-bg: #14151a;
-  --cta-bg-hover: #252730;
-  --cta-fg: #ffffff;
 
   --status-ok: #10a370;
   --status-ok-soft: rgba(16, 163, 112, 0.11);
