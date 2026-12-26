@@ -1,0 +1,138 @@
+@use "../styles/tokens" as *;
+
+.header {
+  height: $header-height;
+  padding: 0 12px;
+  background: $bg-surface;
+  border-bottom: 1px solid $border-hairline;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-shrink: 0;
+  z-index: $z-header;
+}
+
+.left,
+.right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  user-select: none;
+  padding: 0 4px;
+}
+
+.mark {
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  background: $cta-bg;
+  color: $cta-fg;
+  font-family: $font-mono;
+  font-weight: 700;
+  font-size: 13px;
+  display: grid;
+  place-items: center;
+  letter-spacing: -0.04em;
+}
+
+.brandName {
+  font-size: $text-md;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: $text-primary;
+}
+
+.divider {
+  width: 1px;
+  height: 18px;
+  background: $border-hairline;
+  margin: 0 2px;
+}
+
+.recipeTrigger {
+  height: 32px;
+  max-width: min(360px, 44vw);
+  padding: 0 10px;
+  border-radius: $radius-sm;
+  border: 1px solid $border-subtle;
+  background: $bg-subtle;
+  color: $text-primary;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  min-width: 0;
+  @include interactive-button;
+
+  &:hover:not(:disabled) {
+    background: $bg-hover;
+    border-color: $border-strong;
+  }
+
+  &:focus-visible {
+    @include focus-ring;
+  }
+
+  &:disabled {
+    opacity: 0.48;
+    cursor: not-allowed;
+  }
+}
+
+.recipeDot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: $text-tertiary;
+  flex-shrink: 0;
+}
+
+.recipeDotLoaded {
+  background: $status-ok;
+  @include status-dot-halo;
+}
+
+.recipeDotLoading {
+  background: $status-warn;
+  @include motion-pulse;
+}
+
+.recipeName {
+  font-size: $text-sm;
+  font-weight: 500;
+  @include truncate;
+}
+
+.recipeMeta {
+  font-family: $font-mono;
+  font-size: 10.5px;
+  color: $text-tertiary;
+  padding: 1px 6px;
+  border-radius: $radius-pill;
+  background: $bg-hover;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.localeBtn {
+  font-family: $font-mono;
+  font-size: $text-xs;
+  font-weight: 600;
+  min-width: 34px;
+}
+
+@media (max-width: 760px) {
+  .brandName,
+  .recipeMeta,
+  .hideMobile {
+    display: none;
+  }
+}

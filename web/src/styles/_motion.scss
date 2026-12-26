@@ -1,0 +1,194 @@
+// Unified motion tokens & reusable semantic motion mixins.
+// All @keyframes and --kf-* tokens live in base.scss; referencing keyframes
+// via animation-name: var(--kf-*) prevents CSS Modules from hashing
+// animation-name across *.module.scss boundaries while keeping a single
+// global @keyframes definition.
+
+$ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+$ease-in: cubic-bezier(0.4, 0, 1, 1);
+$ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+
+$dur-fast: 160ms;
+$dur-normal: 220ms;
+$dur-slow: 280ms;
+
+// Simple one-way fade (static overlays / bars)
+@mixin motion-fade($dur: $dur-fast) {
+  animation: $dur $ease-out both;
+  animation-name: var(--kf-fade-in);
+}
+
+// Symmetric backdrop enter + exit (controlled by data-state="open" | "closed")
+@mixin motion-backdrop($enter: 200ms, $exit: 180ms) {
+  &[data-state="open"] {
+    animation: $enter $ease-out both;
+    animation-name: var(--kf-fade-in);
+  }
+
+  &[data-state="closed"] {
+    pointer-events: none;
+    animation: $exit $ease-out both;
+    animation-name: var(--kf-fade-out);
+  }
+}
+
+// Symmetric centered modal card enter + exit
+@mixin motion-modal($enter: 220ms, $exit: 180ms) {
+  &[data-state="open"] {
+    animation: $enter $ease-out both;
+    animation-name: var(--kf-modal-in);
+  }
+
+  &[data-state="closed"] {
+    pointer-events: none;
+    animation: $exit $ease-out both;
+    animation-name: var(--kf-modal-out);
+  }
+}
+
+// Symmetric direction-aware popover / menu / select / tooltip enter + exit
+// Controlled by data-side="bottom" | "top" and data-state="open" | "closed"
+@mixin motion-popover($enter: 180ms, $exit: 140ms) {
+  transform-origin: top center;
+
+  &[data-side="bottom"][data-state="open"] {
+    transform-origin: top center;
+    animation: $enter $ease-out both;
+    animation-name: var(--kf-pop-down-in);
+  }
+
+  &[data-side="bottom"][data-state="closed"] {
+    transform-origin: top center;
+    pointer-events: none;
+    animation: $exit $ease-out both;
+    animation-name: var(--kf-pop-down-out);
+  }
+
+  &[data-side="top"][data-state="open"] {
+    transform-origin: bottom center;
+    animation: $enter $ease-out both;
+    animation-name: var(--kf-pop-up-in);
+  }
+
+  &[data-side="top"][data-state="closed"] {
+    transform-origin: bottom center;
+    pointer-events: none;
+    animation: $exit $ease-out both;
+    animation-name: var(--kf-pop-up-out);
+  }
+}
+
+// Symmetric overlay drawer enter + exit from screen edge
+@mixin motion-drawer($from: right, $enter: 260ms, $exit: 220ms) {
+  &[data-state="open"] {
+    animation: $enter $ease-out both;
+    @if $from == left {
+      animation-name: var(--kf-drawer-left-in);
+    } @else {
+      animation-name: var(--kf-drawer-right-in);
+    }
+  }
+
+  &[data-state="closed"] {
+    pointer-events: none;
+    animation: $exit $ease-out both;
+    @if $from == left {
+      animation-name: var(--kf-drawer-left-out);
+    } @else {
+      animation-name: var(--kf-drawer-right-out);
+    }
+  }
+}
+
+// Content / tab / detail / inspector swaps
+@mixin motion-step {
+  animation: 200ms $ease-out both;
+  animation-name: var(--kf-step-in);
+}
+
+// Media & image reveals (canvas stage, lightbox prev/next switch)
+@mixin motion-media {
+  animation: 240ms $ease-out both;
+  animation-name: var(--kf-image-in);
+}
+
+// Symmetric notification toast enter + exit
+@mixin motion-toast {
+  &[data-state="open"] {
+    animation: 240ms $ease-spring both;
+    animation-name: var(--kf-toast-in);
+  }
+
+  &[data-state="closed"] {
+    pointer-events: none;
+    animation: 180ms $ease-out both;
+    animation-name: var(--kf-toast-out);
+  }
+}
+
+// Unified tactile press feedback for clickable buttons, rows, and cards
+@mixin motion-press($scale: 0.985) {
+  &:active:not(:disabled) {
+    transform: scale($scale);
+  }
+}
+
+// Smooth fade-in/fade-out transitions for input / field outer glow, border & fill
+@mixin interactive-field {
+  box-shadow: 0 0 0 3px transparent;
+  transition:
+    background-color 180ms $ease-out,
+    border-color 180ms $ease-out,
+    box-shadow 220ms $ease-out,
+    color 180ms $ease-out;
+}
+
+// Smooth fade-in/fade-out transitions for button fill, border, focus ring & press
+@mixin interactive-button($press-scale: 0.985) {
+  box-shadow:
+    0 0 0 2px transparent,
+    0 0 0 4px transparent;
+  transition:
+    background-color 180ms $ease-out,
+    border-color 180ms $ease-out,
+    color 180ms $ease-out,
+    box-shadow 220ms $ease-out,
+    filter 180ms $ease-out,
+    transform 140ms $ease-out;
+
+  @include motion-press($press-scale);
+}
+
+// Active progress / loading sheen sweep (requires positioned host)
+@mixin motion-shimmer($highlight: rgba(255, 255, 255, 0.34), $width: 45%) {
+  position: relative;
+  overflow: hidden;
+
+  &::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    width: $width;
+    background: linear-gradient(90deg, transparent, $highlight, transparent);
+    pointer-events: none;
+    animation: 1.55s ease-in-out infinite;
+    animation-name: var(--kf-shimmer);
+  }
+}
+
+// Active / loading indicator pulse
+@mixin motion-pulse {
+  animation: 1.3s ease-in-out infinite;
+  animation-name: var(--kf-pulse);
+}
+
+// Active running stage / canvas ring glow
+@mixin motion-glow {
+  animation: 1.8s ease-in-out infinite;
+  animation-name: var(--kf-glow-pulse);
+}
+
+// Soft status halo ring for online / loaded indicator dots
+@mixin status-dot-halo($soft-color: var(--status-ok-soft)) {
+  box-shadow: 0 0 0 3px $soft-color;
+}

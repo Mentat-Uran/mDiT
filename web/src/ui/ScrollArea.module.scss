@@ -1,0 +1,142 @@
+@use "../styles/tokens" as *;
+
+.root {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.viewport {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  max-height: inherit;
+  @include hide-native-scrollbar;
+}
+
+.vertical .viewport {
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+.horizontal .viewport {
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.both .viewport {
+  overflow: auto;
+}
+
+.content {
+  box-sizing: border-box;
+}
+
+.vertical .content {
+  width: 100%;
+  min-width: 0;
+  min-height: 100%;
+}
+
+.horizontal .content {
+  width: max-content;
+  min-width: 100%;
+}
+
+.both .content {
+  width: max-content;
+  min-width: 100%;
+  min-height: 100%;
+}
+
+// Overlay scrollbar tracks (zero layout footprint, smooth auto-hide)
+.trackY,
+.trackX {
+  position: absolute;
+  z-index: 6;
+  opacity: 0;
+  pointer-events: none;
+  user-select: none;
+  touch-action: none;
+  transition: opacity 280ms ease-out;
+
+  &.visible,
+  &.dragging {
+    opacity: 1;
+    pointer-events: auto;
+    transition: opacity 110ms ease-out;
+  }
+}
+
+.trackY {
+  top: 3px;
+  right: 3px;
+  bottom: 3px;
+  width: 9px;
+
+  &.withCorner {
+    bottom: 12px;
+  }
+}
+
+.trackX {
+  left: 3px;
+  right: 3px;
+  bottom: 3px;
+  height: 9px;
+
+  &.withCorner {
+    right: 12px;
+  }
+}
+
+.thumbY,
+.thumbX {
+  position: absolute;
+  border-radius: $radius-pill;
+  background: var(--scrollbar-thumb);
+  will-change: transform;
+  cursor: default;
+}
+
+.thumbY {
+  top: 0;
+  right: 1px;
+  width: 4px;
+  transition:
+    width 130ms $ease-out,
+    background 130ms $ease-out;
+}
+
+.thumbX {
+  left: 0;
+  bottom: 1px;
+  height: 4px;
+  transition:
+    height 130ms $ease-out,
+    background 130ms $ease-out;
+}
+
+.trackY:hover .thumbY,
+.trackY.dragging .thumbY {
+  width: 6px;
+  background: var(--scrollbar-thumb-hover);
+}
+
+.trackY.dragging .thumbY {
+  background: var(--scrollbar-thumb-active);
+}
+
+.trackX:hover .thumbX,
+.trackX.dragging .thumbX {
+  height: 6px;
+  background: var(--scrollbar-thumb-hover);
+}
+
+.trackX.dragging .thumbX {
+  background: var(--scrollbar-thumb-active);
+}

@@ -334,7 +334,7 @@ export async function generateStream(
   }
 
   if (!resp.body) {
-    throw new Error("服务端未返回可读的事件流。");
+    throw new Error("Server did not return a readable event stream.");
   }
 
   const reader = resp.body.getReader();
@@ -376,9 +376,9 @@ export async function generateStream(
       callbacks.onResult?.(finalResult);
     } else if (evName === "cancelled") {
       wasCancelled = true;
-      callbacks.onCancelled?.(String(parsed.reason || "已取消"));
+      callbacks.onCancelled?.(String(parsed.reason || "Cancelled"));
     } else if (evName === "error") {
-      const msg = String(parsed.error || "生成失败");
+      const msg = String(parsed.error || "Generation failed");
       callbacks.onError?.(msg);
       throw new Error(msg);
     }

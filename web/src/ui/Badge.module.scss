@@ -1,0 +1,48 @@
+@use "../styles/tokens" as *;
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: $radius-pill;
+  font-size: $text-xs;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  border: 1px solid $border-hairline;
+}
+
+.mono {
+  font-family: $font-mono;
+}
+
+.neutral {
+  background: $bg-hover;
+  color: $text-secondary;
+}
+
+.accent {
+  background: $accent-soft;
+  border-color: transparent;
+  color: $accent;
+}
+
+.ok {
+  background: $status-ok-soft;
+  border-color: transparent;
+  color: $status-ok;
+}
+
+.warn {
+  background: $status-warn-soft;
+  border-color: transparent;
+  color: $status-warn;
+}
+
+.danger {
+  background: $status-danger-soft;
+  border-color: transparent;
+  color: $status-danger;
+}

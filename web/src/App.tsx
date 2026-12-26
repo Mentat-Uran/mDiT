@@ -22,22 +22,38 @@ import {
   saveBackendUrl,
   unloadRecipe,
 } from "./api";
-import { HeaderBar, type ViewMode } from "./components/HeaderBar";
+import { CanvasStage } from "./components/CanvasStage";
+import { ComposerPanel } from "./components/ComposerPanel";
+import { HeaderBar } from "./components/HeaderBar";
 import { Lightbox } from "./components/Lightbox";
-import { OutputStage } from "./components/OutputStage";
-import { ParamPanel } from "./components/ParamPanel";
 import { RecipeConfigModal } from "./components/RecipeConfigModal";
-import { WorkflowPreview } from "./components/WorkflowPreview";
+import { WorkflowDrawer } from "./components/WorkflowDrawer";
+import { useI18n } from "./i18n";
 import { copyImageToClipboard, saveImageAs } from "./imageActions";
 import { validateRequestJsonText } from "./requestValidation";
+import { ToastStack, type ToastMessage } from "./ui";
+import styles from "./App.module.scss";
 
-interface Toast {
-  id: number;
-  kind: "info" | "success" | "error";
-  text: string;
+const COMPOSER_WIDTH_KEY = "mdit_composer_width";
+const DEFAULT_COMPOSER_WIDTH = 344;
+const MIN_COMPOSER_WIDTH = 268;
+const MAX_COMPOSER_WIDTH = 560;
+
+function loadSavedComposerWidth(): number {
+  try {
+    const raw = Number(localStorage.getItem(COMPOSER_WIDTH_KEY));
+    if (Number.isFinite(raw) && raw >= MIN_COMPOSER_WIDTH && raw <= MAX_COMPOSER_WIDTH) {
+      return Math.round(raw);
+    }
+  } catch {
+    // ignore
+  }
+  return DEFAULT_COMPOSER_WIDTH;
 }
 
 export function App() {
+  const { locale, messages, fmt, residencyLabel } = useI18n();
+
   const [backendUrl, setBackendUrl] = useState<string>(() => loadSavedBackendUrl());
   const [connectionState, setConnectionState] = useState<
     "connecting" | "online" | "offline"
@@ -54,16 +70,22 @@ export function App() {
     Record<string, LoadRecipePayload>
   >({});
 
+  const [composerOpen, setComposerOpen] = useState(true);
+  const [composerWidth, setComposerWidth] = useState<number>(loadSavedComposerWidth);
+  const [viewportWidth, setViewportWidth] = useState<number>(() =>
+    typeof window !== "undefined" ? window.innerWidth : 1440,
+  );
+  const [workflowOpen, setWorkflowOpen] = useState(false);
   const [configModalOpen, setConfigModalOpen] = useState(false);
   const [isLoadingRecipe, setIsLoadingRecipe] = useState(false);
   const [importErrors, setImportErrors] = useState<string[]>([]);
   const [importSuccess, setImportSuccess] = useState<string | null>(null);
   const [globalDragOver, setGlobalDragOver] = useState(false);
-  const [viewMode, setViewMode] = useState<ViewMode>("output");
 
   const [outputs, setOutputs] = useState<OutputItem[]>([]);
   const [selectedFilename, setSelectedFilename] = useState<string | null>(null);
   const [lightboxOpen, setLightboxOpen] = useState(false);
+  const [lightboxMounted, setLightboxMounted] = useState(false);
 
   const [isGenerating, setIsGenerating] = useState(false);
   const [isCancelling, setIsCancelling] = useState(false);
@@ -75,16 +97,22 @@ export function App() {
 
   const abortRef = useRef<AbortController | null>(null);
   const importInputRef = useRef<HTMLInputElement>(null);
+  const canvasImageRef = useRef<HTMLImageElement | null>(null);
 
-  const [toasts, setToasts] = useState<Toast[]>([]);
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const toastSeq = useRef(0);
 
-  const pushToast = useCallback((kind: Toast["kind"], text: string) => {
+  const pushToast = useCallback((kind: ToastMessage["kind"], text: string) => {
     const id = ++toastSeq.current;
-    setToasts((prev) => [...prev, { id, kind, text }]);
+    setToasts((prev) => [...prev, { id, kind, text, closing: false }]);
+    window.setTimeout(() => {
+      setToasts((prev) =>
+        prev.map((t) => (t.id === id ? { ...t, closing: true } : t)),
+      );
+    }, 3400);
     window.setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 3800);
+    }, 3620);
   }, []);
 
   const hydrateFromServerInfo = useCallback((info: ServerInfo) => {
@@ -171,6 +199,39 @@ export function App() {
   }, [backendUrl, connect]);
 
   useEffect(() => {
+    const onResize = () => setViewportWidth(window.innerWidth);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
+  const maxComposerWidth = Math.max(
+    MIN_COMPOSER_WIDTH,
+    Math.min(MAX_COMPOSER_WIDTH, Math.floor(viewportWidth * 0.55)),
+  );
+  const effectiveComposerWidth = Math.max(
+    MIN_COMPOSER_WIDTH,
+    Math.min(maxComposerWidth, composerWidth),
+  );
+
+  const handleResizeComposer = useCallback((nextWidth: number) => {
+    setComposerWidth(nextWidth);
+    try {
+      localStorage.setItem(COMPOSER_WIDTH_KEY, String(nextWidth));
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const handleResetComposerWidth = useCallback(() => {
+    setComposerWidth(DEFAULT_COMPOSER_WIDTH);
+    try {
+      localStorage.removeItem(COMPOSER_WIDTH_KEY);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  useEffect(() => {
     if (!isGenerating) return;
     const startedAt = Date.now();
     setElapsedSec(0);
@@ -201,54 +262,42 @@ export function App() {
     outputs.find((item) => item.filename === selectedFilename) ?? outputs[0] ?? null;
 
   const handleChangeBackendUrl = (next: string) => {
-    const cleaned = saveBackendUrl(next);
-    setBackendUrl(cleaned);
+    setBackendUrl(saveBackendUrl(next));
   };
 
   const interruptActiveGeneration = useCallback(async () => {
     if (!isGenerating) return;
     setIsCancelling(true);
     try {
-      if (activeRequestId) {
-        await cancelRequest(backendUrl, activeRequestId);
-      } else {
-        await cancelAllRequests(backendUrl);
-      }
+      if (activeRequestId) await cancelRequest(backendUrl, activeRequestId);
+      else await cancelAllRequests(backendUrl);
     } catch {
-      // ignore network error; abort stream below
+      // fallback to aborting stream
     }
     abortRef.current?.abort();
   }, [activeRequestId, backendUrl, isGenerating]);
 
-  const handleSelectRecipe = async (nextId: string) => {
-    if (nextId === selectedRecipeId) return;
-    if (isGenerating) {
-      pushToast("info", "切换 Recipe，正在中断当前生成请求...");
-      await interruptActiveGeneration();
-    }
-    setSelectedRecipeId(nextId);
-    if (serverInfo?.recipe !== nextId) {
-      void refreshModelsScan(backendUrl);
-      setConfigModalOpen(true);
-    }
-  };
-
   const handleLoadRecipe = async (payload: LoadRecipePayload) => {
     setIsLoadingRecipe(true);
     if (isGenerating) {
+      pushToast("info", messages.toasts.switchingRecipe);
       await interruptActiveGeneration();
     }
     try {
       const info = await loadRecipe(backendUrl, payload);
+      setSelectedRecipeId(payload.recipe);
       setLoadDraftByRecipe((prev) => ({ ...prev, [payload.recipe]: payload }));
       hydrateFromServerInfo(info);
       setConfigModalOpen(false);
       pushToast(
         "success",
-        `已加载 ${payload.recipe} (${(info.startup_load_ms / 1000).toFixed(2)}s)`,
+        fmt(messages.toasts.loadedRecipe, {
+          recipe: payload.recipe,
+          sec: (info.startup_load_ms / 1000).toFixed(2),
+        }),
       );
     } catch (err) {
-      pushToast("error", err instanceof Error ? err.message : "加载 Recipe 失败");
+      pushToast("error", err instanceof Error ? err.message : messages.toasts.loadFailed);
     } finally {
       setIsLoadingRecipe(false);
     }
@@ -256,16 +305,17 @@ export function App() {
 
   const handleUnloadRecipe = async () => {
     setIsLoadingRecipe(true);
-    if (isGenerating) {
-      await interruptActiveGeneration();
-    }
+    if (isGenerating) await interruptActiveGeneration();
     try {
       const info = await unloadRecipe(backendUrl);
       hydrateFromServerInfo(info);
       setConfigModalOpen(false);
-      pushToast("info", "已卸载当前 Recipe 并释放显存");
+      pushToast("info", messages.toasts.unloadedRecipe);
     } catch (err) {
-      pushToast("error", err instanceof Error ? err.message : "卸载失败");
+      pushToast(
+        "error",
+        err instanceof Error ? err.message : messages.toasts.unloadFailed,
+      );
     } finally {
       setIsLoadingRecipe(false);
     }
@@ -297,9 +347,7 @@ export function App() {
             setActiveStage(ev.stage);
             setProgress(ev);
           },
-          onCancelled: () => {
-            pushToast("info", "已安全中断当前生成任务");
-          },
+          onCancelled: () => pushToast("info", messages.toasts.generationCancelled),
         },
         controller.signal,
       );
@@ -308,13 +356,23 @@ export function App() {
         setLastTimings(result.timings);
         await loadOutputs(backendUrl, result.filename);
         const totalSec = ((result.timings.total_ms ?? 0) / 1000).toFixed(2);
-        pushToast("success", `生成完成 (${result.width}×${result.height} · ${totalSec}s)`);
+        pushToast(
+          "success",
+          fmt(messages.toasts.generationDone, {
+            width: result.width,
+            height: result.height,
+            sec: totalSec,
+          }),
+        );
       }
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") {
-        pushToast("info", "已取消当前生成请求");
+        pushToast("info", messages.toasts.generationAborted);
       } else {
-        pushToast("error", err instanceof Error ? err.message : "生成失败");
+        pushToast(
+          "error",
+          err instanceof Error ? err.message : messages.toasts.generationFailed,
+        );
       }
     } finally {
       abortRef.current = null;
@@ -329,11 +387,8 @@ export function App() {
     if (!isGenerating || isCancelling) return;
     setIsCancelling(true);
     try {
-      if (activeRequestId) {
-        await cancelRequest(backendUrl, activeRequestId);
-      } else {
-        await cancelAllRequests(backendUrl);
-      }
+      if (activeRequestId) await cancelRequest(backendUrl, activeRequestId);
+      else await cancelAllRequests(backendUrl);
     } catch {
       abortRef.current?.abort();
     }
@@ -346,7 +401,7 @@ export function App() {
 
       const lowerName = file.name.toLowerCase();
       if (!lowerName.endsWith(".json") && file.type && !file.type.includes("json")) {
-        const msg = `不支持的文件类型 "${file.name}"，请拖入或选择 .json 格式的 mdit Request 文件。`;
+        const msg = fmt(messages.toasts.unsupportedFile, { name: file.name });
         setImportErrors([msg]);
         setConfigModalOpen(true);
         pushToast("error", msg);
@@ -354,7 +409,7 @@ export function App() {
       }
 
       if (file.size > 4 * 1024 * 1024) {
-        const msg = `文件 "${file.name}" 过大（超过 4 MB），不是有效的 Request JSON。`;
+        const msg = fmt(messages.toasts.fileTooLarge, { name: file.name });
         setImportErrors([msg]);
         setConfigModalOpen(true);
         pushToast("error", msg);
@@ -365,7 +420,9 @@ export function App() {
       try {
         rawText = await file.text();
       } catch (err) {
-        const msg = `读取文件失败：${err instanceof Error ? err.message : String(err)}`;
+        const msg = fmt(messages.toasts.fileReadFailed, {
+          error: err instanceof Error ? err.message : String(err),
+        });
         setImportErrors([msg]);
         setConfigModalOpen(true);
         pushToast("error", msg);
@@ -374,18 +431,20 @@ export function App() {
 
       const recipes = serverInfo?.available_recipes ?? [];
       if (recipes.length === 0) {
-        const msg = "尚未连接到后端，无法校验 Recipe 注册表。";
-        setImportErrors([msg]);
+        setImportErrors([messages.toasts.notConnected]);
         setConfigModalOpen(true);
-        pushToast("error", msg);
+        pushToast("error", messages.toasts.notConnected);
         return;
       }
 
-      const outcome = validateRequestJsonText(rawText, recipes, scannedModels);
+      const outcome = validateRequestJsonText(rawText, recipes, scannedModels, locale);
       if (!outcome.ok || !outcome.recipe || !outcome.loadPayload || !outcome.params) {
         setImportErrors(outcome.errors);
         setConfigModalOpen(true);
-        pushToast("error", `JSON 校验失败（${outcome.errors.length} 项错误）`);
+        pushToast(
+          "error",
+          fmt(messages.toasts.validationFailedCount, { count: outcome.errors.length }),
+        );
         return;
       }
 
@@ -406,27 +465,30 @@ export function App() {
       const lorasCount = Array.isArray(outcome.loadPayload.models?.loras)
         ? (outcome.loadPayload.models.loras as unknown[]).length
         : 0;
-      const summary = `已解析 ${file.name} → Recipe: ${targetRecipe.id}（${outcome.loadPayload.residency}，${lorasCount} 个 LoRA），点击下方「加载」即可应用。`;
-      setImportSuccess(summary);
+      setImportSuccess(
+        fmt(messages.toasts.importSuccessSummary, {
+          name: file.name,
+          recipe: targetRecipe.id,
+          residency: residencyLabel(outcome.loadPayload.residency),
+          loras: lorasCount,
+        }),
+      );
       setConfigModalOpen(true);
-      pushToast("success", `已解析并校验 ${file.name}`);
+      pushToast("success", fmt(messages.toasts.importSuccessToast, { name: file.name }));
     },
     [
+      fmt,
       interruptActiveGeneration,
       isGenerating,
+      locale,
+      messages.toasts,
       pushToast,
+      residencyLabel,
       scannedModels,
       selectedRecipeId,
       serverInfo,
     ],
   );
-
-  const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = "";
-    if (!file) return;
-    await processImportedJsonFile(file);
-  };
 
   const handleExportRequestJson = () => {
     if (!selectedRecipe) return;
@@ -437,9 +499,7 @@ export function App() {
       models: loadCfg.models,
       params: currentParams,
     };
-    const blob = new Blob([JSON.stringify(doc, null, 2)], {
-      type: "application/json",
-    });
+    const blob = new Blob([JSON.stringify(doc, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
@@ -448,15 +508,15 @@ export function App() {
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
-    pushToast("success", "已导出标准 mdit Request JSON");
+    pushToast("success", messages.toasts.exportedJson);
   };
 
   const handleCopy = async (item: OutputItem) => {
     try {
-      await copyImageToClipboard(resolveApiUrl(backendUrl, item.url));
-      pushToast("success", `已复制图像到剪贴板：${item.filename}`);
+      await copyImageToClipboard(resolveApiUrl(backendUrl, item.url), locale);
+      pushToast("success", messages.toasts.copiedImage);
     } catch (err) {
-      pushToast("error", err instanceof Error ? err.message : "复制失败");
+      pushToast("error", err instanceof Error ? err.message : messages.toasts.copyFailed);
     }
   };
 
@@ -466,12 +526,13 @@ export function App() {
         resolveApiUrl(backendUrl, item.url),
         item.filename,
         item.mime_type,
+        locale,
       );
       if (status === "saved") {
-        pushToast("success", `已保存：${item.filename}`);
+        pushToast("success", fmt(messages.toasts.savedImage, { filename: item.filename }));
       }
     } catch (err) {
-      pushToast("error", err instanceof Error ? err.message : "另存为失败");
+      pushToast("error", err instanceof Error ? err.message : messages.toasts.saveFailed);
     }
   };
 
@@ -488,9 +549,9 @@ export function App() {
         }
         return nextList;
       });
-      pushToast("info", `已删除：${item.filename}`);
+      pushToast("info", fmt(messages.toasts.deletedImage, { filename: item.filename }));
     } catch (err) {
-      pushToast("error", err instanceof Error ? err.message : "删除失败");
+      pushToast("error", err instanceof Error ? err.message : messages.toasts.deleteFailed);
     }
   };
 
@@ -508,13 +569,25 @@ export function App() {
           ...structuredClone(m.params || {}),
         },
       }));
-      pushToast("info", `已回填 ${match.id} 参数：${item.filename}`);
+      setComposerOpen(true);
+      pushToast("info", fmt(messages.toasts.reusedParams, { filename: item.filename }));
+    }
+  };
+
+  const handleCopyText = (label: string, text: string) => {
+    if (navigator.clipboard?.writeText) {
+      void navigator.clipboard
+        .writeText(text)
+        .then(() => pushToast("success", fmt(messages.toasts.copiedItem, { label })))
+        .catch(() => pushToast("error", fmt(messages.toasts.copyItemFailed, { label })));
+    } else {
+      pushToast("error", messages.toasts.clipboardUnsupported);
     }
   };
 
   return (
     <div
-      className="app-shell"
+      className={styles.shell}
       onDragOver={(e) => {
         if (configModalOpen) return;
         e.preventDefault();
@@ -523,47 +596,51 @@ export function App() {
       onDragLeave={(e) => {
         if (configModalOpen) return;
         const related = e.relatedTarget as Node | null;
-        if (!related || !e.currentTarget.contains(related)) {
-          setGlobalDragOver(false);
-        }
+        if (!related || !e.currentTarget.contains(related)) setGlobalDragOver(false);
       }}
       onDrop={(e) => {
         if (configModalOpen) return;
         e.preventDefault();
         setGlobalDragOver(false);
         const file = e.dataTransfer.files?.[0];
-        if (file) {
-          void processImportedJsonFile(file);
-        }
+        if (file) void processImportedJsonFile(file);
       }}
     >
       {globalDragOver && !configModalOpen && (
-        <div className="global-drop-overlay" aria-hidden="true">
-          <div className="global-drop-overlay__box">
-            <strong>松开鼠标导入 mdit Request JSON</strong>
-            <span>将自动校验并打开 Recipe 加载界面</span>
+        <div className={styles.dropOverlay} aria-hidden="true">
+          <div className={styles.dropBox}>
+            <strong>{messages.toasts.dropOverlayTitle}</strong>
+            <span>{messages.toasts.dropOverlaySubtitle}</span>
           </div>
         </div>
       )}
+
       <input
         ref={importInputRef}
         type="file"
         accept=".json,application/json"
         style={{ display: "none" }}
-        onChange={(e) => void handleImportFile(e)}
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          e.target.value = "";
+          if (file) void processImportedJsonFile(file);
+        }}
       />
 
       <HeaderBar
         serverInfo={serverInfo}
         selectedRecipeId={selectedRecipeId}
-        onSelectRecipe={(id) => void handleSelectRecipe(id)}
         onOpenRecipeConfig={() => {
           void refreshModelsScan(backendUrl);
           setConfigModalOpen(true);
         }}
         isLoadingRecipe={isLoadingRecipe || Boolean(serverInfo?.loading_recipe)}
-        viewMode={viewMode}
-        onChangeViewMode={setViewMode}
+        composerOpen={composerOpen}
+        onToggleComposer={() => setComposerOpen((v) => !v)}
+        workflowOpen={workflowOpen}
+        onToggleWorkflow={() => setWorkflowOpen((v) => !v)}
+        onImportRequestJson={() => importInputRef.current?.click()}
+        onExportRequestJson={handleExportRequestJson}
         backendUrl={backendUrl}
         onChangeBackendUrl={handleChangeBackendUrl}
         connectionState={connectionState}
@@ -571,8 +648,9 @@ export function App() {
         onReconnect={() => void connect(backendUrl)}
       />
 
-      <main className={`workspace workspace--${viewMode}`}>
-        <ParamPanel
+      <main className={styles.workspace}>
+        <ComposerPanel
+          open={composerOpen}
           recipe={selectedRecipe}
           params={currentParams}
           onChangeParams={(next) => {
@@ -595,84 +673,61 @@ export function App() {
             void refreshModelsScan(backendUrl);
             setConfigModalOpen(true);
           }}
-          onImportRequestJson={() => importInputRef.current?.click()}
-          onExportRequestJson={handleExportRequestJson}
+          width={effectiveComposerWidth}
+          minWidth={MIN_COMPOSER_WIDTH}
+          maxWidth={maxComposerWidth}
+          onResizeWidth={handleResizeComposer}
+          onResetWidth={handleResetComposerWidth}
         />
 
-        <div className="workspace__stage">
-          {viewMode === "workflow" && (
-            <WorkflowPreview
-              recipe={selectedRecipe}
-              params={currentParams}
-              activeStage={activeStage}
-              isGenerating={isGenerating}
-              progress={progress}
-              lastTimings={lastTimings ?? selectedItem?.meta?.timings ?? null}
-              onOpenRecipeConfig={() => {
-                void refreshModelsScan(backendUrl);
-                setConfigModalOpen(true);
-              }}
-            />
-          )}
-
-          {viewMode === "output" && (
-            <OutputStage
-              baseUrl={backendUrl}
-              items={outputs}
-              selected={selectedItem}
-              onSelect={(item) => setSelectedFilename(item.filename)}
-              onRefresh={() => void loadOutputs(backendUrl)}
-              onZoom={() => selectedItem && setLightboxOpen(true)}
-              onCopy={(item) => void handleCopy(item)}
-              onSaveAs={(item) => void handleSaveAs(item)}
-              onDelete={handleDelete}
-              onReuseParams={handleReuseParams}
-              isGenerating={isGenerating}
-            />
-          )}
-
-          {viewMode === "split" && (
-            <div className="split-grid">
-              <OutputStage
-                baseUrl={backendUrl}
-                items={outputs}
-                selected={selectedItem}
-                onSelect={(item) => setSelectedFilename(item.filename)}
-                onRefresh={() => void loadOutputs(backendUrl)}
-                onZoom={() => selectedItem && setLightboxOpen(true)}
-                onCopy={(item) => void handleCopy(item)}
-                onSaveAs={(item) => void handleSaveAs(item)}
-                onDelete={handleDelete}
-                onReuseParams={handleReuseParams}
-                isGenerating={isGenerating}
-              />
-              <WorkflowPreview
-                recipe={selectedRecipe}
-                params={currentParams}
-                activeStage={activeStage}
-                isGenerating={isGenerating}
-                progress={progress}
-                lastTimings={lastTimings ?? selectedItem?.meta?.timings ?? null}
-                onOpenRecipeConfig={() => {
-                  void refreshModelsScan(backendUrl);
-                  setConfigModalOpen(true);
-                }}
-                compact
-              />
-            </div>
-          )}
-        </div>
+        <CanvasStage
+          baseUrl={backendUrl}
+          items={outputs}
+          selected={selectedItem}
+          isGenerating={isGenerating}
+          hideImage={lightboxOpen || lightboxMounted}
+          imageRef={canvasImageRef}
+          onSelect={(item) => setSelectedFilename(item.filename)}
+          onRefresh={() => void loadOutputs(backendUrl)}
+          onZoom={() => selectedItem && setLightboxOpen(true)}
+          onCopy={(item) => void handleCopy(item)}
+          onSaveAs={(item) => void handleSaveAs(item)}
+          onDelete={handleDelete}
+          onReuseParams={handleReuseParams}
+          onCopyText={handleCopyText}
+        />
       </main>
 
-      {configModalOpen && selectedRecipe && currentLoadDraft && (
+      <WorkflowDrawer
+        open={workflowOpen}
+        onClose={() => setWorkflowOpen(false)}
+        recipe={selectedRecipe}
+        params={currentParams}
+        activeStage={activeStage}
+        isGenerating={isGenerating}
+        progress={progress}
+        lastTimings={lastTimings ?? selectedItem?.meta?.timings ?? null}
+        onOpenRecipeConfig={() => {
+          void refreshModelsScan(backendUrl);
+          setConfigModalOpen(true);
+        }}
+      />
+
+      {(serverInfo?.available_recipes.length ?? 0) > 0 && (
         <RecipeConfigModal
-          recipe={selectedRecipe}
+          open={configModalOpen}
+          recipes={serverInfo!.available_recipes}
+          activeRecipeId={selectedRecipeId}
+          loadedRecipeId={serverInfo?.recipe ?? null}
           scanned={scannedModels}
-          initialLoad={currentLoadDraft}
+          draftsByRecipe={loadDraftByRecipe}
           isLoading={isLoadingRecipe}
           isGenerating={isGenerating}
           importErrors={importErrors}
           importSuccess={importSuccess}
+          onUpdateDraft={(recipeId, draft) =>
+            setLoadDraftByRecipe((prev) => ({ ...prev, [recipeId]: draft }))
+          }
           onClearImportFeedback={() => {
             setImportErrors([]);
             setImportSuccess(null);
@@ -690,39 +745,23 @@ export function App() {
         />
       )}
 
-      {lightboxOpen && selectedItem && (
-        <Lightbox
-          baseUrl={backendUrl}
-          items={outputs}
-          current={selectedItem}
-          onSelect={(item) => setSelectedFilename(item.filename)}
-          onClose={() => setLightboxOpen(false)}
-          onCopy={(item) => void handleCopy(item)}
-          onSaveAs={(item) => void handleSaveAs(item)}
-          onDelete={handleDelete}
-          onReuseParams={handleReuseParams}
-          onCopyText={(label, text) => {
-            if (navigator.clipboard?.writeText) {
-              void navigator.clipboard
-                .writeText(text)
-                .then(() => pushToast("success", `已复制${label}`))
-                .catch(() => pushToast("error", `复制${label}失败`));
-            } else {
-              pushToast("error", "当前浏览器环境不支持文本剪贴板");
-            }
-          }}
-        />
-      )}
+      <Lightbox
+        open={lightboxOpen && Boolean(selectedItem)}
+        baseUrl={backendUrl}
+        items={outputs}
+        current={selectedItem}
+        getAnchorRect={() => canvasImageRef.current?.getBoundingClientRect() ?? null}
+        onMountedChange={setLightboxMounted}
+        onSelect={(item) => setSelectedFilename(item.filename)}
+        onClose={() => setLightboxOpen(false)}
+        onCopy={(item) => void handleCopy(item)}
+        onSaveAs={(item) => void handleSaveAs(item)}
+        onDelete={handleDelete}
+        onReuseParams={handleReuseParams}
+        onCopyText={handleCopyText}
+      />
 
-      {toasts.length > 0 && (
-        <div className="toast-stack" aria-live="polite">
-          {toasts.map((t) => (
-            <div key={t.id} className={`toast toast--${t.kind}`}>
-              {t.text}
-            </div>
-          ))}
-        </div>
-      )}
+      <ToastStack items={toasts} />
     </div>
   );
 }

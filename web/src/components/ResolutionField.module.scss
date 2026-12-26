@@ -1,0 +1,112 @@
+@use "../styles/tokens" as *;
+
+.wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.chip {
+  height: 26px;
+  padding: 0 8px;
+  border-radius: $radius-xs;
+  border: 1px solid $border-hairline;
+  background: $bg-input;
+  color: $text-secondary;
+  font-size: $text-xs;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  @include interactive-button;
+
+  strong {
+    font-weight: 600;
+    color: inherit;
+  }
+
+  span {
+    font-family: $font-mono;
+    font-size: 10.5px;
+    color: $text-tertiary;
+  }
+
+  &:hover {
+    border-color: $border-strong;
+    color: $text-primary;
+  }
+
+  &.active {
+    border-color: $accent;
+    background: $accent-soft;
+    color: $text-primary;
+
+    span {
+      color: $accent;
+    }
+  }
+}
+
+.whRow {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 26px minmax(0, 1fr);
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+}
+
+.dimBox {
+  display: flex;
+  align-items: center;
+  height: 30px;
+  padding: 0 8px;
+  gap: 6px;
+  min-width: 0;
+  background: $bg-input;
+  border: 1px solid $border-subtle;
+  border-radius: $radius-sm;
+  @include interactive-field;
+
+  &:hover {
+    border-color: $border-strong;
+  }
+
+  &:focus-within {
+    @include input-focus;
+  }
+}
+
+.dimPrefix {
+  font-size: $text-xs;
+  font-weight: 600;
+  color: $text-tertiary;
+  user-select: none;
+  flex-shrink: 0;
+}
+
+.dimInput {
+  flex: 1;
+  width: 100%;
+  min-width: 0;
+  height: 100%;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  font-family: $font-mono;
+  font-size: $text-sm;
+  font-variant-numeric: tabular-nums;
+  color: $text-primary;
+  text-align: right;
+
+  &:focus {
+    outline: none;
+  }
+}

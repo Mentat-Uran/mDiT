@@ -1,3 +1,5 @@
+import { formatMessage, getMessages, type Locale } from "./i18n";
+
 interface FilePickerAcceptType {
   description?: string;
   accept: Record<string, string[]>;
@@ -25,10 +27,11 @@ declare global {
   }
 }
 
-async function blobToPngBlob(blob: Blob): Promise<Blob> {
+async function blobToPngBlob(blob: Blob, locale: Locale): Promise<Blob> {
   if (blob.type === "image/png") {
     return blob;
   }
+  const errMsgs = getMessages(locale).errors;
   const bitmap = await createImageBitmap(blob);
   const canvas = document.createElement("canvas");
   canvas.width = bitmap.width;
@@ -36,28 +39,32 @@ async function blobToPngBlob(blob: Blob): Promise<Blob> {
   const ctx = canvas.getContext("2d");
   if (!ctx) {
     bitmap.close();
-    throw new Error("无法创建 2D 画布上下文");
+    throw new Error(errMsgs.canvasUnavailable);
   }
   ctx.drawImage(bitmap, 0, 0);
   bitmap.close();
   return new Promise<Blob>((resolve, reject) => {
     canvas.toBlob((out) => {
       if (out) resolve(out);
-      else reject(new Error("PNG 转换失败"));
+      else reject(new Error(errMsgs.pngConvertFailed));
     }, "image/png");
   });
 }
 
-export async function copyImageToClipboard(imageUrl: string): Promise<void> {
+export async function copyImageToClipboard(
+  imageUrl: string,
+  locale: Locale = "en",
+): Promise<void> {
+  const errMsgs = getMessages(locale).errors;
   if (!navigator.clipboard || typeof ClipboardItem === "undefined") {
-    throw new Error("当前浏览器环境不支持图片剪贴板 API（需 localhost 或 HTTPS）");
+    throw new Error(errMsgs.imageClipboardUnsupported);
   }
   const resp = await fetch(imageUrl, { cache: "no-store" });
   if (!resp.ok) {
-    throw new Error(`拉取图像失败 (HTTP ${resp.status})`);
+    throw new Error(formatMessage(errMsgs.fetchImageFailed, { status: resp.status }));
   }
   const rawBlob = await resp.blob();
-  const pngBlob = await blobToPngBlob(rawBlob);
+  const pngBlob = await blobToPngBlob(rawBlob, locale);
   await navigator.clipboard.write([new ClipboardItem({ "image/png": pngBlob })]);
 }
 
@@ -65,10 +72,12 @@ export async function saveImageAs(
   imageUrl: string,
   filename: string,
   mimeType: string,
+  locale: Locale = "en",
 ): Promise<"saved" | "cancelled"> {
+  const errMsgs = getMessages(locale).errors;
   const resp = await fetch(imageUrl, { cache: "no-store" });
   if (!resp.ok) {
-    throw new Error(`拉取图像失败 (HTTP ${resp.status})`);
+    throw new Error(formatMessage(errMsgs.fetchImageFailed, { status: resp.status }));
   }
   const blob = await resp.blob();
 
@@ -96,7 +105,6 @@ export async function saveImageAs(
       if (err instanceof DOMException && err.name === "AbortError") {
         return "cancelled";
       }
-      // Fallback to browser download if picker fails
     }
   }
 

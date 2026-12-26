@@ -1,0 +1,37 @@
+@use "../styles/tokens" as *;
+
+.helpBtn {
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: $text-tertiary;
+  display: inline-grid;
+  place-items: center;
+  cursor: help;
+  transition: color $dur-fast $ease-out;
+
+  &:hover,
+  &:focus-visible {
+    color: $text-primary;
+    outline: none;
+  }
+}
+
+.tip {
+  position: fixed;
+  z-index: $z-tooltip;
+  max-width: 240px;
+  padding: 7px 10px;
+  border-radius: $radius-sm;
+  background: $bg-elevated;
+  border: 1px solid $border-strong;
+  box-shadow: $shadow-md;
+  color: $text-primary;
+  font-size: $text-xs;
+  line-height: 1.45;
+  pointer-events: none;
+  @include motion-popover(150ms, 120ms);
+}

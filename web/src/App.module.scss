@@ -1,0 +1,51 @@
+@use "./styles/tokens" as *;
+
+.shell {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  overflow: hidden;
+  background: $bg-canvas;
+}
+
+.workspace {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+
+.dropOverlay {
+  position: fixed;
+  inset: 0;
+  z-index: $z-modal;
+  background: $bg-backdrop;
+  backdrop-filter: blur(8px);
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+  @include motion-fade;
+}
+
+.dropBox {
+  padding: 28px 36px;
+  border-radius: $radius-xl;
+  background: $bg-surface;
+  border: 1.5px dashed $accent;
+  box-shadow: $shadow-lg;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+
+  strong {
+    font-size: $text-lg;
+    font-weight: 600;
+    color: $text-primary;
+  }
+
+  span {
+    font-size: $text-sm;
+    color: $text-secondary;
+  }
+}

@@ -1,24 +1,35 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import type { LoraEntry, OutputItem } from "../api";
 import { resolveApiUrl } from "../api";
+import { useI18n } from "../i18n";
 import { formatBytes, formatDurationMs } from "../imageActions";
 import {
+  Badge,
+  Button,
+  DockPanel,
   IconChevronLeft,
   IconChevronRight,
   IconClose,
   IconCopy,
+  IconDownload,
   IconInfo,
   IconReuse,
-  IconSave,
   IconTrash,
   IconZoomIn,
   IconZoomOut,
-} from "./Icons";
+  ScrollArea,
+  useAnimatedPresence,
+} from "../ui";
+import styles from "./Lightbox.module.scss";
 
-interface LightboxProps {
+export interface LightboxProps {
+  open?: boolean;
   baseUrl: string;
   items: OutputItem[];
-  current: OutputItem;
+  current: OutputItem | null;
+  getAnchorRect?: () => DOMRect | null;
+  onMountedChange?: (mounted: boolean) => void;
   onSelect: (item: OutputItem) => void;
   onClose: () => void;
   onCopy: (item: OutputItem) => void;
@@ -30,19 +41,7 @@ interface LightboxProps {
 
 const MIN_SCALE = 0.25;
 const MAX_SCALE = 5.0;
-
-const TIMING_LABELS: Record<string, string> = {
-  total_ms: "推理总耗时",
-  load_text_ms: "文本编码器加载",
-  encode_text_ms: "文本编码",
-  load_dit_ms: "DiT + LoRA 加载",
-  prepare_cond_ms: "条件预处理",
-  graph_capture_ms: "CUDA Graph 捕获",
-  denoise_ms: "扩散去噪",
-  load_vae_ms: "VAE 加载",
-  vae_decode_ms: "VAE 解码",
-  image_encode_ms: "图像编码",
-};
+const CLOSE_MS = 250;
 
 function shortPathName(p: string): string {
   const parts = p.replace(/\\/g, "/").split("/");
@@ -60,14 +59,16 @@ function formatParamValue(v: unknown): string {
 function formatTimestamp(ms: number | undefined): string {
   if (!ms) return "-";
   const d = new Date(ms);
-  if (Number.isNaN(d.getTime())) return "-";
-  return d.toLocaleString();
+  return Number.isNaN(d.getTime()) ? "-" : d.toLocaleString();
 }
 
 export function Lightbox({
+  open = true,
   baseUrl,
   items,
   current,
+  getAnchorRect,
+  onMountedChange,
   onSelect,
   onClose,
   onCopy,
@@ -76,23 +77,44 @@ export function Lightbox({
   onReuseParams,
   onCopyText,
 }: LightboxProps) {
-  const [scale, setScale] = useState<number>(1);
-  const [fitMode, setFitMode] = useState<boolean>(true);
-  const [offset, setOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const { messages, timingLabel, residencyLabel } = useI18n();
+  const lastItemRef = useRef<OutputItem | null>(current);
+  if (current) lastItemRef.current = current;
+  const activeItem = current ?? lastItemRef.current;
+
+  const isOpen = open && Boolean(activeItem);
+  const { mounted, state } = useAnimatedPresence(isOpen, CLOSE_MS);
+
+  const onMountedChangeRef = useRef(onMountedChange);
+  onMountedChangeRef.current = onMountedChange;
+  useLayoutEffect(() => {
+    onMountedChangeRef.current?.(mounted);
+  }, [mounted]);
+
+  const [scale, setScale] = useState(1);
+  const [fitMode, setFitMode] = useState(true);
+  const [offset, setOffset] = useState({ x: 0, y: 0 });
   const [dragging, setDragging] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [infoOpen, setInfoOpen] = useState(true);
-  const dragStart = useRef<{ x: number; y: number; ox: number; oy: number }>({
-    x: 0,
-    y: 0,
-    ox: 0,
-    oy: 0,
-  });
-  const viewportRef = useRef<HTMLDivElement>(null);
+  const [animateSwitch, setAnimateSwitch] = useState(false);
+  const [flipping, setFlipping] = useState(false);
 
-  const currentIdx = items.findIndex((it) => it.filename === current.filename);
+  const dragStart = useRef({ x: 0, y: 0, ox: 0, oy: 0 });
+  const viewportRef = useRef<HTMLDivElement>(null);
+  const imgRef = useRef<HTMLImageElement>(null);
+  const getAnchorRectRef = useRef(getAnchorRect);
+  getAnchorRectRef.current = getAnchorRect;
+
+  const activeFilename = activeItem?.filename ?? "";
+  const currentIdx = items.findIndex((it) => it.filename === activeFilename);
   const hasPrev = currentIdx > 0;
   const hasNext = currentIdx >= 0 && currentIdx < items.length - 1;
+
+  const navigateTo = (item: OutputItem) => {
+    setAnimateSwitch(true);
+    onSelect(item);
+  };
 
   const resetToFit = () => {
     setFitMode(true);
@@ -106,12 +128,11 @@ export function Lightbox({
     setOffset({ x: 0, y: 0 });
   };
 
-  const computeFitScale = (): number => {
+  const computeFitScale = () => {
     const vp = viewportRef.current;
-    if (!vp || !current.width || !current.height) return 1;
-    const pad = 48;
-    const sw = (vp.clientWidth - pad) / current.width;
-    const sh = (vp.clientHeight - pad) / current.height;
+    if (!vp || !activeItem?.width || !activeItem?.height) return 1;
+    const sw = (vp.clientWidth - 64) / activeItem.width;
+    const sh = (vp.clientHeight - 48) / activeItem.height;
     return Math.min(1, sw, sh);
   };
 
@@ -126,17 +147,100 @@ export function Lightbox({
   useEffect(() => {
     resetToFit();
     setConfirmDelete(false);
-  }, [current.filename]);
+  }, [activeFilename]);
+
+  // Shared-element FLIP zoom animation on open and reverse zoom on close
+  useLayoutEffect(() => {
+    if (!mounted || !activeItem) return;
+    const img = imgRef.current;
+    const vp = viewportRef.current;
+    if (!img || !vp) return;
+
+    const computeFlipTransform = (anchor: DOMRect): string | null => {
+      const vpRect = vp.getBoundingClientRect();
+      if (vpRect.width <= 0 || vpRect.height <= 0 || anchor.width <= 0 || anchor.height <= 0) {
+        return null;
+      }
+
+      // Use un-transformed layout dimensions (works identically in Fit and Zoomed modes)
+      let layoutW = img.offsetWidth;
+      let layoutH = img.offsetHeight;
+      if (layoutW <= 0 || layoutH <= 0) {
+        const natW = activeItem.width || img.naturalWidth || anchor.width;
+        const natH = activeItem.height || img.naturalHeight || anchor.height;
+        if (natW > 0 && natH > 0) {
+          const maxW = Math.max(1, vpRect.width - 64);
+          const maxH = Math.max(1, vpRect.height - 48);
+          const k = Math.min(1, maxW / natW, maxH / natH);
+          layoutW = natW * k;
+          layoutH = natH * k;
+        }
+      }
+      if (layoutW <= 0 || layoutH <= 0) return null;
+
+      const destCx = vpRect.left + vpRect.width / 2;
+      const destCy = vpRect.top + vpRect.height / 2;
+      const srcCx = anchor.left + anchor.width / 2;
+      const srcCy = anchor.top + anchor.height / 2;
+      const dx = srcCx - destCx;
+      const dy = srcCy - destCy;
+      const s = Math.max(
+        0.05,
+        Math.min(4, Math.min(anchor.width / layoutW, anchor.height / layoutH)),
+      );
+      return `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0) scale(${s.toFixed(4)})`;
+    };
+
+    const anchor = getAnchorRectRef.current?.() ?? null;
+    const flipTransform = anchor ? computeFlipTransform(anchor) : null;
+
+    if (isOpen) {
+      setAnimateSwitch(false);
+      setFlipping(true);
+      img.style.transition = "none";
+      img.style.transform = flipTransform ?? "scale(0.9)";
+      img.style.opacity = flipTransform ? "1" : "0";
+      void img.offsetWidth;
+
+      img.style.transition =
+        "transform 280ms cubic-bezier(0.16, 1, 0.3, 1), opacity 220ms cubic-bezier(0.16, 1, 0.3, 1)";
+      img.style.transform = "translate3d(0, 0, 0) scale(1)";
+      img.style.opacity = "1";
+
+      const timer = window.setTimeout(() => {
+        if (imgRef.current) {
+          imgRef.current.style.transition = "";
+          imgRef.current.style.transform = "";
+          imgRef.current.style.opacity = "";
+        }
+        setFlipping(false);
+      }, 290);
+      return () => window.clearTimeout(timer);
+    }
+
+    // Closing: keep viewport layout fixed (DockPanel width unchanged) and reverse FLIP
+    // cleanly from current Fit or Zoomed transform straight onto the canvas image rect.
+    setAnimateSwitch(false);
+    img.style.transition = "none";
+    img.style.transform = fitMode
+      ? "translate3d(0, 0, 0) scale(1)"
+      : `translate(${offset.x}px, ${offset.y}px) scale(${scale})`;
+    img.style.opacity = "1";
+    void img.offsetWidth;
+
+    img.style.transition =
+      "transform 240ms cubic-bezier(0.16, 1, 0.3, 1), opacity 220ms cubic-bezier(0.16, 1, 0.3, 1)";
+    img.style.transform = flipTransform ?? "scale(0.9)";
+    img.style.opacity = flipTransform ? "1" : "0";
+  }, [mounted, isOpen]);
 
   useEffect(() => {
+    if (!isOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        onClose();
-      } else if (e.key === "ArrowLeft" && hasPrev) {
-        onSelect(items[currentIdx - 1]);
-      } else if (e.key === "ArrowRight" && hasNext) {
-        onSelect(items[currentIdx + 1]);
-      } else if (e.key === "+" || e.key === "=") {
+      if (e.key === "Escape") onClose();
+      else if (e.key === "ArrowLeft" && hasPrev) navigateTo(items[currentIdx - 1]);
+      else if (e.key === "ArrowRight" && hasNext) navigateTo(items[currentIdx + 1]);
+      else if (e.key === "+" || e.key === "=") {
         e.preventDefault();
         zoomBy(1.25);
       } else if (e.key === "-" || e.key === "_") {
@@ -157,44 +261,12 @@ export function Lightbox({
     return () => window.removeEventListener("keydown", onKeyDown);
   });
 
-  const handleWheel = (e: React.WheelEvent) => {
-    e.preventDefault();
-    const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
-    zoomBy(factor);
-  };
+  if (!mounted || !activeItem) return null;
 
-  const handlePointerDown = (e: React.PointerEvent) => {
-    if (e.button !== 0 || fitMode) return;
-    setDragging(true);
-    dragStart.current = { x: e.clientX, y: e.clientY, ox: offset.x, oy: offset.y };
-    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-  };
+  const imgUrl = resolveApiUrl(baseUrl, activeItem.url);
+  const displayZoomPct = fitMode ? messages.lightbox.fit : `${Math.round(scale * 100)}%`;
 
-  const handlePointerMove = (e: React.PointerEvent) => {
-    if (!dragging) return;
-    setOffset({
-      x: dragStart.current.ox + (e.clientX - dragStart.current.x),
-      y: dragStart.current.oy + (e.clientY - dragStart.current.y),
-    });
-  };
-
-  const handlePointerUp = () => {
-    setDragging(false);
-  };
-
-  const handleDelete = async () => {
-    if (!confirmDelete) {
-      setConfirmDelete(true);
-      return;
-    }
-    await onDelete(current);
-    setConfirmDelete(false);
-  };
-
-  const imgUrl = resolveApiUrl(baseUrl, current.url);
-  const displayZoomPct = fitMode ? "适应" : `${Math.round(scale * 100)}%`;
-
-  const meta = current.meta;
+  const meta = activeItem.meta;
   const metaParams = meta?.params ?? null;
   const promptText =
     (typeof metaParams?.prompt === "string" ? metaParams.prompt : undefined) ??
@@ -208,7 +280,6 @@ export function Lightbox({
         ([k]) => k !== "prompt" && k !== "negative_prompt",
       )
     : [];
-
   const modelEntries = meta?.models ? Object.entries(meta.models) : [];
   const timingEntries = meta?.timings
     ? Object.entries(meta.timings).filter(([, v]) => typeof v === "number" && v > 0.01)
@@ -229,340 +300,412 @@ export function Lightbox({
         )
       : null;
 
-  return (
-    <div className="lightbox" role="dialog" aria-modal="true" aria-label="图像放大预览">
-      <div className="lightbox__bar">
-        <div className="lightbox__title">
-          <strong>{current.filename}</strong>
+  return createPortal(
+    <div
+      className={styles.overlay}
+      data-theme="dark"
+      data-state={state}
+      role="dialog"
+      aria-modal="true"
+      aria-label={messages.lightbox.ariaLabel}
+    >
+      <div className={styles.backdrop} data-state={state} aria-hidden="true" />
+      <div className={styles.topbar} data-state={state}>
+        <div className={styles.titleGroup}>
+          <strong>{activeItem.filename}</strong>
           <span>
-            {current.width && current.height ? `${current.width}×${current.height}` : ""}
+            {activeItem.width && activeItem.height
+              ? `${activeItem.width}×${activeItem.height}`
+              : ""}
             {" · "}
-            {formatBytes(current.size_bytes)}
-            {meta?.recipe && ` · ${meta.recipe}`}
+            {formatBytes(activeItem.size_bytes)}
             {meta?.timings?.total_ms !== undefined &&
               ` · ${formatDurationMs(meta.timings.total_ms)}`}
           </span>
         </div>
 
-        <div className="lightbox__controls">
-          <div className="zoom-group">
-            <button type="button" className="icon-btn" onClick={() => zoomBy(0.8)} title="缩小 (-)">
-              <IconZoomOut className="icon" />
-            </button>
-            <span className="zoom-group__val">{displayZoomPct}</span>
-            <button type="button" className="icon-btn" onClick={() => zoomBy(1.25)} title="放大 (+)">
-              <IconZoomIn className="icon" />
-            </button>
-            <button
-              type="button"
-              className={`btn btn--xs ${fitMode ? "btn--primary" : "btn--ghost"}`}
-              onClick={resetToFit}
-              title="适应窗口 (0)"
+        <div className={styles.controls}>
+          <div className={styles.zoomPill}>
+            <Button
+              variant="ghost"
+              size="xs"
+              iconOnly
+              onClick={() => zoomBy(0.8)}
+              title={messages.lightbox.zoomOut}
+              aria-label={messages.lightbox.zoomOut}
             >
-              适应
-            </button>
-            <button
-              type="button"
-              className={`btn btn--xs ${!fitMode && Math.abs(scale - 1) < 0.01 ? "btn--primary" : "btn--ghost"}`}
+              <IconZoomOut size={14} />
+            </Button>
+            <span className={styles.zoomVal}>{displayZoomPct}</span>
+            <Button
+              variant="ghost"
+              size="xs"
+              iconOnly
+              onClick={() => zoomBy(1.25)}
+              title={messages.lightbox.zoomIn}
+              aria-label={messages.lightbox.zoomIn}
+            >
+              <IconZoomIn size={14} />
+            </Button>
+            <Button
+              variant={fitMode ? "primary" : "ghost"}
+              size="xs"
+              onClick={resetToFit}
+            >
+              {messages.lightbox.fit}
+            </Button>
+            <Button
+              variant={!fitMode && Math.abs(scale - 1) < 0.01 ? "primary" : "ghost"}
+              size="xs"
               onClick={setNativeOneToOne}
-              title="1:1 原始像素 (1)"
             >
               1:1
-            </button>
+            </Button>
           </div>
 
-          <div className="lightbox__sep" />
+          <div className={styles.sep} />
 
-          <button
-            type="button"
-            className={`btn btn--xs ${infoOpen ? "btn--primary" : "btn--ghost"}`}
+          <Button
+            variant={infoOpen ? "accent" : "ghost"}
+            size="xs"
             onClick={() => setInfoOpen((v) => !v)}
-            title="展开/收起生成元信息 (I)"
           >
-            <IconInfo className="icon" />
-            <span>元信息</span>
-          </button>
+            <IconInfo size={14} />
+            <span>{messages.lightbox.inspector}</span>
+          </Button>
 
-          <button
-            type="button"
-            className="btn btn--ghost"
-            onClick={() => onCopy(current)}
-            title="复制到剪贴板"
-          >
-            <IconCopy className="icon" />
-            <span>复制</span>
-          </button>
-          <button
-            type="button"
-            className="btn btn--ghost"
-            onClick={() => onSaveAs(current)}
-            title="另存为"
-          >
-            <IconSave className="icon" />
-            <span>另存为</span>
-          </button>
-          <button
-            type="button"
-            className={`btn ${confirmDelete ? "btn--danger" : "btn--ghost-danger"}`}
-            onClick={handleDelete}
+          <Button variant="ghost" size="xs" onClick={() => onCopy(activeItem)}>
+            <IconCopy size={14} />
+            <span>{messages.common.copy}</span>
+          </Button>
+          <Button variant="ghost" size="xs" onClick={() => onSaveAs(activeItem)}>
+            <IconDownload size={14} />
+            <span>{messages.common.save}</span>
+          </Button>
+          <Button
+            variant={confirmDelete ? "danger" : "ghostDanger"}
+            size="xs"
+            onClick={() => {
+              if (!confirmDelete) {
+                setConfirmDelete(true);
+                return;
+              }
+              void onDelete(activeItem);
+              setConfirmDelete(false);
+            }}
             onMouseLeave={() => setConfirmDelete(false)}
           >
-            <IconTrash className="icon" />
-            <span>{confirmDelete ? "确认删除?" : "删除"}</span>
-          </button>
+            <IconTrash size={14} />
+            <span>
+              {confirmDelete ? messages.common.confirmDelete : messages.common.delete}
+            </span>
+          </Button>
 
-          <button type="button" className="icon-btn" onClick={onClose} title="关闭 (Esc)">
-            <IconClose className="icon" />
-          </button>
+          <Button
+            variant="ghost"
+            size="xs"
+            iconOnly
+            onClick={onClose}
+            title={messages.common.close}
+            aria-label={messages.common.close}
+          >
+            <IconClose size={15} />
+          </Button>
         </div>
       </div>
 
-      <div className="lightbox__body">
+      <div className={`${styles.body} ${flipping || !isOpen ? styles.bodyFlipping : ""}`}>
         <div
           ref={viewportRef}
-          className={`lightbox__viewport ${fitMode ? "is-fit" : "is-zoomed"} ${dragging ? "is-dragging" : ""}`}
-          onWheel={handleWheel}
-          onPointerDown={handlePointerDown}
-          onPointerMove={handlePointerMove}
-          onPointerUp={handlePointerUp}
+          className={[
+            styles.viewport,
+            fitMode ? styles.fit : styles.zoomed,
+            dragging ? styles.dragging : "",
+            flipping || !isOpen ? styles.viewportFlipping : "",
+          ]
+            .filter(Boolean)
+            .join(" ")}
+          onWheel={(e) => {
+            if (!isOpen) return;
+            e.preventDefault();
+            zoomBy(e.deltaY < 0 ? 1.15 : 1 / 1.15);
+          }}
+          onPointerDown={(e) => {
+            if (!isOpen || e.button !== 0 || fitMode) return;
+            setDragging(true);
+            dragStart.current = { x: e.clientX, y: e.clientY, ox: offset.x, oy: offset.y };
+            (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+          }}
+          onPointerMove={(e) => {
+            if (!dragging) return;
+            setOffset({
+              x: dragStart.current.ox + (e.clientX - dragStart.current.x),
+              y: dragStart.current.oy + (e.clientY - dragStart.current.y),
+            });
+          }}
+          onPointerUp={() => setDragging(false)}
           onDoubleClick={() => (fitMode ? setNativeOneToOne() : resetToFit())}
         >
           <img
+            ref={imgRef}
+            key={activeItem.filename}
             src={imgUrl}
-            alt={current.filename}
+            alt={activeItem.filename}
             draggable={false}
-            className="lightbox__img"
+            className={[
+              styles.img,
+              animateSwitch && fitMode && isOpen ? styles.imgSwitch : "",
+            ]
+              .filter(Boolean)
+              .join(" ")}
             style={
-              fitMode
+              fitMode || !isOpen
                 ? undefined
-                : {
-                    transform: `translate(${offset.x}px, ${offset.y}px) scale(${scale})`,
-                  }
+                : { transform: `translate(${offset.x}px, ${offset.y}px) scale(${scale})` }
             }
           />
 
-          {hasPrev && (
+          {hasPrev && isOpen && (
             <button
               type="button"
-              className="lightbox__nav lightbox__nav--prev"
+              className={`${styles.navBtn} ${styles.navPrev}`}
               onClick={(e) => {
                 e.stopPropagation();
-                onSelect(items[currentIdx - 1]);
+                navigateTo(items[currentIdx - 1]);
               }}
-              title="上一张 (←)"
+              title={messages.lightbox.prevImage}
+              aria-label={messages.lightbox.prevImage}
             >
-              <IconChevronLeft className="icon" />
+              <IconChevronLeft size={18} />
             </button>
           )}
-
-          {hasNext && (
+          {hasNext && isOpen && (
             <button
               type="button"
-              className="lightbox__nav lightbox__nav--next"
+              className={`${styles.navBtn} ${styles.navNext}`}
               onClick={(e) => {
                 e.stopPropagation();
-                onSelect(items[currentIdx + 1]);
+                navigateTo(items[currentIdx + 1]);
               }}
-              title="下一张 (→)"
+              title={messages.lightbox.nextImage}
+              aria-label={messages.lightbox.nextImage}
             >
-              <IconChevronRight className="icon" />
+              <IconChevronRight size={18} />
             </button>
           )}
         </div>
 
-        {infoOpen && (
-          <aside className="lightbox__side" aria-label="图像生成元信息">
-            <div className="lightbox__side-scroll">
-              <div className="meta-section">
-                <div className="meta-section__head">
-                  <span>文件与 Recipe</span>
-                  {meta?.recipe && <span className="pill pill--accent">{meta.recipe}</span>}
+        <DockPanel
+          side="right"
+          open={infoOpen}
+          width={340}
+          disableTransition={!isOpen}
+          ariaLabel={messages.lightbox.inspector}
+          className={!isOpen ? styles.sideClosing : ""}
+          innerClassName={styles.side}
+        >
+          <ScrollArea
+            className={styles.sideScroll}
+            contentClassName={styles.sideScrollContent}
+          >
+            <div className={styles.section}>
+              <div className={styles.sectionHead}>
+                <span>{messages.lightbox.fileAndRecipe}</span>
+                {meta?.recipe && (
+                  <Badge tone="accent" mono>
+                    {meta.recipe}
+                  </Badge>
+                )}
+              </div>
+              <div className={styles.kvGrid}>
+                <div className={styles.kv}>
+                  <span>{messages.lightbox.resolution}</span>
+                  <code>
+                    {activeItem.width && activeItem.height
+                      ? `${activeItem.width} × ${activeItem.height}`
+                      : "-"}
+                  </code>
                 </div>
-                <div className="meta-grid">
-                  <div className="meta-kv">
-                    <span>分辨率</span>
-                    <code>
-                      {current.width && current.height
-                        ? `${current.width} × ${current.height}`
-                        : "-"}
-                    </code>
+                <div className={styles.kv}>
+                  <span>{messages.lightbox.sizeFormat}</span>
+                  <code>
+                    {formatBytes(activeItem.size_bytes)} ·{" "}
+                    {activeItem.mime_type.replace("image/", "").toUpperCase()}
+                  </code>
+                </div>
+                {meta?.residency && (
+                  <div className={styles.kv}>
+                    <span>{messages.lightbox.residency}</span>
+                    <code>{residencyLabel(meta.residency)}</code>
                   </div>
-                  <div className="meta-kv">
-                    <span>体积 / 格式</span>
-                    <code>
-                      {formatBytes(current.size_bytes)} ·{" "}
-                      {current.mime_type.replace("image/", "").toUpperCase()}
-                    </code>
-                  </div>
-                  {meta?.residency && (
-                    <div className="meta-kv">
-                      <span>Residency</span>
-                      <code>{meta.residency}</code>
-                    </div>
-                  )}
-                  <div className="meta-kv">
-                    <span>生成时间</span>
-                    <code>{formatTimestamp(meta?.created_at_ms ?? current.modified_ms)}</code>
-                  </div>
+                )}
+                <div className={styles.kv}>
+                  <span>{messages.lightbox.createdAt}</span>
+                  <code>
+                    {formatTimestamp(meta?.created_at_ms ?? activeItem.modified_ms)}
+                  </code>
                 </div>
               </div>
-
-              {!meta ? (
-                <div className="meta-empty">
-                  该图像文件未包含内嵌的 mdit 生成元信息（可能是早期生成的图像或外部文件）。
-                </div>
-              ) : (
-                <>
-                  {promptText && (
-                    <div className="meta-section">
-                      <div className="meta-section__head">
-                        <span>正向提示词 (Prompt)</span>
-                        <button
-                          type="button"
-                          className="link-btn"
-                          onClick={() => onCopyText("正向提示词", promptText)}
-                        >
-                          复制
-                        </button>
-                      </div>
-                      <div className="meta-prompt">{promptText}</div>
-                    </div>
-                  )}
-
-                  {negPromptText && (
-                    <div className="meta-section">
-                      <div className="meta-section__head">
-                        <span>负向提示词 (Negative)</span>
-                        <button
-                          type="button"
-                          className="link-btn"
-                          onClick={() => onCopyText("负向提示词", negPromptText)}
-                        >
-                          复制
-                        </button>
-                      </div>
-                      <div className="meta-prompt meta-prompt--neg">{negPromptText}</div>
-                    </div>
-                  )}
-
-                  {scalarParams.length > 0 && (
-                    <div className="meta-section">
-                      <div className="meta-section__head">
-                        <span>生成参数 ({scalarParams.length})</span>
-                      </div>
-                      <div className="meta-grid">
-                        {scalarParams.map(([k, v]) => (
-                          <div key={k} className="meta-kv">
-                            <span>{k}</span>
-                            <code title={formatParamValue(v)}>{formatParamValue(v)}</code>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
-                  {modelEntries.length > 0 && (
-                    <div className="meta-section">
-                      <div className="meta-section__head">
-                        <span>模型与权重配置</span>
-                      </div>
-                      <div className="meta-models">
-                        {modelEntries.map(([k, v]) => {
-                          if (Array.isArray(v)) {
-                            const loras = v as LoraEntry[];
-                            return (
-                              <div key={k} className="meta-lora-block">
-                                <span className="meta-lora-block__label">
-                                  {k} ({loras.length})
-                                </span>
-                                {loras.length === 0 ? (
-                                  <code className="meta-muted">无</code>
-                                ) : (
-                                  <div className="meta-lora-list">
-                                    {loras.map((l, idx) => {
-                                      const raw = l.path || l.name || "";
-                                      return (
-                                        <div key={idx} className="meta-lora-row">
-                                          <code title={raw}>{shortPathName(raw)}</code>
-                                          <span>{Number(l.strength).toFixed(2)}</span>
-                                        </div>
-                                      );
-                                    })}
-                                  </div>
-                                )}
-                              </div>
-                            );
-                          }
-                          const raw = String(v ?? "");
-                          return (
-                            <div key={k} className="meta-kv meta-kv--full">
-                              <span>{k}</span>
-                              <code title={raw}>{shortPathName(raw) || "-"}</code>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
-
-                  {timingEntries.length > 0 && (
-                    <div className="meta-section">
-                      <div className="meta-section__head">
-                        <span>阶段耗时</span>
-                      </div>
-                      <div className="meta-grid">
-                        {timingEntries.map(([k, v]) => (
-                          <div key={k} className="meta-kv">
-                            <span>{TIMING_LABELS[k] || k}</span>
-                            <code>{formatDurationMs(v)}</code>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-                </>
-              )}
             </div>
 
-            {(canReuse || exportableRequestJson) && (
-              <div className="lightbox__side-foot">
-                {canReuse && (
-                  <button
-                    type="button"
-                    className="btn btn--primary btn--xs"
-                    onClick={() => {
-                      onReuseParams(current);
-                      onClose();
-                    }}
-                  >
-                    <IconReuse className="icon" />
-                    <span>复用参数</span>
-                  </button>
+            {!meta ? (
+              <div className={styles.emptyMeta}>{messages.lightbox.noMeta}</div>
+            ) : (
+              <>
+                {promptText && (
+                  <div className={styles.section}>
+                    <div className={styles.sectionHead}>
+                      <span>{messages.lightbox.prompt}</span>
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        onClick={() => onCopyText(messages.lightbox.prompt, promptText)}
+                      >
+                        {messages.common.copy}
+                      </Button>
+                    </div>
+                    <div className={styles.promptBox}>{promptText}</div>
+                  </div>
                 )}
-                {exportableRequestJson && (
-                  <button
-                    type="button"
-                    className="btn btn--ghost btn--xs"
-                    onClick={() => onCopyText("Request JSON", exportableRequestJson)}
-                  >
-                    <IconCopy className="icon" />
-                    <span>复制 Request JSON</span>
-                  </button>
+
+                {negPromptText && (
+                  <div className={styles.section}>
+                    <div className={styles.sectionHead}>
+                      <span>{messages.lightbox.negativePrompt}</span>
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        onClick={() =>
+                          onCopyText(messages.lightbox.negativePrompt, negPromptText)
+                        }
+                      >
+                        {messages.common.copy}
+                      </Button>
+                    </div>
+                    <div className={`${styles.promptBox} ${styles.promptNeg}`}>
+                      {negPromptText}
+                    </div>
+                  </div>
                 )}
-              </div>
+
+                {scalarParams.length > 0 && (
+                  <div className={styles.section}>
+                    <div className={styles.sectionHead}>
+                      <span>
+                        {messages.lightbox.parameters} ({scalarParams.length})
+                      </span>
+                    </div>
+                    <div className={styles.kvGrid}>
+                      {scalarParams.map(([k, v]) => (
+                        <div key={k} className={styles.kv}>
+                          <span>{messages.fields[k]?.label ?? k}</span>
+                          <code title={formatParamValue(v)}>{formatParamValue(v)}</code>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {modelEntries.length > 0 && (
+                  <div className={styles.section}>
+                    <div className={styles.sectionHead}>
+                      <span>{messages.lightbox.models}</span>
+                    </div>
+                    <div className={styles.kvGrid}>
+                      {modelEntries.map(([k, v]) => {
+                        if (Array.isArray(v)) {
+                          const loras = v as LoraEntry[];
+                          return (
+                            <div key={k} className={`${styles.section} ${styles.kvFull}`}>
+                              <span className={styles.sectionHead}>
+                                {messages.modelSlots[k] ?? k} ({loras.length})
+                              </span>
+                              {loras.length === 0 ? (
+                                <div className={styles.kv}>
+                                  <code>{messages.common.none}</code>
+                                </div>
+                              ) : (
+                                loras.map((l, idx) => {
+                                  const raw = l.path || l.name || "";
+                                  return (
+                                    <div key={idx} className={styles.loraRow}>
+                                      <code title={raw}>{shortPathName(raw)}</code>
+                                      <span>{Number(l.strength).toFixed(2)}</span>
+                                    </div>
+                                  );
+                                })
+                              )}
+                            </div>
+                          );
+                        }
+                        const raw = String(v ?? "");
+                        return (
+                          <div key={k} className={`${styles.kv} ${styles.kvFull}`}>
+                            <span>{messages.modelSlots[k] ?? k}</span>
+                            <code title={raw}>{shortPathName(raw) || "-"}</code>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {timingEntries.length > 0 && (
+                  <div className={styles.section}>
+                    <div className={styles.sectionHead}>
+                      <span>{messages.lightbox.timings}</span>
+                    </div>
+                    <div className={styles.kvGrid}>
+                      {timingEntries.map(([k, v]) => (
+                        <div key={k} className={styles.kv}>
+                          <span>{timingLabel(k)}</span>
+                          <code>{formatDurationMs(v)}</code>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </>
             )}
-          </aside>
-        )}
+          </ScrollArea>
+
+          {(canReuse || exportableRequestJson) && (
+            <div className={styles.sideFoot}>
+              {canReuse && (
+                <Button
+                  variant="primary"
+                  size="sm"
+                  onClick={() => {
+                    onReuseParams(activeItem);
+                    onClose();
+                  }}
+                >
+                  <IconReuse size={14} />
+                  <span>{messages.stage.reuseParams}</span>
+                </Button>
+              )}
+              {exportableRequestJson && (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => onCopyText("Request JSON", exportableRequestJson)}
+                >
+                  <IconCopy size={14} />
+                  <span>{messages.stage.copyRequestJson}</span>
+                </Button>
+              )}
+            </div>
+          )}
+        </DockPanel>
       </div>
 
-      <div className="lightbox__foot">
-        <span>
-          滚轮缩放 · 双击切换适应/1:1 · 放大后拖拽平移 · I 切换元信息 · ←/→ 切换图像 · Esc 关闭
-        </span>
-        <span>
-          {currentIdx + 1} / {items.length}
+      <div className={styles.footer} data-state={state}>
+        <span>{messages.lightbox.shortcutsHint}</span>
+        <span className={styles.counter}>
+          {currentIdx >= 0 ? `${currentIdx + 1} / ${items.length}` : ""}
         </span>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

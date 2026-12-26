@@ -6,6 +6,7 @@ import type {
   RecipeEntry,
   ScannedModels,
 } from "./api";
+import { formatMessage, getMessages, type Locale, type Messages } from "./i18n";
 
 export interface ValidationOutcome {
   ok: boolean;
@@ -39,6 +40,7 @@ function validateModelSlot(
   val: unknown,
   scanned: ScannedModels | null,
   errors: string[],
+  v: Messages["validation"],
 ): unknown {
   const candidates = scanned?.categories?.[slot.category] ?? null;
 
@@ -47,56 +49,81 @@ function validateModelSlot(
       return [];
     }
     if (!Array.isArray(val)) {
-      errors.push(`models.${slot.key} 必须为数组`);
+      errors.push(formatMessage(v.modelsArrayRequired, { key: slot.key }));
       return [];
     }
     const normalized: Array<{ path: string; strength: number }> = [];
     val.forEach((entry, idx) => {
       if (!isPlainObject(entry)) {
-        errors.push(`models.${slot.key}[${idx}] 必须为对象（包含 path 与 strength）`);
+        errors.push(formatMessage(v.modelsLoraEntryObject, { key: slot.key, idx }));
         return;
       }
       const p = entry.path;
       const s = entry.strength ?? 1.0;
       if (typeof p !== "string" || !p.trim()) {
-        errors.push(`models.${slot.key}[${idx}].path 必须为非空字符串`);
+        errors.push(formatMessage(v.modelsLoraPathRequired, { key: slot.key, idx }));
         return;
       }
       if (p.includes("..")) {
-        errors.push(`models.${slot.key}[${idx}].path 含非法路径片段 ".."`);
+        errors.push(
+          formatMessage(v.modelsPathTraversal, {
+            path: `models.${slot.key}[${idx}].path`,
+          }),
+        );
         return;
       }
       if (typeof s !== "number" || !Number.isFinite(s)) {
-        errors.push(`models.${slot.key}[${idx}].strength 必须为有效数字`);
+        errors.push(formatMessage(v.modelsLoraStrengthNumber, { key: slot.key, idx }));
         return;
       }
       const normPath = normalizeRelPath(p);
-      if (candidates && candidates.length > 0 && !matchesScanned(normPath, slot.category, candidates)) {
-        errors.push(`models.${slot.key}[${idx}] 未在本地模型目录中找到文件：${normPath}`);
+      if (
+        candidates &&
+        candidates.length > 0 &&
+        !matchesScanned(normPath, slot.category, candidates)
+      ) {
+        errors.push(
+          formatMessage(v.modelsFileNotFound, {
+            path: `models.${slot.key}[${idx}]`,
+            file: normPath,
+          }),
+        );
       }
       normalized.push({ path: normPath, strength: s });
     });
     return normalized;
   }
 
-  // "model_file"
   if (val === undefined || val === null || val === "") {
     if (slot.required) {
-      errors.push(`缺少必填模型字段 models.${slot.key}（${slot.label}）`);
+      errors.push(
+        formatMessage(v.modelsMissingRequired, { key: slot.key, label: slot.label }),
+      );
     }
     return "";
   }
   if (typeof val !== "string") {
-    errors.push(`models.${slot.key} 必须为字符串路径`);
+    errors.push(formatMessage(v.modelsStringRequired, { key: slot.key }));
     return "";
   }
   if (val.includes("..")) {
-    errors.push(`models.${slot.key} 含非法路径片段 ".."`);
+    errors.push(
+      formatMessage(v.modelsPathTraversal, { path: `models.${slot.key}` }),
+    );
     return "";
   }
   const norm = normalizeRelPath(val);
-  if (candidates && candidates.length > 0 && !matchesScanned(norm, slot.category, candidates)) {
-    errors.push(`models.${slot.key} 未在本地模型目录中找到文件：${norm}`);
+  if (
+    candidates &&
+    candidates.length > 0 &&
+    !matchesScanned(norm, slot.category, candidates)
+  ) {
+    errors.push(
+      formatMessage(v.modelsFileNotFound, {
+        path: `models.${slot.key}`,
+        file: norm,
+      }),
+    );
   }
   return norm;
 }
@@ -105,6 +132,7 @@ function validateParamField(
   field: FieldSpec,
   rawParams: Record<string, unknown>,
   errors: string[],
+  v: Messages["validation"],
 ): void {
   if (field.widget === "resolution") {
     const wk = field.width_key || "width";
@@ -113,113 +141,132 @@ function validateParamField(
     const min = field.min ?? 16;
     const max = field.max ?? 8192;
 
-    for (const [axisKey, axisLabel] of [
-      [wk, "宽"],
-      [hk, "高"],
-    ] as const) {
-      const v = rawParams[axisKey];
-      if (v === undefined) continue;
-      if (typeof v !== "number" || !Number.isInteger(v)) {
-        errors.push(`params.${axisKey}（${axisLabel}）必须为整数`);
+    for (const axisKey of [wk, hk]) {
+      const val = rawParams[axisKey];
+      if (val === undefined) continue;
+      if (typeof val !== "number" || !Number.isInteger(val)) {
+        errors.push(formatMessage(v.paramIntegerRequired, { key: axisKey }));
         continue;
       }
-      if (v < min || v > max) {
-        errors.push(`params.${axisKey} 超出范围 [${min}, ${max}]：${v}`);
-      } else if (step > 0 && v % step !== 0) {
-        errors.push(`params.${axisKey} 必须为 ${step} 的倍数（当前为 ${v}）`);
+      if (val !== 0 && (val < min || val > max)) {
+        errors.push(
+          formatMessage(v.paramOutOfRange, { key: axisKey, min, max, value: val }),
+        );
+      } else if (step > 0 && val % step !== 0) {
+        errors.push(
+          formatMessage(v.paramMultipleOf, { key: axisKey, step, value: val }),
+        );
       }
     }
     return;
   }
 
-  const v = rawParams[field.key];
-  if (v === undefined) {
+  const val = rawParams[field.key];
+  if (val === undefined) {
     if (field.required) {
-      errors.push(`缺少必填参数 params.${field.key}（${field.label}）`);
+      errors.push(
+        formatMessage(v.paramMissingRequired, { key: field.key, label: field.label }),
+      );
     }
     return;
   }
 
   if (field.widget === "textarea" || field.widget === "text" || field.widget === "image") {
-    if (typeof v !== "string") {
-      errors.push(`params.${field.key} 必须为字符串`);
-    } else if (field.required && !v.trim()) {
-      errors.push(`params.${field.key} 不能为空`);
+    if (typeof val !== "string") {
+      errors.push(formatMessage(v.paramStringRequired, { key: field.key }));
+    } else if (field.required && !val.trim()) {
+      errors.push(formatMessage(v.paramEmptyRequired, { key: field.key }));
     }
     return;
   }
 
   if (field.widget === "image_list") {
-    if (!Array.isArray(v)) {
-      errors.push(`params.${field.key} 必须为图像数组`);
+    if (!Array.isArray(val)) {
+      errors.push(formatMessage(v.paramImageArrayRequired, { key: field.key }));
       return;
     }
-    const validItems = v.filter((x) => typeof x === "string" && x.trim().length > 0);
-    if (validItems.length !== v.length) {
-      errors.push(`params.${field.key} 中每一项必须为非空图像字符串`);
+    const validItems = val.filter((x) => typeof x === "string" && x.trim().length > 0);
+    if (validItems.length !== val.length) {
+      errors.push(formatMessage(v.paramImageItemRequired, { key: field.key }));
     }
     const minCount = field.min ?? (field.required ? 1 : 0);
     if (validItems.length < minCount) {
-      errors.push(`params.${field.key} 至少需要 ${minCount} 张图像`);
+      errors.push(
+        formatMessage(v.paramImageMinCount, { key: field.key, min: minCount }),
+      );
     }
     if (field.max !== undefined && validItems.length > field.max) {
-      errors.push(`params.${field.key} 最多支持 ${field.max} 张图像`);
+      errors.push(
+        formatMessage(v.paramImageMaxCount, { key: field.key, max: field.max }),
+      );
     }
     return;
   }
 
   if (field.widget === "seed") {
-    if (v === null) return;
-    if (typeof v !== "number" || !Number.isInteger(v) || v < 0) {
-      errors.push(`params.${field.key} 必须为非负整数或 null`);
+    if (val === null) return;
+    if (typeof val !== "number" || !Number.isInteger(val) || val < 0) {
+      errors.push(formatMessage(v.paramSeedInvalid, { key: field.key }));
     }
     return;
   }
 
   if (field.widget === "integer") {
-    if (typeof v !== "number" || !Number.isInteger(v)) {
-      errors.push(`params.${field.key} 必须为整数`);
+    if (typeof val !== "number" || !Number.isInteger(val)) {
+      errors.push(formatMessage(v.paramIntegerRequired, { key: field.key }));
       return;
     }
-    if (field.min !== undefined && v < field.min) {
-      errors.push(`params.${field.key} 不能小于 ${field.min}（当前 ${v}）`);
+    if (field.min !== undefined && val < field.min) {
+      errors.push(
+        formatMessage(v.paramMinValue, { key: field.key, min: field.min, value: val }),
+      );
     }
-    if (field.max !== undefined && v > field.max) {
-      errors.push(`params.${field.key} 不能大于 ${field.max}（当前 ${v}）`);
+    if (field.max !== undefined && val > field.max) {
+      errors.push(
+        formatMessage(v.paramMaxValue, { key: field.key, max: field.max, value: val }),
+      );
     }
     return;
   }
 
   if (field.widget === "number") {
-    if (typeof v !== "number" || !Number.isFinite(v)) {
-      errors.push(`params.${field.key} 必须为有效数字`);
+    if (typeof val !== "number" || !Number.isFinite(val)) {
+      errors.push(formatMessage(v.paramNumberRequired, { key: field.key }));
       return;
     }
-    if (field.min !== undefined && v < field.min) {
-      errors.push(`params.${field.key} 不能小于 ${field.min}（当前 ${v}）`);
+    if (field.min !== undefined && val < field.min) {
+      errors.push(
+        formatMessage(v.paramMinValue, { key: field.key, min: field.min, value: val }),
+      );
     }
-    if (field.max !== undefined && v > field.max) {
-      errors.push(`params.${field.key} 不能大于 ${field.max}（当前 ${v}）`);
+    if (field.max !== undefined && val > field.max) {
+      errors.push(
+        formatMessage(v.paramMaxValue, { key: field.key, max: field.max, value: val }),
+      );
     }
     return;
   }
 
   if (field.widget === "boolean") {
-    if (typeof v !== "boolean") {
-      errors.push(`params.${field.key} 必须为布尔值（true / false）`);
+    if (typeof val !== "boolean") {
+      errors.push(formatMessage(v.paramBooleanRequired, { key: field.key }));
     }
     return;
   }
 
   if (field.widget === "select") {
-    if (typeof v !== "string") {
-      errors.push(`params.${field.key} 必须为字符串`);
+    if (typeof val !== "string") {
+      errors.push(formatMessage(v.paramStringRequired, { key: field.key }));
       return;
     }
     const allowed = (field.options ?? []).map((o) => o.value);
-    if (allowed.length > 0 && !allowed.includes(v)) {
+    if (allowed.length > 0 && !allowed.includes(val)) {
       errors.push(
-        `params.${field.key} 取值非法 "${v}"（允许：${allowed.join(", ")}）`,
+        formatMessage(v.paramSelectInvalid, {
+          key: field.key,
+          value: val,
+          allowed: allowed.join(", "),
+        }),
       );
     }
   }
@@ -229,9 +276,13 @@ export function validateRequestJsonText(
   rawText: string,
   recipes: RecipeEntry[],
   scanned: ScannedModels | null,
+  locale: Locale = "en",
 ): ValidationOutcome {
+  const m = getMessages(locale);
+  const v = m.validation;
+
   if (!rawText.trim()) {
-    return { ok: false, errors: ["文件内容为空，无法解析 JSON。"] };
+    return { ok: false, errors: [v.emptyFile] };
   }
 
   let parsed: unknown;
@@ -239,70 +290,64 @@ export function validateRequestJsonText(
     parsed = JSON.parse(rawText);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    return { ok: false, errors: [`JSON 语法解析失败：${msg}`] };
+    return { ok: false, errors: [formatMessage(v.syntaxError, { error: msg })] };
   }
 
   if (!isPlainObject(parsed)) {
-    return { ok: false, errors: ["JSON 根节点必须是一个对象（{ ... }）。"] };
+    return { ok: false, errors: [v.rootNotObject] };
   }
 
   const doc = parsed as unknown as MditRequestDocument & Record<string, unknown>;
   const errors: string[] = [];
 
-  // Detect legacy ComfyUI workflow JSON and give a helpful explicit error.
   if (Array.isArray(doc.nodes) && !doc.recipe) {
-    return {
-      ok: false,
-      errors: [
-        "检测到旧版 ComfyUI Workflow JSON（包含 nodes 数组且缺少 recipe 字段）。已不再兼容 ComfyUI 格式，请使用标准 mdit Request JSON。",
-      ],
-    };
+    return { ok: false, errors: [v.legacyComfyui] };
   }
 
   if (typeof doc.recipe !== "string" || !doc.recipe.trim()) {
-    return {
-      ok: false,
-      errors: ["缺少必填字符串字段 'recipe'（例如 \"krea2/t2i\"）。"],
-    };
+    return { ok: false, errors: [v.missingRecipe] };
   }
 
   const recipe = recipes.find((r) => r.id === doc.recipe);
   if (!recipe) {
-    const avail = recipes.map((r) => r.id).join(", ") || "无";
+    const avail = recipes.map((r) => r.id).join(", ") || m.common.none;
     return {
       ok: false,
       errors: [
-        `未注册的 Recipe '${doc.recipe}'（当前二进制已注册：${avail}）。`,
+        formatMessage(v.unregisteredRecipe, { recipe: doc.recipe, available: avail }),
       ],
     };
   }
 
-  // Validate residency
   let residency = recipe.default_load.residency;
   if (doc.residency !== undefined) {
     if (typeof doc.residency !== "string") {
-      errors.push("'residency' 必须为字符串。");
+      errors.push(v.residencyString);
     } else if (!recipe.residency_options.includes(doc.residency)) {
       errors.push(
-        `不支持的 residency '${doc.residency}'（可选：${recipe.residency_options.join(", ")}）。`,
+        formatMessage(v.residencyUnsupported, {
+          value: doc.residency,
+          allowed: recipe.residency_options.join(", "),
+        }),
       );
     } else {
       residency = doc.residency;
     }
   }
 
-  // Validate models against recipe.model_schema
   const normalizedModels: Record<string, unknown> = structuredClone(
     recipe.default_load.models || {},
   );
   if (doc.models !== undefined) {
     if (!isPlainObject(doc.models)) {
-      errors.push("'models' 必须为 JSON 对象。");
+      errors.push(v.modelsNotObject);
     } else {
       const knownModelKeys = new Set(recipe.model_schema.map((s) => s.key));
       for (const k of Object.keys(doc.models)) {
         if (!knownModelKeys.has(k)) {
-          errors.push(`models 中包含 '${recipe.id}' 未定义的字段 '${k}'。`);
+          errors.push(
+            formatMessage(v.modelsUnknownKey, { recipe: recipe.id, key: k }),
+          );
         }
       }
       for (const slot of recipe.model_schema) {
@@ -312,21 +357,26 @@ export function validateRequestJsonText(
             doc.models[slot.key],
             scanned,
             errors,
+            v,
           );
         } else if (slot.required && !normalizedModels[slot.key]) {
-          errors.push(`缺少必填模型字段 models.${slot.key}（${slot.label}）。`);
+          errors.push(
+            formatMessage(v.modelsMissingRequired, {
+              key: slot.key,
+              label: slot.label,
+            }),
+          );
         }
       }
     }
   }
 
-  // Validate params against recipe.request_schema
   const mergedParams: Record<string, unknown> = structuredClone(
     recipe.default_params || {},
   );
   if (doc.params !== undefined) {
     if (!isPlainObject(doc.params)) {
-      errors.push("'params' 必须为 JSON 对象。");
+      errors.push(v.paramsNotObject);
     } else {
       const knownParamKeys = new Set<string>();
       for (const f of recipe.request_schema) {
@@ -337,17 +387,18 @@ export function validateRequestJsonText(
           knownParamKeys.add(f.key);
         }
       }
-      // Allow optional encoding knobs (png_compress / jpeg_quality) if present
       knownParamKeys.add("png_compress");
       knownParamKeys.add("jpeg_quality");
 
       for (const k of Object.keys(doc.params)) {
         if (!knownParamKeys.has(k)) {
-          errors.push(`params 中包含 '${recipe.id}' 未声明的字段 '${k}'。`);
+          errors.push(
+            formatMessage(v.paramsUnknownKey, { recipe: recipe.id, key: k }),
+          );
         }
       }
       for (const field of recipe.request_schema) {
-        validateParamField(field, doc.params, errors);
+        validateParamField(field, doc.params, errors, v);
       }
       Object.assign(mergedParams, structuredClone(doc.params));
     }

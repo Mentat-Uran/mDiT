@@ -1,0 +1,77 @@
+@use "../styles/tokens" as *;
+
+.root {
+  position: relative;
+  display: inline-flex;
+  padding: 3px;
+  gap: 2px;
+  background: $bg-input;
+  border: 1px solid $border-hairline;
+  border-radius: $radius-sm;
+}
+
+.fullWidth {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+  width: 100%;
+}
+
+.indicator {
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  left: 0;
+  border-radius: $radius-xs;
+  background: $bg-elevated;
+  box-shadow: $shadow-sm, inset 0 0 0 1px $border-subtle;
+  pointer-events: none;
+  z-index: 0;
+  will-change: transform, width;
+}
+
+.indicatorAnimated {
+  transition:
+    transform 210ms $ease-spring,
+    width 210ms $ease-spring;
+}
+
+.item {
+  position: relative;
+  z-index: 1;
+  height: 26px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: $radius-xs;
+  background: transparent;
+  color: $text-secondary;
+  font-size: $text-sm;
+  font-weight: 500;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  white-space: nowrap;
+  transition:
+    background $dur-fast $ease-out,
+    color $dur-fast $ease-out,
+    box-shadow $dur-fast $ease-out;
+
+  &:hover:not(.active) {
+    color: $text-primary;
+  }
+
+  &:focus-visible {
+    @include focus-ring;
+  }
+}
+
+.active {
+  color: $text-primary;
+}
+
+.root:not(.hasIndicator) .active {
+  background: $bg-elevated;
+  box-shadow: $shadow-sm, inset 0 0 0 1px $border-subtle;
+}

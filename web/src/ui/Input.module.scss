@@ -1,0 +1,52 @@
+@use "../styles/tokens" as *;
+
+.control {
+  width: 100%;
+  background: $bg-input;
+  border: 1px solid $border-subtle;
+  border-radius: $radius-sm;
+  color: $text-primary;
+  font-size: $text-base;
+  @include interactive-field;
+
+  &::placeholder {
+    color: $text-tertiary;
+  }
+
+  &:hover:not(:disabled):not(:focus) {
+    border-color: $border-strong;
+  }
+
+  &:focus {
+    @include input-focus;
+  }
+
+  &:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+}
+
+.input {
+  height: 32px;
+  padding: 0 10px;
+}
+
+.textareaWrap {
+  position: relative;
+  width: 100%;
+}
+
+.textarea {
+  display: block;
+  padding: 9px 11px;
+  line-height: 1.55;
+  resize: vertical;
+  min-height: 64px;
+  @include hide-native-scrollbar;
+}
+
+.mono {
+  font-family: $font-mono;
+  font-size: $text-sm;
+}

@@ -1,0 +1,274 @@
+@use "../styles/tokens" as *;
+
+.panel {
+  position: relative;
+  height: 100%;
+  background: $bg-surface;
+  border-right: 1px solid $border-hairline;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.resizing {
+  user-select: none;
+}
+
+.resizeHandle {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 6px;
+  cursor: col-resize;
+  z-index: 15;
+  touch-action: none;
+
+  &::after {
+    content: "";
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    right: 0;
+    width: 2px;
+    background: transparent;
+    transition: background-color 180ms $ease-out;
+  }
+
+  &:hover::after,
+  &:focus-visible::after,
+  &.resizeHandleActive::after {
+    background: $accent;
+  }
+
+  &:focus-visible {
+    outline: none;
+  }
+}
+
+.scroll {
+  flex: 1;
+  min-height: 0;
+}
+
+.scrollContent {
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.empty {
+  margin: auto 0;
+  padding: 24px 12px;
+  text-align: center;
+  color: $text-tertiary;
+  font-size: $text-sm;
+  line-height: 1.5;
+}
+
+.unloadedCard {
+  padding: 12px 14px;
+  border-radius: $radius-md;
+  background: $bg-subtle;
+  border: 1px solid $border-subtle;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.unloadedText {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+
+  strong {
+    font-size: $text-base;
+    font-weight: 600;
+    color: $text-primary;
+  }
+
+  span {
+    font-size: $text-xs;
+    color: $text-secondary;
+  }
+}
+
+.fieldBlock {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.fieldHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.labelGroup {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.label {
+  font-size: $text-sm;
+  font-weight: 500;
+  color: $text-secondary;
+}
+
+.metaRight {
+  font-family: $font-mono;
+  font-size: $text-xs;
+  color: $text-tertiary;
+}
+
+.promptTextarea {
+  min-height: 104px;
+}
+
+.negToggle {
+  align-self: flex-start;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: $radius-pill;
+  border: 1px dashed $border-subtle;
+  background: transparent;
+  color: $text-tertiary;
+  font-size: $text-xs;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  transition:
+    color $dur-fast $ease-out,
+    border-color $dur-fast $ease-out,
+    background $dur-fast $ease-out;
+
+  &:hover {
+    color: $text-primary;
+    border-color: $border-strong;
+    background: $bg-hover;
+  }
+}
+
+.negToggleActive {
+  border-style: solid;
+  color: $text-secondary;
+}
+
+.negDot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: $accent;
+  margin-left: 2px;
+}
+
+.negHideBtn {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  font-size: $text-xs;
+  color: $text-tertiary;
+  cursor: pointer;
+
+  &:hover {
+    color: $text-primary;
+  }
+}
+
+.grid2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.fullSpan {
+  grid-column: 1 / -1;
+}
+
+.seedRow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.seedInput {
+  flex: 1;
+  min-width: 0;
+}
+
+.switchCard {
+  padding: 2px 0;
+}
+
+.footer {
+  padding: 12px 16px 14px;
+  border-top: 1px solid $border-hairline;
+  background: $bg-surface;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.progressBox {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.progressTop {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: $text-xs;
+}
+
+.progressStage {
+  font-weight: 500;
+  color: $text-primary;
+  @include truncate;
+}
+
+.progressStat {
+  font-family: $font-mono;
+  color: $text-secondary;
+  flex-shrink: 0;
+}
+
+.progressTrack {
+  height: 4px;
+  border-radius: $radius-pill;
+  background: $border-subtle;
+  overflow: hidden;
+}
+
+.progressFill {
+  @include motion-shimmer;
+  height: 100%;
+  border-radius: $radius-pill;
+  background: $accent;
+  transition: width 220ms $ease-out;
+}
+
+.kbd {
+  font-family: $font-mono;
+  font-size: 10.5px;
+  opacity: 0.65;
+  padding: 2px 5px;
+  border-radius: 4px;
+  border: 1px solid currentColor;
+  margin-left: 4px;
+}
+
+@media (max-width: 860px) {
+  .panel {
+    max-width: 72vw;
+  }
+}

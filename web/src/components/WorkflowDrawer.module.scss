@@ -1,0 +1,215 @@
+@use "../styles/tokens" as *;
+
+.empty {
+  padding: 36px 12px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  color: $text-secondary;
+  font-size: $text-sm;
+
+  p {
+    margin: 0;
+    line-height: 1.5;
+  }
+}
+
+.summaryRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  font-size: $text-xs;
+  color: $text-tertiary;
+}
+
+.legendItem {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: $text-tertiary;
+}
+
+.dotRunning {
+  background: $accent;
+  @include motion-pulse;
+}
+
+.dotDone {
+  background: $status-ok;
+}
+
+.flow {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.nodeCard {
+  width: 100%;
+  padding: 11px 13px;
+  border-radius: $radius-md;
+  border: 1px solid $border-subtle;
+  background: $bg-subtle;
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  transition:
+    border-color $dur-fast $ease-out,
+    background $dur-fast $ease-out,
+    box-shadow $dur-fast $ease-out,
+    transform $dur-fast $ease-out;
+
+  &:hover {
+    border-color: $border-strong;
+    background: $bg-hover;
+  }
+
+  @include motion-press;
+
+  &.selected {
+    border-color: $accent;
+    background: $accent-soft;
+  }
+
+  &.running {
+    border-color: $accent;
+    @include motion-glow;
+  }
+}
+
+.nodeTop {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.nodeTitle {
+  font-size: $text-base;
+  font-weight: 600;
+  color: $text-primary;
+}
+
+.nodeSub {
+  font-family: $font-mono;
+  font-size: $text-xs;
+  color: $text-tertiary;
+  @include truncate;
+}
+
+.nodePrecision {
+  font-family: $font-mono;
+  font-size: 10.5px;
+  color: $text-secondary;
+}
+
+.edge {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 12px;
+  font-family: $font-mono;
+  font-size: 10.5px;
+  color: $text-tertiary;
+
+  &::before {
+    content: "";
+    width: 1px;
+    height: 14px;
+    background: $border-strong;
+    margin-left: 4px;
+  }
+}
+
+.inspector {
+  margin-top: 6px;
+  padding: 14px;
+  border-radius: $radius-md;
+  background: $bg-subtle;
+  border: 1px solid $border-hairline;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  @include motion-step;
+}
+
+.inspectorHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.inspectorTitle {
+  font-size: $text-sm;
+  font-weight: 600;
+  color: $text-primary;
+}
+
+.kvList {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.kvRow {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+
+  span {
+    font-size: $text-xs;
+    color: $text-tertiary;
+  }
+
+  code {
+    font-family: $font-mono;
+    font-size: $text-xs;
+    color: $text-secondary;
+    word-break: break-word;
+  }
+}
+
+.loraList {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 4px;
+  border-top: 1px solid $border-hairline;
+}
+
+.loraItem {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-family: $font-mono;
+  font-size: $text-xs;
+
+  code {
+    color: $text-primary;
+    @include truncate;
+  }
+
+  span {
+    color: $accent;
+    flex-shrink: 0;
+  }
+}

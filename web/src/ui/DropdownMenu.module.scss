@@ -1,0 +1,84 @@
+@use "../styles/tokens" as *;
+
+.menu {
+  position: fixed;
+  z-index: $z-tooltip;
+  min-width: 188px;
+  padding: 5px;
+  border-radius: $radius-md;
+  background: $bg-elevated;
+  border: 1px solid $border-strong;
+  box-shadow: $shadow-md;
+  @include motion-popover;
+}
+
+.sectionLabel {
+  padding: 5px 8px 4px;
+  font-size: $text-xs;
+  font-weight: 600;
+  color: $text-tertiary;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.separator {
+  height: 1px;
+  margin: 4px 2px;
+  background: $border-hairline;
+}
+
+.item {
+  width: 100%;
+  height: 31px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: $radius-xs;
+  background: transparent;
+  color: $text-primary;
+  font-size: $text-sm;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  text-align: left;
+  transition: background $dur-fast $ease-out, color $dur-fast $ease-out;
+
+  &:hover:not(:disabled) {
+    background: $bg-hover;
+  }
+
+  &:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+}
+
+.itemIcon {
+  color: $text-secondary;
+  display: inline-flex;
+}
+
+.itemLabel {
+  flex: 1;
+  @include truncate;
+}
+
+.itemEnd {
+  font-family: $font-mono;
+  font-size: $text-xs;
+  color: $text-tertiary;
+  display: inline-flex;
+  align-items: center;
+}
+
+.danger {
+  color: $status-danger;
+
+  .itemIcon {
+    color: $status-danger;
+  }
+
+  &:hover:not(:disabled) {
+    background: $status-danger-soft;
+  }
+}

@@ -1,0 +1,12 @@
+@use "../styles/tokens" as *;
+
+.panel {
+  position: fixed;
+  z-index: $z-popover;
+  padding: 14px;
+  border-radius: $radius-lg;
+  background: $bg-elevated;
+  border: 1px solid $border-strong;
+  box-shadow: $shadow-lg;
+  @include motion-popover;
+}

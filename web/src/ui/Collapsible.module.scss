@@ -1,0 +1,60 @@
+@use "../styles/tokens" as *;
+
+.root {
+  border-top: 1px solid $border-hairline;
+  padding-top: 8px;
+}
+
+.trigger {
+  width: 100%;
+  height: 30px;
+  padding: 0 2px;
+  border: 0;
+  border-radius: $radius-xs;
+  background: transparent;
+  color: $text-secondary;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  transition: color $dur-fast $ease-out;
+
+  &:hover {
+    color: $text-primary;
+  }
+
+  &:focus-visible {
+    @include focus-ring;
+  }
+}
+
+.left {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: $text-sm;
+  font-weight: 600;
+}
+
+.meta {
+  font-family: $font-mono;
+  font-size: $text-xs;
+  color: $text-tertiary;
+}
+
+.chevron {
+  color: $text-tertiary;
+  transition: transform $dur-normal $ease-out;
+}
+
+.open .chevron {
+  transform: rotate(180deg);
+}
+
+.content {
+  padding-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}

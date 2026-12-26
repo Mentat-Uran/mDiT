@@ -5,6 +5,13 @@ import path from "node:path";
 export default defineConfig({
   plugins: [react()],
   base: "/",
+  css: {
+    preprocessorOptions: {
+      scss: {
+        api: "modern-compiler",
+      },
+    },
+  },
   server: {
     host: "127.0.0.1",
     port: 5173,

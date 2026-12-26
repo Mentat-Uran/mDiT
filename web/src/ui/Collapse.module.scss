@@ -1,0 +1,29 @@
+@use "../styles/tokens" as *;
+
+.root {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition:
+    grid-template-rows 220ms $ease-out,
+    opacity 170ms $ease-out,
+    visibility 0s linear 220ms;
+}
+
+.open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transition:
+    grid-template-rows 220ms $ease-out,
+    opacity 190ms $ease-out 25ms,
+    visibility 0s linear 0s;
+}
+
+.inner {
+  overflow: hidden;
+  min-height: 0;
+}

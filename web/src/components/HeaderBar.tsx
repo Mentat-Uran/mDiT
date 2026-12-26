@@ -1,17 +1,35 @@
-import { useEffect, useRef, useState } from "react";
 import type { RecipeEntry, ServerInfo } from "../api";
-import { IconImage, IconRefresh, IconSliders, IconSplit, IconWorkflow } from "./Icons";
+import { useI18n } from "../i18n";
+import { useTheme } from "../theme";
+import {
+  Button,
+  DropdownMenu,
+  IconDownload,
+  IconGlobe,
+  IconMonitor,
+  IconMoon,
+  IconMore,
+  IconRefresh,
+  IconSidebar,
+  IconSun,
+  IconUpload,
+  IconWorkflow,
+  type MenuEntry,
+} from "../ui";
+import { BackendPopover } from "./BackendPopover";
+import styles from "./HeaderBar.module.scss";
 
-export type ViewMode = "output" | "workflow" | "split";
-
-interface HeaderBarProps {
+export interface HeaderBarProps {
   serverInfo: ServerInfo | null;
   selectedRecipeId: string;
-  onSelectRecipe: (id: string) => void;
   onOpenRecipeConfig: () => void;
   isLoadingRecipe: boolean;
-  viewMode: ViewMode;
-  onChangeViewMode: (mode: ViewMode) => void;
+  composerOpen: boolean;
+  onToggleComposer: () => void;
+  workflowOpen: boolean;
+  onToggleWorkflow: () => void;
+  onImportRequestJson: () => void;
+  onExportRequestJson: () => void;
   backendUrl: string;
   onChangeBackendUrl: (url: string) => void;
   connectionState: "connecting" | "online" | "offline";
@@ -22,35 +40,23 @@ interface HeaderBarProps {
 export function HeaderBar({
   serverInfo,
   selectedRecipeId,
-  onSelectRecipe,
   onOpenRecipeConfig,
   isLoadingRecipe,
-  viewMode,
-  onChangeViewMode,
+  composerOpen,
+  onToggleComposer,
+  workflowOpen,
+  onToggleWorkflow,
+  onImportRequestJson,
+  onExportRequestJson,
   backendUrl,
   onChangeBackendUrl,
   connectionState,
   connectionError,
   onReconnect,
 }: HeaderBarProps) {
-  const [connOpen, setConnOpen] = useState(false);
-  const [draftUrl, setDraftUrl] = useState(backendUrl);
-  const popoverRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    setDraftUrl(backendUrl);
-  }, [backendUrl]);
-
-  useEffect(() => {
-    if (!connOpen) return;
-    const onDocClick = (e: MouseEvent) => {
-      if (popoverRef.current && !popoverRef.current.contains(e.target as Node)) {
-        setConnOpen(false);
-      }
-    };
-    document.addEventListener("mousedown", onDocClick);
-    return () => document.removeEventListener("mousedown", onDocClick);
-  }, [connOpen]);
+  const { locale, messages, setLocale, toggleLocale, recipeLabel, residencyLabel } =
+    useI18n();
+  const { preference, resolved, setPreference, cycleTheme } = useTheme();
 
   const recipes: RecipeEntry[] = serverInfo?.available_recipes ?? [];
   const selectedRecipe =
@@ -58,197 +64,210 @@ export function HeaderBar({
   const loadedId = serverInfo?.recipe ?? null;
   const isSelectedLoaded = Boolean(selectedRecipe && selectedRecipe.id === loadedId);
 
-  const displayBackend = backendUrl || window.location.origin;
+  const themeIcon =
+    preference === "system" ? (
+      <IconMonitor size={15} />
+    ) : resolved === "dark" ? (
+      <IconMoon size={15} />
+    ) : (
+      <IconSun size={15} />
+    );
 
-  const handleApplyUrl = () => {
-    onChangeBackendUrl(draftUrl);
-    setConnOpen(false);
-  };
+  const menuEntries: MenuEntry[] = [
+    { kind: "label", text: "Request JSON" },
+    {
+      kind: "item",
+      id: "import-json",
+      label: messages.header.importJson,
+      icon: <IconUpload size={14} />,
+      onSelect: onImportRequestJson,
+    },
+    {
+      kind: "item",
+      id: "export-json",
+      label: messages.header.exportJson,
+      icon: <IconDownload size={14} />,
+      disabled: !selectedRecipe,
+      onSelect: onExportRequestJson,
+    },
+    { kind: "separator" },
+    { kind: "label", text: messages.header.theme },
+    {
+      kind: "item",
+      id: "theme-dark",
+      label: messages.header.themeDark,
+      icon: <IconMoon size={14} />,
+      checked: preference === "dark",
+      onSelect: () => setPreference("dark"),
+    },
+    {
+      kind: "item",
+      id: "theme-light",
+      label: messages.header.themeLight,
+      icon: <IconSun size={14} />,
+      checked: preference === "light",
+      onSelect: () => setPreference("light"),
+    },
+    {
+      kind: "item",
+      id: "theme-system",
+      label: messages.header.themeSystem,
+      icon: <IconMonitor size={14} />,
+      checked: preference === "system",
+      onSelect: () => setPreference("system"),
+    },
+    { kind: "separator" },
+    { kind: "label", text: messages.header.language },
+    {
+      kind: "item",
+      id: "lang-en",
+      label: "English",
+      icon: <IconGlobe size={14} />,
+      checked: locale === "en",
+      onSelect: () => setLocale("en"),
+    },
+    {
+      kind: "item",
+      id: "lang-zh",
+      label: "简体中文",
+      icon: <IconGlobe size={14} />,
+      checked: locale === "zh-CN",
+      onSelect: () => setLocale("zh-CN"),
+    },
+    { kind: "separator" },
+    {
+      kind: "item",
+      id: "reconnect",
+      label: messages.backend.reconnect,
+      icon: <IconRefresh size={14} />,
+      onSelect: onReconnect,
+    },
+  ];
 
-  const handleResetLocal = () => {
-    setDraftUrl("");
-    onChangeBackendUrl("");
-    setConnOpen(false);
-  };
+  const dotClass = isLoadingRecipe
+    ? styles.recipeDotLoading
+    : isSelectedLoaded
+      ? styles.recipeDotLoaded
+      : "";
+
+  const triggerText = isLoadingRecipe
+    ? messages.header.loadingRecipe
+    : selectedRecipe
+      ? recipeLabel(selectedRecipe)
+      : messages.header.waitingBackend;
+
+  const triggerMeta = isSelectedLoaded
+    ? selectedRecipe?.residency
+      ? residencyLabel(selectedRecipe.residency)
+      : messages.header.loadedTag
+    : selectedRecipe
+      ? messages.header.unloadedTag
+      : null;
 
   return (
-    <header className="topbar">
-      <div className="topbar__left">
-        <div className="brand">
-          <span className="brand__mark" aria-hidden="true">
+    <header className={styles.header}>
+      <div className={styles.left}>
+        <Button
+          variant="ghost"
+          size="sm"
+          iconOnly
+          active={composerOpen}
+          onClick={onToggleComposer}
+          title={composerOpen ? messages.header.hideComposer : messages.header.showComposer}
+          aria-label={messages.header.toggleComposer}
+        >
+          <IconSidebar size={15} />
+        </Button>
+
+        <div className={styles.brand}>
+          <span className={styles.mark} aria-hidden="true">
             m
           </span>
-          <div className="brand__text">
-            <span className="brand__name">mdit</span>
-            <span className="brand__tag">SM120 Studio</span>
-          </div>
+          <span className={styles.brandName}>mdit</span>
         </div>
 
-        <div className="topbar__divider" />
+        <div className={styles.divider} />
 
-        <div className="recipe-picker">
-          <label className="recipe-picker__label" htmlFor="recipe-select">
-            Recipe
-          </label>
-          <select
-            id="recipe-select"
-            className="recipe-picker__select"
-            value={selectedRecipeId}
-            onChange={(e) => onSelectRecipe(e.target.value)}
-            disabled={recipes.length === 0 || isLoadingRecipe}
-          >
-            {recipes.length === 0 ? (
-              <option value="">等待连接后端...</option>
-            ) : (
-              recipes.map((r) => (
-                <option key={r.id} value={r.id}>
-                  {r.id} — {r.label}
-                  {r.loaded ? " [已加载]" : ""}
-                </option>
-              ))
-            )}
-          </select>
-
-          <button
-            type="button"
-            className={`btn btn--xs ${isSelectedLoaded ? "btn--ghost" : "btn--primary"}`}
-            disabled={!selectedRecipe || isLoadingRecipe || connectionState !== "online"}
-            onClick={onOpenRecipeConfig}
-          >
-            <IconSliders className="icon" />
-            <span>
-              {isLoadingRecipe
-                ? "加载中..."
-                : isSelectedLoaded
-                  ? `模型配置 (${selectedRecipe?.residency ?? ""})`
-                  : "配置并加载"}
-            </span>
-          </button>
-        </div>
-      </div>
-
-      <div className="topbar__center">
-        <div className="view-switch" role="tablist" aria-label="视图切换">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={viewMode === "output"}
-            className={`view-switch__btn ${viewMode === "output" ? "is-active" : ""}`}
-            onClick={() => onChangeViewMode("output")}
-          >
-            <IconImage className="icon" />
-            <span>输出结果</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={viewMode === "split"}
-            className={`view-switch__btn ${viewMode === "split" ? "is-active" : ""}`}
-            onClick={() => onChangeViewMode("split")}
-          >
-            <IconSplit className="icon" />
-            <span>分屏</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={viewMode === "workflow"}
-            className={`view-switch__btn ${viewMode === "workflow" ? "is-active" : ""}`}
-            onClick={() => onChangeViewMode("workflow")}
-          >
-            <IconWorkflow className="icon" />
-            <span>工作流预览</span>
-          </button>
-        </div>
-      </div>
-
-      <div className="topbar__right" ref={popoverRef}>
         <button
           type="button"
-          className={`conn-pill conn-pill--${connectionState}`}
-          onClick={() => setConnOpen((v) => !v)}
-          title={connectionError || `后端地址: ${displayBackend}`}
+          className={styles.recipeTrigger}
+          disabled={recipes.length === 0 || isLoadingRecipe || connectionState !== "online"}
+          onClick={onOpenRecipeConfig}
+          aria-label={messages.header.selectRecipe}
+          title={selectedRecipe ? `${selectedRecipe.id} — ${messages.configModal.modalTitle}` : messages.header.waitingBackend}
         >
-          <span className="conn-pill__dot" />
-          <span className="conn-pill__label">
-            {connectionState === "online"
-              ? backendUrl
-                ? "自定义后端"
-                : `本地后端 · cuda:${serverInfo?.device ?? 0}`
-              : connectionState === "connecting"
-                ? "连接中..."
-                : "后端离线"}
-          </span>
+          <span className={`${styles.recipeDot} ${dotClass}`} aria-hidden="true" />
+          <span className={styles.recipeName}>{triggerText}</span>
+          {triggerMeta && <span className={styles.recipeMeta}>{triggerMeta}</span>}
         </button>
+      </div>
 
-        {connOpen && (
-          <div className="conn-popover">
-            <div className="conn-popover__head">
-              <strong>后端连接配置</strong>
-              <span className={`badge badge--${connectionState}`}>
-                {connectionState === "online"
-                  ? "在线"
-                  : connectionState === "connecting"
-                    ? "连接中"
-                    : "离线"}
-              </span>
-            </div>
-            <p className="conn-popover__hint">
-              默认直接连接当前本地 <code>mdit serve</code> 实例（留空即可）。
-            </p>
-            <label className="field__label" htmlFor="backend-url-input">
-              后端地址
-            </label>
-            <input
-              id="backend-url-input"
-              className="input"
-              type="text"
-              placeholder={window.location.origin}
-              value={draftUrl}
-              onChange={(e) => setDraftUrl(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") handleApplyUrl();
-              }}
-            />
-            {connectionError && (
-              <div className="conn-popover__err">{connectionError}</div>
-            )}
-            {serverInfo && (
-              <div className="conn-popover__meta">
-                <div>
-                  <span>当前地址</span>
-                  <code>{displayBackend}</code>
-                </div>
-                <div>
-                  <span>已加载 Recipe</span>
-                  <code>{serverInfo.recipe || "未加载"}</code>
-                </div>
-                <div>
-                  <span>模型目录</span>
-                  <code title={serverInfo.models_dir}>{serverInfo.models_dir}</code>
-                </div>
-                <div>
-                  <span>输出目录</span>
-                  <code title={serverInfo.output_dir || ""}>
-                    {serverInfo.output_dir || "未启用"}
-                  </code>
-                </div>
-              </div>
-            )}
-            <div className="conn-popover__actions">
-              <button type="button" className="btn btn--ghost" onClick={handleResetLocal}>
-                恢复本地默认
-              </button>
-              <button type="button" className="btn btn--ghost" onClick={onReconnect}>
-                <IconRefresh className="icon" />
-                重连
-              </button>
-              <button type="button" className="btn btn--primary" onClick={handleApplyUrl}>
-                应用
-              </button>
-            </div>
-          </div>
-        )}
+      <div className={styles.right}>
+        <Button
+          variant="ghost"
+          size="sm"
+          active={workflowOpen}
+          onClick={onToggleWorkflow}
+          title={messages.workflow.title}
+        >
+          <IconWorkflow size={15} />
+          <span className={styles.hideMobile}>{messages.header.pipeline}</span>
+        </Button>
+
+        <Button
+          variant="ghost"
+          size="sm"
+          className={styles.localeBtn}
+          onClick={toggleLocale}
+          title={messages.header.language}
+          aria-label={messages.header.language}
+        >
+          {locale === "zh-CN" ? "EN" : "中"}
+        </Button>
+
+        <Button
+          variant="ghost"
+          size="sm"
+          iconOnly
+          onClick={cycleTheme}
+          title={`${messages.header.theme}: ${
+            preference === "dark"
+              ? messages.header.themeDark
+              : preference === "light"
+                ? messages.header.themeLight
+                : messages.header.themeSystem
+          }`}
+          aria-label={messages.header.theme}
+        >
+          {themeIcon}
+        </Button>
+
+        <BackendPopover
+          serverInfo={serverInfo}
+          backendUrl={backendUrl}
+          connectionState={connectionState}
+          connectionError={connectionError}
+          onChangeBackendUrl={onChangeBackendUrl}
+          onReconnect={onReconnect}
+        />
+
+        <DropdownMenu
+          align="end"
+          entries={menuEntries}
+          trigger={({ open, onClick }) => (
+            <Button
+              variant="ghost"
+              size="sm"
+              iconOnly
+              active={open}
+              onClick={onClick}
+              aria-label={messages.common.moreActions}
+              title={messages.common.moreActions}
+            >
+              <IconMore size={15} />
+            </Button>
+          )}
+        />
       </div>
     </header>
   );

@@ -1,0 +1,284 @@
+export type Locale = "en" | "zh-CN";
+
+export interface FieldTranslation {
+  label?: string;
+  placeholder?: string;
+  description?: string;
+}
+
+export interface RecipeTranslation {
+  label?: string;
+  description?: string;
+  fields?: Record<string, FieldTranslation>;
+  models?: Record<string, string>;
+}
+
+export interface Messages {
+  // Common
+  common: {
+    cancel: string;
+    apply: string;
+    close: string;
+    clear: string;
+    remove: string;
+    refresh: string;
+    copy: string;
+    copied: string;
+    save: string;
+    delete: string;
+    confirmDelete: string;
+    none: string;
+    loading: string;
+    unknown: string;
+    moreActions: string;
+    width: string;
+    height: string;
+    swapDimensions: string;
+    matchSize: string;
+    random: string;
+    randomizeSeed: string;
+    clearSeed: string;
+  };
+
+  // Header & navigation
+  header: {
+    studioTag: string;
+    selectRecipe: string;
+    waitingBackend: string;
+    loadedTag: string;
+    unloadedTag: string;
+    configureModel: string;
+    loadRecipe: string;
+    loadingRecipe: string;
+    pipeline: string;
+    toggleComposer: string;
+    showComposer: string;
+    hideComposer: string;
+    importJson: string;
+    exportJson: string;
+    language: string;
+    theme: string;
+    themeDark: string;
+    themeLight: string;
+    themeSystem: string;
+    localBackend: string;
+    customBackend: string;
+    connecting: string;
+    offline: string;
+    online: string;
+  };
+
+  // Backend popover
+  backend: {
+    title: string;
+    hint: string;
+    urlLabel: string;
+    currentUrl: string;
+    loadedRecipe: string;
+    modelsDir: string;
+    outputDir: string;
+    notLoaded: string;
+    disabled: string;
+    resetLocal: string;
+    reconnect: string;
+  };
+
+  // Composer sidebar
+  composer: {
+    connectPrompt: string;
+    notLoadedTitle: string;
+    notLoadedDesc: string;
+    configureAndLoad: string;
+    addNegativePrompt: string;
+    hideNegativePrompt: string;
+    samplingSection: string;
+    advancedSection: string;
+    generate: string;
+    loadFirst: string;
+    cancelGeneration: string;
+    cancelling: string;
+    interrupting: string;
+    elapsed: string;
+    dropImagePrompt: string;
+    replaceImagePrompt: string;
+    addReferenceImage: string;
+    pickFromGallery: string;
+    uploadedImage: string;
+    removeImageAria: string;
+    resolutionAutoNote: string;
+    customSize: string;
+    resPresets: string;
+    resizeHandle: string;
+  };
+
+  // Canvas & gallery stage
+  stage: {
+    emptyTitle: string;
+    emptyGenerating: string;
+    emptySubtitle: string;
+    zoomPreview: string;
+    copyImage: string;
+    saveAs: string;
+    reuseParams: string;
+    copyPrompt: string;
+    copyRequestJson: string;
+    galleryTitle: string;
+    galleryEmpty: string;
+    toggleGallery: string;
+    promptLabel: string;
+  };
+
+  // Recipe configuration modal
+  configModal: {
+    title: string;
+    modalTitle: string;
+    modalSubtitle: string;
+    searchPlaceholder: string;
+    noMatches: string;
+    currentlyLoaded: string;
+    dropTitle: string;
+    dropActive: string;
+    dropHint: string;
+    validationFailed: string;
+    generatingWarning: string;
+    residencyLabel: string;
+    rescanModels: string;
+    selectWeight: string;
+    selectLora: string;
+    addLora: string;
+    noLoras: string;
+    loraStrength: string;
+    unload: string;
+    reloadAndApply: string;
+    switchAndLoad: string;
+    loadNow: string;
+    loadingWeights: string;
+  };
+
+  // Workflow drawer
+  workflow: {
+    title: string;
+    emptyUnloaded: string;
+    emptyDisconnected: string;
+    configureAndLoad: string;
+    running: string;
+    ready: string;
+    nodeDetails: string;
+    noLoras: string;
+    pipelineFlow: string;
+  };
+
+  // Lightbox
+  lightbox: {
+    ariaLabel: string;
+    fit: string;
+    zoomIn: string;
+    zoomOut: string;
+    inspector: string;
+    prevImage: string;
+    nextImage: string;
+    fileAndRecipe: string;
+    resolution: string;
+    sizeFormat: string;
+    residency: string;
+    createdAt: string;
+    noMeta: string;
+    prompt: string;
+    negativePrompt: string;
+    parameters: string;
+    models: string;
+    timings: string;
+    shortcutsHint: string;
+  };
+
+  // Drop overlay & toasts
+  toasts: {
+    dropOverlayTitle: string;
+    dropOverlaySubtitle: string;
+    switchingRecipe: string;
+    loadedRecipe: string;
+    loadFailed: string;
+    unloadedRecipe: string;
+    unloadFailed: string;
+    generationDone: string;
+    generationCancelled: string;
+    generationAborted: string;
+    generationFailed: string;
+    unsupportedFile: string;
+    fileTooLarge: string;
+    fileReadFailed: string;
+    notConnected: string;
+    validationFailedCount: string;
+    importSuccessSummary: string;
+    importSuccessToast: string;
+    exportedJson: string;
+    copiedImage: string;
+    copyFailed: string;
+    savedImage: string;
+    saveFailed: string;
+    deletedImage: string;
+    deleteFailed: string;
+    reusedParams: string;
+    copiedItem: string;
+    copyItemFailed: string;
+    clipboardUnsupported: string;
+  };
+
+  // Errors from imageActions / api
+  errors: {
+    streamUnavailable: string;
+    canvasUnavailable: string;
+    pngConvertFailed: string;
+    imageClipboardUnsupported: string;
+    fetchImageFailed: string;
+  };
+
+  // Validation error templates
+  validation: {
+    emptyFile: string;
+    syntaxError: string;
+    rootNotObject: string;
+    legacyComfyui: string;
+    missingRecipe: string;
+    unregisteredRecipe: string;
+    residencyString: string;
+    residencyUnsupported: string;
+    modelsNotObject: string;
+    modelsUnknownKey: string;
+    modelsMissingRequired: string;
+    modelsArrayRequired: string;
+    modelsLoraEntryObject: string;
+    modelsLoraPathRequired: string;
+    modelsPathTraversal: string;
+    modelsLoraStrengthNumber: string;
+    modelsFileNotFound: string;
+    modelsStringRequired: string;
+    paramsNotObject: string;
+    paramsUnknownKey: string;
+    paramIntegerRequired: string;
+    paramOutOfRange: string;
+    paramMultipleOf: string;
+    paramMissingRequired: string;
+    paramStringRequired: string;
+    paramEmptyRequired: string;
+    paramImageArrayRequired: string;
+    paramImageItemRequired: string;
+    paramImageMinCount: string;
+    paramImageMaxCount: string;
+    paramSeedInvalid: string;
+    paramMinValue: string;
+    paramMaxValue: string;
+    paramNumberRequired: string;
+    paramBooleanRequired: string;
+    paramSelectInvalid: string;
+  };
+
+  // Domain dictionaries (extensible; unknown keys fall back to backend schema)
+  stages: Record<string, string>;
+  timings: Record<string, string>;
+  residency: Record<string, { label: string; hint: string }>;
+  options: Record<string, Record<string, string>>;
+  fields: Record<string, FieldTranslation>;
+  modelSlots: Record<string, string>;
+  recipes: Record<string, RecipeTranslation>;
+}

@@ -1,0 +1,93 @@
+@use "../styles/tokens" as *;
+
+.backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: $z-modal;
+  background: $bg-backdrop;
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  @include motion-backdrop;
+}
+
+.card {
+  width: min(560px, 100%);
+  max-height: min(86vh, 780px);
+  background: $bg-surface;
+  border: 1px solid $border-strong;
+  border-radius: $radius-xl;
+  box-shadow: $shadow-lg;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  @include motion-modal;
+}
+
+.lg {
+  width: min(840px, 100%);
+  height: min(640px, 86vh);
+}
+
+.head {
+  padding: 18px 20px 14px;
+  border-bottom: 1px solid $border-hairline;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.titleGroup {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.title {
+  margin: 0;
+  font-size: $text-lg;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: $text-primary;
+}
+
+.subtitle {
+  margin: 0;
+  font-size: $text-sm;
+  color: $text-secondary;
+  line-height: 1.45;
+}
+
+.body {
+  flex: 1;
+  min-height: 0;
+}
+
+.bodyContent {
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.bodyFlush {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.foot {
+  padding: 14px 20px;
+  border-top: 1px solid $border-hairline;
+  background: $bg-subtle;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}

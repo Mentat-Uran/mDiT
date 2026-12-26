@@ -1,0 +1,52 @@
+@use "../styles/tokens" as *;
+
+.stack {
+  position: fixed;
+  right: 18px;
+  bottom: 18px;
+  z-index: $z-toast;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  pointer-events: none;
+  max-width: min(380px, calc(100vw - 36px));
+}
+
+.item {
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 10px 14px;
+  border-radius: $radius-md;
+  background: $bg-elevated;
+  border: 1px solid $border-strong;
+  box-shadow: $shadow-md;
+  color: $text-primary;
+  font-size: $text-sm;
+  line-height: 1.4;
+  @include motion-toast;
+}
+
+.dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.info .dot {
+  background: $accent;
+}
+
+.success .dot {
+  background: $status-ok;
+}
+
+.error {
+  border-color: $status-danger;
+
+  .dot {
+    background: $status-danger;
+  }
+}

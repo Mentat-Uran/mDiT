@@ -1,0 +1,60 @@
+@use "../styles/tokens" as *;
+
+// Reusable symmetric left / right docked sidebar transition container.
+// Smoothly animates layout width AND slides inner surface cleanly from/to
+// its screen edge without squishing internal form controls.
+.dock {
+  position: relative;
+  flex-shrink: 0;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  transition: width 260ms $ease-out;
+}
+
+.instant {
+  transition: none;
+}
+
+.inner {
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  will-change: transform, opacity;
+  transition:
+    transform 260ms $ease-out,
+    opacity 200ms $ease-out,
+    visibility 0s linear 0s;
+}
+
+.left .inner {
+  transform: translateX(0);
+  opacity: 1;
+}
+
+.right .inner {
+  transform: translateX(0);
+  opacity: 1;
+}
+
+.closed {
+  pointer-events: none;
+
+  .inner {
+    opacity: 0;
+    visibility: hidden;
+    transition:
+      transform 240ms $ease-out,
+      opacity 170ms $ease-out,
+      visibility 0s linear 240ms;
+  }
+
+  &.left .inner {
+    transform: translateX(-100%);
+  }
+
+  &.right .inner {
+    transform: translateX(100%);
+  }
+}

@@ -1,0 +1,362 @@
+@use "../styles/tokens" as *;
+
+.overlay {
+  position: fixed;
+  inset: 0;
+  z-index: $z-lightbox;
+  color: #f2f2f5;
+  display: flex;
+  flex-direction: column;
+
+  &[data-state="closed"] {
+    pointer-events: none;
+  }
+}
+
+.backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  background: rgba(7, 7, 10, 0.94);
+  @include motion-backdrop(240ms, 230ms);
+}
+
+.topbar {
+  position: relative;
+  z-index: 3;
+  height: 52px;
+  padding: 0 14px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(14, 14, 18, 0.88);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-shrink: 0;
+  @include motion-backdrop(220ms, 180ms);
+  transition:
+    opacity 180ms $ease-out,
+    transform 200ms $ease-out;
+
+  &[data-state="closed"] {
+    transform: translateY(-8px);
+  }
+}
+
+.titleGroup {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+
+  strong {
+    font-size: $text-base;
+    font-weight: 600;
+    @include truncate;
+  }
+
+  span {
+    font-family: $font-mono;
+    font-size: $text-xs;
+    color: #9b9eaa;
+    white-space: nowrap;
+  }
+}
+
+.controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.zoomPill {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: $radius-sm;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.zoomVal {
+  min-width: 44px;
+  text-align: center;
+  font-family: $font-mono;
+  font-size: $text-xs;
+  color: #c8cbd6;
+}
+
+.sep {
+  width: 1px;
+  height: 18px;
+  background: rgba(255, 255, 255, 0.12);
+  margin: 0 4px;
+}
+
+.body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+
+.bodyFlipping {
+  overflow: visible;
+}
+
+.viewport {
+  position: relative;
+  z-index: 1;
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  user-select: none;
+
+  &.fit {
+    cursor: zoom-in;
+  }
+
+  &.zoomed {
+    cursor: grab;
+  }
+
+  &.dragging {
+    cursor: grabbing;
+  }
+}
+
+.viewportFlipping {
+  overflow: visible;
+  z-index: 5;
+}
+
+.img {
+  max-width: calc(100% - 64px);
+  max-height: calc(100% - 48px);
+  object-fit: contain;
+  border-radius: $radius-sm;
+  transition: transform 80ms ease-out;
+}
+
+.imgSwitch {
+  @include motion-media;
+}
+
+.zoomed .img {
+  max-width: none;
+  max-height: none;
+}
+
+.dragging .img {
+  transition: none;
+}
+
+.navBtn {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(15, 15, 20, 0.78);
+  color: #f2f2f5;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  transition:
+    background $dur-fast $ease-out,
+    border-color $dur-fast $ease-out,
+    transform $dur-fast $ease-out;
+
+  &:hover {
+    background: rgba(30, 30, 38, 0.95);
+    border-color: rgba(255, 255, 255, 0.28);
+  }
+}
+
+.navPrev {
+  left: 16px;
+
+  &:hover {
+    transform: translate(-2px, -50%);
+  }
+}
+
+.navNext {
+  right: 16px;
+
+  &:hover {
+    transform: translate(2px, -50%);
+  }
+}
+
+.side {
+  position: relative;
+  z-index: 2;
+  height: 100%;
+  background: $bg-surface;
+  color: $text-primary;
+  border-left: 1px solid $border-subtle;
+  display: flex;
+  flex-direction: column;
+}
+
+.sideClosing {
+  opacity: 0;
+  transition: opacity 180ms $ease-out;
+}
+
+.sideScroll {
+  flex: 1;
+  min-height: 0;
+}
+
+.sideScrollContent {
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sectionHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: $text-xs;
+  font-weight: 600;
+  color: $text-secondary;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.promptBox {
+  padding: 10px 12px;
+  border-radius: $radius-sm;
+  background: $bg-subtle;
+  border: 1px solid $border-hairline;
+  font-size: $text-sm;
+  line-height: 1.55;
+  color: $text-primary;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.promptNeg {
+  color: $text-secondary;
+}
+
+.kvGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.kv {
+  padding: 8px 10px;
+  border-radius: $radius-sm;
+  background: $bg-subtle;
+  border: 1px solid $border-hairline;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+
+  span {
+    font-size: 10.5px;
+    color: $text-tertiary;
+    @include truncate;
+  }
+
+  code {
+    font-family: $font-mono;
+    font-size: $text-xs;
+    color: $text-primary;
+    @include truncate;
+  }
+}
+
+.kvFull {
+  grid-column: 1 / -1;
+}
+
+.loraRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: $radius-xs;
+  background: $bg-subtle;
+  border: 1px solid $border-hairline;
+  font-family: $font-mono;
+  font-size: $text-xs;
+
+  code {
+    color: $text-primary;
+    @include truncate;
+  }
+
+  span {
+    color: $accent;
+    flex-shrink: 0;
+  }
+}
+
+.emptyMeta {
+  padding: 14px;
+  border-radius: $radius-md;
+  background: $bg-subtle;
+  border: 1px solid $border-hairline;
+  font-size: $text-sm;
+  color: $text-tertiary;
+  line-height: 1.5;
+}
+
+.sideFoot {
+  padding: 12px 16px;
+  border-top: 1px solid $border-hairline;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.footer {
+  position: relative;
+  z-index: 3;
+  height: 30px;
+  padding: 0 16px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(14, 14, 18, 0.88);
+  color: #828593;
+  font-size: $text-xs;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-shrink: 0;
+  @include motion-backdrop(220ms, 180ms);
+  transition:
+    opacity 180ms $ease-out,
+    transform 200ms $ease-out;
+
+  &[data-state="closed"] {
+    transform: translateY(8px);
+  }
+}
+
+.counter {
+  font-family: $font-mono;
+  color: #c8cbd6;
+}

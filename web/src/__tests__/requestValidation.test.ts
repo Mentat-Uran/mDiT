@@ -25,7 +25,7 @@ const SAMPLE_RECIPES: RecipeEntry[] = [
         label: "Resolution",
         group: "primary",
         widget: "resolution",
-        default: { width: 3840, height: 2160 },
+        default: { width: 1024, height: 1024 },
         required: true,
         min: 256,
         max: 4096,
@@ -64,8 +64,8 @@ const SAMPLE_RECIPES: RecipeEntry[] = [
     default_params: {
       prompt: "",
       negative_prompt: "",
-      width: 3840,
-      height: 2160,
+      width: 1024,
+      height: 1024,
       steps: 8,
       cfg_scale: 1.0,
       shift: 1.15,
@@ -91,7 +91,7 @@ const SCANNED: ScannedModels = {
 };
 
 describe("validateRequestJsonText", () => {
-  it("accepts a valid request JSON and normalizes fields", () => {
+  it("accepts a valid request JSON and normalizes paths", () => {
     const res = validateRequestJsonText(
       JSON.stringify({
         recipe: "krea2/t2i",
@@ -115,6 +115,7 @@ describe("validateRequestJsonText", () => {
       }),
       SAMPLE_RECIPES,
       SCANNED,
+      "en",
     );
     expect(res.ok).toBe(true);
     expect(res.errors).toEqual([]);
@@ -125,15 +126,20 @@ describe("validateRequestJsonText", () => {
     expect(res.params?.width).toBe(1920);
   });
 
-  it("rejects empty text, syntax errors, and non-object roots", () => {
-    expect(validateRequestJsonText("   ", SAMPLE_RECIPES, SCANNED).ok).toBe(false);
-    const syn = validateRequestJsonText("{broken", SAMPLE_RECIPES, SCANNED);
-    expect(syn.ok).toBe(false);
-    expect(syn.errors[0]).toMatch(/JSON 语法/);
+  it("rejects empty text, syntax errors, and non-object roots in both en and zh-CN", () => {
+    expect(validateRequestJsonText("   ", SAMPLE_RECIPES, SCANNED, "en").ok).toBe(false);
 
-    const arr = validateRequestJsonText("[1,2,3]", SAMPLE_RECIPES, SCANNED);
+    const synEn = validateRequestJsonText("{broken", SAMPLE_RECIPES, SCANNED, "en");
+    expect(synEn.ok).toBe(false);
+    expect(synEn.errors[0]).toMatch(/JSON syntax error/);
+
+    const synZh = validateRequestJsonText("{broken", SAMPLE_RECIPES, SCANNED, "zh-CN");
+    expect(synZh.ok).toBe(false);
+    expect(synZh.errors[0]).toMatch(/JSON 语法/);
+
+    const arr = validateRequestJsonText("[1,2,3]", SAMPLE_RECIPES, SCANNED, "en");
     expect(arr.ok).toBe(false);
-    expect(arr.errors[0]).toMatch(/根节点/);
+    expect(arr.errors[0]).toMatch(/JSON root must be an object/);
   });
 
   it("detects legacy ComfyUI workflow JSON explicitly", () => {
@@ -141,19 +147,21 @@ describe("validateRequestJsonText", () => {
       JSON.stringify({ nodes: [{ id: 1, type: "KSampler" }], links: [] }),
       SAMPLE_RECIPES,
       SCANNED,
+      "en",
     );
     expect(res.ok).toBe(false);
     expect(res.errors[0]).toMatch(/ComfyUI/);
   });
 
-  it("rejects unregistered recipe and collects all field errors", () => {
+  it("rejects unregistered recipe and collects all field errors cleanly", () => {
     const unknown = validateRequestJsonText(
       JSON.stringify({ recipe: "flux/unknown" }),
       SAMPLE_RECIPES,
       SCANNED,
+      "en",
     );
     expect(unknown.ok).toBe(false);
-    expect(unknown.errors[0]).toMatch(/未注册/);
+    expect(unknown.errors[0]).toMatch(/Unregistered recipe/);
 
     const bad = validateRequestJsonText(
       JSON.stringify({
@@ -176,10 +184,11 @@ describe("validateRequestJsonText", () => {
       }),
       SAMPLE_RECIPES,
       SCANNED,
+      "en",
     );
     expect(bad.ok).toBe(false);
     expect(bad.errors.length).toBeGreaterThanOrEqual(9);
-    expect(bad.errors.some((e) => e.includes("16 的倍数"))).toBe(true);
+    expect(bad.errors.some((e) => e.includes("multiple of 16"))).toBe(true);
     expect(bad.errors.some((e) => e.includes("extra_bogus"))).toBe(true);
   });
 });
