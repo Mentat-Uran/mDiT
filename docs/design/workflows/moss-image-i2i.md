@@ -70,3 +70,12 @@ flowchart LR
 | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
 | **`edit`（30 步 `euler+normal` CFG 4.0 SLG 22）** | `255.1 ms` | `148.3 ms` | `7.2 ms` + `524.4 ms →` **`473.7 ms`** (**-9.7%**) | `39.58 s` → **`35.85 s`**（`1.19 s/it`, **-9.4%**） | `0.30 s` | `PSNR = 28.49 dB`（4× **`29.84 dB`**），`MossRefKV` 显存减半 |
 | **`sdedit`（25 步 `er_sde`, `denoise=0.70`）** | `256.7 ms` | `200.7 ms` | `7.4 ms` + `0 ms` | **`26.59 s`**（`1.06 s/it`） | `0.30 s` | 清晰无伪影 |
+
+### 2.4 NVIDIA GeForce RTX 5060 Ti (`SM120`, 16 GB) 实测剖析与端到端性能
+
+在 NVIDIA GeForce RTX 5060 Ti (`SM120`, 36 SMs, 448 GB/s GDDR7, Windows WDDM) 上，封装 FP8 `AttentionKVCache` + 融合两段式 `ref+cur` FP8 FA2 实测：`reduce_v_head_scale_kernel` 达 **`90.7%` DRAM SOL**（`63.7 µs`, `0/0` spill），`prequant_qkv_split_half_fp8_kernel` 达 **`91.5%` DRAM SOL**（`153.7 µs`, `0/0` spill），`flash_attention_fp8_d128_kernel<..., 2, true>` 达 **`76.40%` TC Active**（`2.93 ms` / layer，KV 热循环零 spill）。端到端实测（`stage_partitioned`, `use_cuda_graph=true`, `vae_tile_size=128`）：
+
+| 场景（RTX 5060 Ti `SM120`, `1024×1024`） | VAE 编码 | 文本编码 | Cond + Ref-KV | Denoise | VAE 解码 | 引擎总耗时（冷态） | 视觉质检 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| **`edit`（30 步 `euler+normal` CFG 4.0 SLG 22）** | `198.9 ms` | `130.0 ms` | `20.4 ms` + **`353.9 ms`** | **`24.36 s`**（`0.81 s/it`） | `0.31 s` | `31.82 s` | 精准换衣，人脸与背景招牌完全锁定 |
+| **`sdedit`（25 步 `er_sde`, `denoise=0.70`）** | `200.6 ms` | `128.2 ms` | `17.2 ms` + `0 ms` | **`17.68 s`**（`0.71 s/it`） | `0.37 s` | `23.96 s` | 清晰无伪影 |

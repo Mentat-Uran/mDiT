@@ -27,8 +27,8 @@ All target GPU architectures consume the exact same checkpoint files (ComfyUI NV
 
 | GPU Architecture | NVFP4 DiT (Smooth / Sensitive) | FP8 Text Encoder | Attention (`D=128`) | Measured E2E Highlights |
 | --- | --- | --- | --- | --- |
-| **SM120 (Blackwell, RTX 50xx)** | `W4A4` / `W4A8-FP8` Hybrid | `W8A8-FP8` (FP32 acc) | FP8→FP16 FA2 | RTX 5060 Ti 16 GB: Krea 2 4K **`~81 s`** denoise; FLUX.3 1K **`5.32–5.48 s`** denoise |
-| **SM89 (Ada Lovelace, RTX 40xx)** | `W4A8-FP8` / `W4A8-FP8` | `W8A8-FP8` (FP32 acc) | FP8→FP16 FA2 | Native Ada FP8 Tensor Core GEMM & FA2 |
+| **SM120 (Blackwell, RTX 50xx)** | `W4A4` / `W4A8-FP8` Hybrid | `W8A8-FP8` (FP32 acc) | FP8→FP16 FA2 | RTX 5060 Ti 16 GB: Krea 2 4K **`~81 s`** denoise; FLUX.3 1K **`5.33 s`** denoise; MOSS T2I 1K **`17.39 s`** / 2K **`47.08 s`**, I2I edit 1K **`24.36 s`** (`ref_kv 353.9 ms`) |
+| **SM89 (Ada Lovelace, RTX 40xx / L4)** | `W4A8-FP8` / `W4A8-FP8` | `W8A8-FP8` (FP32 acc) | FP8→FP16 FA2 | L4 24 GB (72W): MOSS T2I 1K **`25.56 s`** / 2K **`71.52 s`**, I2I edit 1K **`35.85 s`** (`ref_kv 473.7 ms`) |
 | **SM86 (Ampere, RTX 30xx)** | `W4A8-INT8` (`BK=128`, `74–75% TC SOL`) | `W8A16` (bit-exact FP8→BF16 TC) | Fused Q/K-RoPE Full-INT8 SageAttention (`kv≥256`, `br128` ≤65536 / FP32-acc `d128` >65536) / BF16→FP32 FA2 (`kv<256`) | RTX 3080 20 GB (`stage_partitioned`): FLUX.3 T2I 1K **`4.88 s`** denoise / `0.15 s` VAE dec, 2K **`26.88 s`**; FLUX.3 I2I 1K **`10.56 s`** denoise, 2K **`36.47 s`**; Krea 2 T2I 1K **`5.99 s`**, 2K **`31.43 s`**, 4K `3840×2160` **`9.64 s/it`** (`0.89 s` VAE dec) |
 
 ## Prerequisites

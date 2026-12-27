@@ -87,3 +87,13 @@ RTX 3080 20 GB (`SM86`) 端到端实测（`steps=25`, `cfg_scale=2.5`, `sampler=
 | **`1024×1024`（`dit_resident`, 25 步 `er_sde`）** | `307.1 ms` | `9.9 ms` + `7.6 ms` | `27.07 s` → **`25.56 s`**（`1.02 s/it`, **-5.6%**） | `0.28 s` | `29.66 s` *(含 Text 加载 `3.28 s`)* |
 | **`2048×1152`（`stage_partitioned`, 25 步 `er_sde`）** | `312.9 ms` | `11.2 ms` + `17.5 ms` | **`71.52 s`**（`2.86 s/it`） | `1.72 s` | `82.27 s` |
 | **`3840×2160` 4K 压测（`L≈32.4K`, 6 步冷态）** | `313.7 ms` | `11.8 ms` + `8.5 ms` | **`102.86 s`**（`17.14 s/it`） | `4.35 s` | `116.71 s` *(零溢出/无拼缝)* |
+
+### 2.4 NVIDIA GeForce RTX 5060 Ti (`SM120`, 16 GB) 实测剖析与端到端性能
+
+在 NVIDIA GeForce RTX 5060 Ti (`SM120`, 36 SMs, 448 GB/s GDDR7, Windows WDDM) 上，融合打包 QKV Split-Half FP8 FA2 路径 `ncu` 实测：`reduce_v_head_scale_kernel` 达 **`90.2–90.7%` DRAM SOL**（`63.7 µs`, `0/0` spill），`prequant_qkv_split_half_fp8_kernel` 达 **`89.9–91.5%` DRAM SOL**（`153.7–176.8 µs`, `0/0` spill），`flash_attention_fp8_d128_kernel` 达 **`76.40%` TC Active**（KV 热循环零 spill）。端到端实测（`stage_partitioned`, `vae_tile_size=128`, `use_cuda_graph=true`）：
+
+| 场景与驻留模式（RTX 5060 Ti `SM120`） | 文本加载 + 编码 | DiT 加载 + Cond + Graph | Denoise | VAE 解码 | 引擎总耗时 |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **`1024×1024`（`stage_partitioned`, 25 步 `er_sde`）** | `1.04 s` + **`232.3 ms`** | `2.56 s` + `21.5 ms` + `5.2 ms` | **`17.39 s`**（`0.70 s/it`） | `0.41 s` | **`22.34 s`** |
+| **`2048×1152`（`stage_partitioned`, 25 步 `er_sde`）** | `1.92 s` + **`252.3 ms`** | `3.57 s` + `39.7 ms` + `5.5 ms` | **`47.08 s`**（`1.88 s/it`） | `1.66 s` | **`55.50 s`** |
+| **`3840×2160` 4K 压测（`L≈32.4K`, 6 步冷态）** | `1.03 s` + **`227.3 ms`** | `2.52 s` + `51.9 ms` + `0.0 ms` | **`74.01 s`**（`12.33 s/it`） | `3.97 s` | **`82.50 s`** *(零溢出/无拼缝)* |

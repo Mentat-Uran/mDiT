@@ -191,3 +191,13 @@ Measured on **NVIDIA L4 24 GB (`SM89`, 72W TDP)** (`vae_tile_size=128`, `use_cud
 | **`t2i` `3840×2160` (`stage_partitioned`, 6 steps 4K stress)** | — | **`313.7 ms`** | `11.8 ms` | **`102.86 s`** (`17.14 s/it`) | `4.35 s` |
 | **`i2i` `edit` `1024×1024` (`dit_resident`, 30 steps `euler+normal` CFG 4 SLG 22)** | `255.1 ms` | **`148.3 ms`** | `7.2 ms` + **`473.7 ms`** | **`35.85 s`** (`1.19 s/it`) | `0.30 s` |
 | **`i2i` `sdedit` `1024×1024` (`dit_resident`, 25 steps `er_sde`, `denoise=0.70`)** | `256.7 ms` | **`200.7 ms`** | `7.4 ms` | **`26.59 s`** (`1.06 s/it`) | `0.30 s` |
+
+Measured on **NVIDIA GeForce RTX 5060 Ti 16 GB (`SM120`, 448 GB/s GDDR7)** (`stage_partitioned`, `vae_tile_size=128`, `use_cuda_graph=true`, fused packed-QKV Split-Half FP8 FA2 + pre-quantized FP8 `AttentionKVCache`):
+
+| Recipe, Workload & Residency | VAE Enc | Text Enc | Cond + Ref-KV | Denoise | VAE Dec | Engine Total (cold) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`t2i` `1024×1024` (`stage_partitioned`, 25 steps `er_sde`)** | — | **`232.3 ms`** | `21.5 ms` | **`17.39 s`** (`0.70 s/it`) | `0.41 s` | `22.34 s` |
+| **`t2i` `2048×1152` (`stage_partitioned`, 25 steps `er_sde`)** | — | **`252.3 ms`** | `39.7 ms` | **`47.08 s`** (`1.88 s/it`) | `1.66 s` | `55.50 s` |
+| **`t2i` `3840×2160` (`stage_partitioned`, 6 steps 4K stress)** | — | **`227.3 ms`** | `51.9 ms` | **`74.01 s`** (`12.33 s/it`) | `3.97 s` | `82.50 s` |
+| **`i2i` `edit` `1024×1024` (`stage_partitioned`, 30 steps `euler+normal` CFG 4 SLG 22)** | `198.9 ms` | **`130.0 ms`** | `20.4 ms` + **`353.9 ms`** | **`24.36 s`** (`0.81 s/it`) | `0.31 s` | `31.82 s` |
+| **`i2i` `sdedit` `1024×1024` (`stage_partitioned`, 25 steps `er_sde`, `denoise=0.70`)** | `200.6 ms` | **`128.2 ms`** | `17.2 ms` | **`17.68 s`** (`0.71 s/it`) | `0.37 s` | `23.96 s` |
