@@ -41,6 +41,8 @@ const THUMB_JPEG_QUALITY: u8 = 82;
 const THUMB_CACHE_MAX_ENTRIES: usize = 1024;
 const THUMB_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 const THUMB_MAX_CONCURRENT_DECODES: usize = 4;
+const WS_DISCONNECT_GRACE_SECS: u64 = 30;
+const FINISHED_JOB_TTL_SECS: u64 = 60;
 
 #[derive(RustEmbed)]
 #[folder = "web/dist"]
@@ -400,6 +402,108 @@ struct JobEntry {
     notify: Arc<Notify>,
 }
 
+struct GenerateJobState {
+    stage: String,
+    last_progress: Option<Value>,
+    first_batch_filename: Option<String>,
+    terminal: Option<(String, Value)>,
+    attached_conns: usize,
+    watchdog_gen: u64,
+}
+
+struct GenerateJob {
+    request_id: String,
+    recipe: String,
+    batch_count: u32,
+    batch_size: u32,
+    started_at_ms: u64,
+    events: broadcast::Sender<(String, Value)>,
+    state: StdMutex<GenerateJobState>,
+}
+
+impl GenerateJob {
+    fn new(request_id: String, recipe: String, batch_count: u32, batch_size: u32) -> Self {
+        let started_at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let (events, _) = broadcast::channel(128);
+        Self {
+            request_id,
+            recipe,
+            batch_count,
+            batch_size,
+            started_at_ms,
+            events,
+            state: StdMutex::new(GenerateJobState {
+                stage: "accepted".to_string(),
+                last_progress: None,
+                first_batch_filename: None,
+                terminal: None,
+                attached_conns: 1,
+                watchdog_gen: 0,
+            }),
+        }
+    }
+
+    fn record_event(&self, ev_name: &str, mut payload: Value) {
+        if ev_name == "accepted" {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("started_at_ms".into(), json!(self.started_at_ms));
+            }
+        }
+        if let Ok(mut st) = self.state.lock() {
+            match ev_name {
+                "accepted" | "queued" | "started" => {
+                    st.stage = ev_name.to_string();
+                }
+                "progress" => {
+                    if let Some(stage) = payload.get("stage").and_then(|v| v.as_str()) {
+                        st.stage = stage.to_string();
+                    }
+                    st.last_progress = Some(payload.clone());
+                }
+                "batch_completed" => {
+                    if payload.get("batch_index").and_then(|v| v.as_u64()) == Some(0) {
+                        if let Some(fname) =
+                            payload.get("first_filename").and_then(|v| v.as_str())
+                        {
+                            st.first_batch_filename = Some(fname.to_string());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let _ = self.events.send((ev_name.to_string(), payload));
+    }
+
+    fn finish(&self, ev_name: &str, payload: Value) {
+        if let Ok(mut st) = self.state.lock() {
+            st.terminal = Some((ev_name.to_string(), payload.clone()));
+        }
+        let _ = self.events.send((ev_name.to_string(), payload));
+    }
+
+    fn summary_json(&self) -> Option<Value> {
+        let st = self.state.lock().ok()?;
+        if st.terminal.is_some() {
+            return None;
+        }
+        Some(json!({
+            "request_id": self.request_id,
+            "recipe": self.recipe,
+            "stage": st.stage,
+            "started_at_ms": self.started_at_ms,
+            "batch_count": self.batch_count,
+            "batch_size": self.batch_size,
+            "progress": st.last_progress,
+            "first_batch_filename": st.first_batch_filename,
+            "attached_clients": st.attached_conns,
+        }))
+    }
+}
+
 struct CachedLlm {
     model_path: PathBuf,
     arch: String,
@@ -417,6 +521,8 @@ pub struct ServerState {
     snapshot: RwLock<Option<LoadedSnapshot>>,
     loading_recipe: RwLock<Option<String>>,
     jobs: StdMutex<HashMap<String, JobEntry>>,
+    generate_jobs: StdMutex<HashMap<String, Arc<GenerateJob>>>,
+    ws_disconnect_grace: Duration,
     thumb_cache: StdMutex<ThumbCache>,
     thumb_sem: Arc<Semaphore>,
     ws_broadcast: broadcast::Sender<String>,
@@ -478,6 +584,8 @@ impl ServerState {
             snapshot: RwLock::new(None),
             loading_recipe: RwLock::new(None),
             jobs: StdMutex::new(HashMap::new()),
+            generate_jobs: StdMutex::new(HashMap::new()),
+            ws_disconnect_grace: Duration::from_secs(WS_DISCONNECT_GRACE_SECS),
             thumb_cache: StdMutex::new(ThumbCache::new()),
             thumb_sem: Arc::new(Semaphore::new(THUMB_MAX_CONCURRENT_DECODES)),
             ws_broadcast,
@@ -558,6 +666,273 @@ impl ServerState {
         self.jobs.lock().map(|m| m.len()).unwrap_or(0)
     }
 
+    fn try_register_generate_job(
+        &self,
+        request_id: &str,
+        recipe: &str,
+        batch_count: u32,
+        batch_size: u32,
+    ) -> std::result::Result<Arc<GenerateJob>, (String, Option<String>)> {
+        if let Ok(lr) = self.loading_recipe.read() {
+            if let Some(ref loading) = *lr {
+                return Err((
+                    format!("Recipe '{loading}' is currently loading. Please wait."),
+                    None,
+                ));
+            }
+        }
+        let mut map = self.generate_jobs.lock().map_err(|_| {
+            ("Server job registry lock poisoned.".to_string(), None)
+        })?;
+        for existing in map.values() {
+            let is_running = existing
+                .state
+                .lock()
+                .map(|s| s.terminal.is_none())
+                .unwrap_or(false);
+            if is_running {
+                return Err((
+                    "Another generation is already in progress.".to_string(),
+                    Some(existing.request_id.clone()),
+                ));
+            }
+        }
+        let job = Arc::new(GenerateJob::new(
+            request_id.to_string(),
+            recipe.to_string(),
+            batch_count,
+            batch_size,
+        ));
+        map.insert(request_id.to_string(), Arc::clone(&job));
+        Ok(job)
+    }
+
+    fn active_generate_job_json(&self) -> Option<Value> {
+        let map = self.generate_jobs.lock().ok()?;
+        let mut active: Vec<Arc<GenerateJob>> = map
+            .values()
+            .filter(|j| {
+                j.state
+                    .lock()
+                    .map(|s| s.terminal.is_none())
+                    .unwrap_or(false)
+            })
+            .cloned()
+            .collect();
+        active.sort_by_key(|j| j.started_at_ms);
+        active.into_iter().find_map(|j| j.summary_json())
+    }
+
+    fn spawn_generate_forwarder(
+        mut ev_rx: broadcast::Receiver<(String, Value)>,
+        tx: mpsc::UnboundedSender<String>,
+        correlation_id: Option<String>,
+    ) {
+        tokio::spawn(async move {
+            loop {
+                match ev_rx.recv().await {
+                    Ok((ev_name, payload)) => {
+                        let is_terminal =
+                            matches!(ev_name.as_str(), "result" | "cancelled" | "error");
+                        if tx
+                            .send(ws_generate_event(
+                                correlation_id.as_deref(),
+                                &ev_name,
+                                payload,
+                            ))
+                            .is_err()
+                        {
+                            break;
+                        }
+                        if is_terminal {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+    }
+
+    fn attach_generate_job(
+        self: &Arc<Self>,
+        request_id: Option<&str>,
+        correlation_id: Option<String>,
+        tx: mpsc::UnboundedSender<String>,
+        conn_jobs: &Arc<StdMutex<ConnJobs>>,
+    ) {
+        let job_opt: Option<Arc<GenerateJob>> = self.generate_jobs.lock().ok().and_then(|map| {
+            if let Some(req_id) = request_id {
+                map.get(req_id).cloned()
+            } else {
+                let mut running: Vec<Arc<GenerateJob>> = map
+                    .values()
+                    .filter(|j| {
+                        j.state
+                            .lock()
+                            .map(|s| s.terminal.is_none())
+                            .unwrap_or(false)
+                    })
+                    .cloned()
+                    .collect();
+                running.sort_by_key(|j| j.started_at_ms);
+                running.into_iter().next()
+            }
+        });
+
+        let Some(job) = job_opt else {
+            let _ = tx.send(ws_generate_event(
+                correlation_id.as_deref(),
+                "not_found",
+                json!({ "request_id": request_id }),
+            ));
+            return;
+        };
+
+        let (ev_rx, snapshot_stage, snapshot_progress, first_batch_filename, terminal) = {
+            let Ok(mut st) = job.state.lock() else {
+                let _ = tx.send(ws_generate_event(
+                    correlation_id.as_deref(),
+                    "not_found",
+                    json!({ "request_id": job.request_id }),
+                ));
+                return;
+            };
+            let rx = job.events.subscribe();
+            if let Some(ref term) = st.terminal {
+                (rx, st.stage.clone(), None, None, Some(term.clone()))
+            } else {
+                let newly_attached = conn_jobs
+                    .lock()
+                    .map(|mut cj| cj.attached_gen.insert(job.request_id.clone()))
+                    .unwrap_or(false);
+                if newly_attached {
+                    st.attached_conns += 1;
+                    st.watchdog_gen = st.watchdog_gen.wrapping_add(1);
+                }
+                (
+                    rx,
+                    st.stage.clone(),
+                    st.last_progress.clone(),
+                    st.first_batch_filename.clone(),
+                    None,
+                )
+            }
+        };
+
+        let _ = tx.send(ws_generate_event(
+            correlation_id.as_deref(),
+            "accepted",
+            json!({
+                "request_id": job.request_id,
+                "recipe": job.recipe,
+                "batch_count": job.batch_count,
+                "batch_size": job.batch_size,
+                "started_at_ms": job.started_at_ms,
+                "attached": true,
+                "first_batch_filename": first_batch_filename,
+            }),
+        ));
+
+        if let Some((ev_name, payload)) = terminal {
+            let _ = tx.send(ws_generate_event(
+                correlation_id.as_deref(),
+                &ev_name,
+                payload,
+            ));
+            return;
+        }
+
+        if let Some(progress) = snapshot_progress {
+            let _ = tx.send(ws_generate_event(
+                correlation_id.as_deref(),
+                "progress",
+                progress,
+            ));
+        } else if snapshot_stage == "queued" {
+            let _ = tx.send(ws_generate_event(
+                correlation_id.as_deref(),
+                "queued",
+                json!({ "request_id": job.request_id }),
+            ));
+        } else if snapshot_stage == "started" {
+            let _ = tx.send(ws_generate_event(
+                correlation_id.as_deref(),
+                "started",
+                json!({ "request_id": job.request_id }),
+            ));
+        }
+
+        Self::spawn_generate_forwarder(ev_rx, tx, correlation_id);
+    }
+
+    fn detach_generate_job(self: &Arc<Self>, request_id: &str) {
+        let job_opt = self
+            .generate_jobs
+            .lock()
+            .ok()
+            .and_then(|map| map.get(request_id).cloned());
+        let Some(job) = job_opt else {
+            return;
+        };
+
+        let watchdog_gen = {
+            let Ok(mut st) = job.state.lock() else {
+                return;
+            };
+            st.attached_conns = st.attached_conns.saturating_sub(1);
+            if st.attached_conns > 0 || st.terminal.is_some() {
+                return;
+            }
+            st.watchdog_gen = st.watchdog_gen.wrapping_add(1);
+            st.watchdog_gen
+        };
+
+        let st_c = Arc::clone(self);
+        let req_id = request_id.to_string();
+        let grace = self.ws_disconnect_grace;
+        println!(
+            "[mdit-server] client disconnected during generation '{req_id}'; starting {:.0}s watchdog",
+            grace.as_secs_f64()
+        );
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = tokio::time::sleep(grace) => {}
+                _ = st_c.shutdown_notify.notified() => return,
+            }
+            let should_cancel = job
+                .state
+                .lock()
+                .map(|s| {
+                    s.attached_conns == 0
+                        && s.watchdog_gen == watchdog_gen
+                        && s.terminal.is_none()
+                })
+                .unwrap_or(false);
+            if should_cancel {
+                println!(
+                    "[mdit-server] watchdog expired ({:.0}s without client): cancelling generation '{req_id}'",
+                    grace.as_secs_f64()
+                );
+                st_c.cancel_job(&req_id);
+            }
+        });
+    }
+
+    fn schedule_generate_job_cleanup(self: &Arc<Self>, request_id: String) {
+        let st_c = Arc::clone(self);
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(FINISHED_JOB_TTL_SECS)) => {}
+                _ = st_c.shutdown_notify.notified() => return,
+            }
+            if let Ok(mut map) = st_c.generate_jobs.lock() {
+                map.remove(&request_id);
+            }
+        });
+    }
+
     fn clear_cached_llm(&self) {
         if let Ok(mut guard) = self.cached_llm.lock() {
             if guard.take().is_some() {
@@ -577,16 +952,18 @@ impl ServerState {
         // Validate recipe exists in registry before interrupting active requests.
         let _ = self.registry.get(&req.recipe)?;
 
-        // Interrupt all running / queued generation requests before acquiring GPU slot.
-        let cancelled = self.cancel_all(&format!("switching/loading recipe '{}'", req.recipe));
-        if cancelled > 0 {
-            println!("[mdit-server] waiting for {cancelled} cancelled request(s) to unwind...");
-        }
-
-        if let Ok(mut lr) = self.loading_recipe.write() {
+        // Atomically claim the loading_recipe slot so concurrent tabs cannot stack
+        // duplicate multi-GB weight reloads.
+        {
+            let mut lr = self
+                .loading_recipe
+                .write()
+                .map_err(|_| anyhow::anyhow!("loading_recipe lock poisoned"))?;
+            if let Some(ref active_loading) = *lr {
+                bail!("Recipe '{active_loading}' is already loading. Please wait.");
+            }
             *lr = Some(req.recipe.clone());
         }
-        self.broadcast_server_info();
         struct LoadingGuard<'a> {
             state: &'a ServerState,
         }
@@ -599,6 +976,13 @@ impl ServerState {
             }
         }
         let _loading_guard = LoadingGuard { state: self };
+
+        // Interrupt all running / queued generation requests before acquiring GPU slot.
+        let cancelled = self.cancel_all(&format!("switching/loading recipe '{}'", req.recipe));
+        if cancelled > 0 {
+            println!("[mdit-server] waiting for {cancelled} cancelled request(s) to unwind...");
+        }
+        self.broadcast_server_info();
 
         let mut slot = self.gpu_slot.lock().await;
         if self.shutting_down.load(Ordering::SeqCst) {
@@ -703,6 +1087,8 @@ impl ServerState {
             })
             .collect();
 
+        let active_job = self.active_generate_job_json();
+
         json!({
             "status": "ok",
             "runtime": "rust+cxx",
@@ -713,6 +1099,7 @@ impl ServerState {
             "loading_recipe": loading,
             "busy": active_requests > 0,
             "active_requests": active_requests,
+            "active_job": active_job,
             "models_dir": self.models_dir.display().to_string(),
             "output_dir": self.output_dir.as_ref().map(|d| d.display().to_string()),
             "active_models": snap.as_ref().map(|s| &s.models),
@@ -1702,22 +2089,33 @@ impl ServerState {
     }
 }
 
-/// Automatically cancels any in-flight GPU requests initiated on a WebSocket
-/// connection when that connection closes or drops before completion.
+/// Tracks jobs associated with a WebSocket connection:
+/// - `ephemeral` jobs (`prompt_assist`) cancel immediately on disconnect.
+/// - `attached_gen` jobs (`generate`) detach on disconnect and enter a 30s
+///   watchdog grace period so refreshing/reconnecting tabs can seamlessly resume.
+#[derive(Default)]
+struct ConnJobs {
+    ephemeral: HashSet<String>,
+    attached_gen: HashSet<String>,
+}
+
 struct ConnJobsGuard {
     state: Arc<ServerState>,
-    jobs: Arc<StdMutex<HashSet<String>>>,
+    jobs: Arc<StdMutex<ConnJobs>>,
 }
 
 impl Drop for ConnJobsGuard {
     fn drop(&mut self) {
-        let ids: Vec<String> = self
+        let (ephemeral, attached_gen): (Vec<String>, Vec<String>) = self
             .jobs
             .lock()
-            .map(|mut set| set.drain().collect())
+            .map(|mut cj| (cj.ephemeral.drain().collect(), cj.attached_gen.drain().collect()))
             .unwrap_or_default();
-        for id in ids {
+        for id in ephemeral {
             self.state.cancel_job(&id);
+        }
+        for id in attached_gen {
+            self.state.detach_generate_job(&id);
         }
     }
 }
@@ -1791,6 +2189,12 @@ enum WsClientMessage {
         batch_count: u32,
         #[serde(default = "default_one_u32")]
         batch_size: u32,
+    },
+    AttachGenerate {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        request_id: Option<String>,
     },
     PromptAssist {
         #[serde(default)]
@@ -1869,7 +2273,7 @@ async fn handle_ws(
 }
 
 async fn handle_ws_connection(mut socket: WebSocket, st: Arc<ServerState>) {
-    let conn_jobs = Arc::new(StdMutex::new(HashSet::<String>::new()));
+    let conn_jobs = Arc::new(StdMutex::new(ConnJobs::default()));
     let _jobs_guard = ConnJobsGuard {
         state: Arc::clone(&st),
         jobs: Arc::clone(&conn_jobs),
@@ -1949,7 +2353,7 @@ fn handle_ws_text_message(
     raw: &str,
     st: &Arc<ServerState>,
     tx: &mpsc::UnboundedSender<String>,
-    conn_jobs: &Arc<StdMutex<HashSet<String>>>,
+    conn_jobs: &Arc<StdMutex<ConnJobs>>,
 ) {
     let parsed: WsClientMessage = match serde_json::from_str(raw) {
         Ok(m) => m,
@@ -2151,52 +2555,78 @@ fn handle_ws_text_message(
             }
 
             let request_id = format!("{:012x}", rand::rng().next_u64() & 0xFFFF_FFFF_FFFF);
+            let gen_job = match st.try_register_generate_job(
+                &request_id,
+                &body.recipe,
+                body.batch_count.max(1),
+                body.batch_size.max(1),
+            ) {
+                Ok(job) => job,
+                Err((msg, active_request_id)) => {
+                    let _ = tx.send(ws_generate_event(
+                        id.as_deref(),
+                        "error",
+                        json!({
+                            "code": "BUSY",
+                            "active_request_id": active_request_id,
+                            "error": msg,
+                        }),
+                    ));
+                    return;
+                }
+            };
             let (cancel, notify) = st.register_job(&request_id);
-            if let Ok(mut set) = conn_jobs.lock() {
-                set.insert(request_id.clone());
+            if let Ok(mut cj) = conn_jobs.lock() {
+                cj.attached_gen.insert(request_id.clone());
             }
+            let ev_rx = gen_job.events.subscribe();
+            ServerState::spawn_generate_forwarder(ev_rx, tx.clone(), id.clone());
+            st.broadcast_server_info();
 
             let st_c = Arc::clone(st);
-            let tx_c = tx.clone();
             let jobs_c = Arc::clone(conn_jobs);
             let req_id_c = request_id.clone();
+            let gen_job_c = Arc::clone(&gen_job);
 
             tokio::spawn(async move {
-                let tx_ev = tx_c.clone();
-                let id_ev = id.clone();
-                let emit: Arc<dyn Fn(&str, Value) + Send + Sync> = Arc::new(move |ev_name, payload| {
-                    let _ = tx_ev.send(ws_generate_event(id_ev.as_deref(), ev_name, payload));
-                });
+                let job_ev = Arc::clone(&gen_job_c);
+                let emit: Arc<dyn Fn(&str, Value) + Send + Sync> =
+                    Arc::new(move |ev_name, payload| {
+                        job_ev.record_event(ev_name, payload);
+                    });
 
                 let outcome = Arc::clone(&st_c)
                     .execute_generate(req_id_c.clone(), body, cancel, notify, emit)
                     .await;
 
                 st_c.unregister_job(&req_id_c);
-                if let Ok(mut set) = jobs_c.lock() {
-                    set.remove(&req_id_c);
+                if let Ok(mut cj) = jobs_c.lock() {
+                    cj.attached_gen.remove(&req_id_c);
                 }
 
                 match outcome {
                     Ok(val) => {
-                        let _ = tx_c.send(ws_generate_event(id.as_deref(), "result", val));
+                        gen_job_c.finish("result", val);
                     }
                     Err(e) if is_cancelled_err(&e) => {
-                        let _ = tx_c.send(ws_generate_event(
-                            id.as_deref(),
+                        gen_job_c.finish(
                             "cancelled",
                             json!({ "request_id": req_id_c, "reason": format_err_chain(&e) }),
-                        ));
+                        );
                     }
                     Err(e) => {
-                        let _ = tx_c.send(ws_generate_event(
-                            id.as_deref(),
+                        gen_job_c.finish(
                             "error",
                             json!({ "request_id": req_id_c, "error": format_err_chain(&e) }),
-                        ));
+                        );
                     }
                 }
+                st_c.broadcast_server_info();
+                st_c.schedule_generate_job_cleanup(req_id_c);
             });
+        }
+        WsClientMessage::AttachGenerate { id, request_id } => {
+            st.attach_generate_job(request_id.as_deref(), id, tx.clone(), conn_jobs);
         }
         WsClientMessage::PromptAssist {
             id,
@@ -2239,8 +2669,8 @@ fn handle_ws_text_message(
 
             let request_id = format!("{:012x}", rand::rng().next_u64() & 0xFFFF_FFFF_FFFF);
             let (cancel, notify) = st.register_job(&request_id);
-            if let Ok(mut set) = conn_jobs.lock() {
-                set.insert(request_id.clone());
+            if let Ok(mut cj) = conn_jobs.lock() {
+                cj.ephemeral.insert(request_id.clone());
             }
 
             let st_c = Arc::clone(st);
@@ -2262,8 +2692,8 @@ fn handle_ws_text_message(
                     .await;
 
                 st_c.unregister_job(&req_id_c);
-                if let Ok(mut set) = jobs_c.lock() {
-                    set.remove(&req_id_c);
+                if let Ok(mut cj) = jobs_c.lock() {
+                    cj.ephemeral.remove(&req_id_c);
                 }
 
                 match outcome {
@@ -3192,7 +3622,7 @@ mod tests {
     async fn ws_text_dispatch_handles_ping_state_scan_and_errors() {
         let (state, tmp_root) = make_test_state();
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-        let jobs = Arc::new(StdMutex::new(HashSet::<String>::new()));
+        let jobs = Arc::new(StdMutex::new(ConnJobs::default()));
 
         // 1. Ping -> Pong
         handle_ws_text_message(r#"{"type":"ping","ts":12345}"#, &state, &tx, &jobs);
@@ -3262,6 +3692,134 @@ mod tests {
         let pa_err2: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
         assert_eq!(pa_err2["type"], "prompt_assist_event");
         assert_eq!(pa_err2["event"], "error");
+
+        let _ = fs::remove_dir_all(&tmp_root);
+    }
+
+    #[tokio::test]
+    async fn generate_watchdog_defers_cancel_allows_reattach_and_replays_finished_result() {
+        let (mut state_raw, tmp_root) = {
+            let (st, dir) = make_test_state();
+            (Arc::try_unwrap(st).ok().expect("unique arc"), dir)
+        };
+        state_raw.ws_disconnect_grace = Duration::from_millis(80);
+        let state = Arc::new(state_raw);
+
+        // 1. Unknown attach returns not_found
+        let (tx_nf, mut rx_nf) = mpsc::unbounded_channel::<String>();
+        let cj_nf = Arc::new(StdMutex::new(ConnJobs::default()));
+        handle_ws_text_message(
+            r#"{"type":"attach_generate","id":"att-0","request_id":"missing123"}"#,
+            &state,
+            &tx_nf,
+            &cj_nf,
+        );
+        let nf: Value = serde_json::from_str(&rx_nf.recv().await.unwrap()).unwrap();
+        assert_eq!(nf["type"], "generate_event");
+        assert_eq!(nf["id"], "att-0");
+        assert_eq!(nf["event"], "not_found");
+
+        // 2. Detaching without reattach cancels job once watchdog grace expires
+        let (cancel_a, _notify_a) = state.register_job("job_timeout");
+        let gen_a = state
+            .try_register_generate_job("job_timeout", "krea2/t2i", 1, 1)
+            .expect("first job should register");
+
+        // Concurrent generate attempt while job_timeout is active must be rejected atomically
+        let conflict = state.try_register_generate_job("job_clash", "krea2/t2i", 1, 1);
+        assert!(matches!(conflict, Err((_, Some(ref id))) if id == "job_timeout"));
+
+        state.detach_generate_job("job_timeout");
+        assert!(!cancel_a.load(Ordering::SeqCst));
+        tokio::time::sleep(Duration::from_millis(140)).await;
+        assert!(cancel_a.load(Ordering::SeqCst));
+        gen_a.finish(
+            "cancelled",
+            json!({ "request_id": "job_timeout", "reason": "watchdog expired" }),
+        );
+        state.unregister_job("job_timeout");
+
+        // 3. Detaching then reattaching within grace window disarms watchdog,
+        //    replays snapshot progress, keeps running while any sibling tab is attached,
+        //    and delivers subsequent result
+        let (cancel_b, _notify_b) = state.register_job("job_resume");
+        let gen_b = state
+            .try_register_generate_job("job_resume", "krea2/t2i", 2, 1)
+            .expect("second job should register after first terminated");
+        gen_b.record_event(
+            "progress",
+            json!({ "request_id": "job_resume", "stage": "denoise", "step": 3, "total_steps": 8, "progress": 0.4 }),
+        );
+        assert_eq!(state.info_json()["active_job"]["request_id"], "job_resume");
+
+        // Second tab attaches concurrently (attached_conns: 1 -> 2)
+        let (tx_tab2, mut rx_tab2) = mpsc::unbounded_channel::<String>();
+        let cj_tab2 = Arc::new(StdMutex::new(ConnJobs::default()));
+        handle_ws_text_message(
+            r#"{"type":"attach_generate","id":"att-tab2","request_id":"job_resume"}"#,
+            &state,
+            &tx_tab2,
+            &cj_tab2,
+        );
+        let t2_acc: Value = serde_json::from_str(&rx_tab2.recv().await.unwrap()).unwrap();
+        let t2_prog: Value = serde_json::from_str(&rx_tab2.recv().await.unwrap()).unwrap();
+        assert_eq!(t2_acc["event"], "accepted");
+        assert_eq!(t2_prog["event"], "progress");
+
+        // Original tab disconnects while Tab 2 is still watching -> must NOT arm watchdog!
+        state.detach_generate_job("job_resume");
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(!cancel_b.load(Ordering::SeqCst));
+
+        // Now Tab 2 also disconnects (attached_conns: 1 -> 0) -> watchdog arms
+        state.detach_generate_job("job_resume");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(!cancel_b.load(Ordering::SeqCst));
+
+        // New tab reconnects within grace window -> disarms watchdog & receives snapshot
+        let (tx_re, mut rx_re) = mpsc::unbounded_channel::<String>();
+        let cj_re = Arc::new(StdMutex::new(ConnJobs::default()));
+        handle_ws_text_message(
+            r#"{"type":"attach_generate","id":"att-1","request_id":"job_resume"}"#,
+            &state,
+            &tx_re,
+            &cj_re,
+        );
+        let m1: Value = serde_json::from_str(&rx_re.recv().await.unwrap()).unwrap();
+        let m2: Value = serde_json::from_str(&rx_re.recv().await.unwrap()).unwrap();
+        assert_eq!(m1["event"], "accepted");
+        assert_eq!(m1["data"]["attached"], true);
+        assert_eq!(m2["event"], "progress");
+        assert_eq!(m2["data"]["step"], 3);
+
+        // Wait past original watchdog deadline -> must STILL NOT be cancelled!
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!cancel_b.load(Ordering::SeqCst));
+
+        // Job finishes -> attached client receives live result
+        gen_b.finish(
+            "result",
+            json!({ "request_id": "job_resume", "filename": "out.png", "width": 1024, "height": 1024 }),
+        );
+        state.unregister_job("job_resume");
+        let m3: Value = serde_json::from_str(&rx_re.recv().await.unwrap()).unwrap();
+        assert_eq!(m3["event"], "result");
+        assert_eq!(m3["data"]["filename"], "out.png");
+
+        // 4. Late reattach after job already finished during offline window replays cached result
+        let (tx_late, mut rx_late) = mpsc::unbounded_channel::<String>();
+        let cj_late = Arc::new(StdMutex::new(ConnJobs::default()));
+        handle_ws_text_message(
+            r#"{"type":"attach_generate","id":"att-2","request_id":"job_resume"}"#,
+            &state,
+            &tx_late,
+            &cj_late,
+        );
+        let l1: Value = serde_json::from_str(&rx_late.recv().await.unwrap()).unwrap();
+        let l2: Value = serde_json::from_str(&rx_late.recv().await.unwrap()).unwrap();
+        assert_eq!(l1["event"], "accepted");
+        assert_eq!(l2["event"], "result");
+        assert_eq!(l2["data"]["filename"], "out.png");
 
         let _ = fs::remove_dir_all(&tmp_root);
     }
