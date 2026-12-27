@@ -101,6 +101,22 @@ $dur-slow: 280ms;
   }
 }
 
+// Symmetric full-canvas sheet rising from bottom (e.g. expanded Gallery)
+@mixin motion-sheet-up($enter: 240ms, $exit: 200ms) {
+  will-change: transform, opacity;
+
+  &[data-state="open"] {
+    animation: $enter $ease-out both;
+    animation-name: var(--kf-sheet-up-in);
+  }
+
+  &[data-state="closed"] {
+    pointer-events: none;
+    animation: $exit $ease-exit both;
+    animation-name: var(--kf-sheet-up-out);
+  }
+}
+
 // Content / tab / detail / inspector swaps
 @mixin motion-step {
   animation: 200ms $ease-out both;

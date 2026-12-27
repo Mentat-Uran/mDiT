@@ -16,6 +16,7 @@ export interface PopoverProps {
   children: ReactNode;
   align?: "start" | "end";
   width?: number;
+  paddingless?: boolean;
 }
 
 export function Popover({
@@ -25,6 +26,7 @@ export function Popover({
   children,
   align = "end",
   width = 320,
+  paddingless = false,
 }: PopoverProps) {
   const { mounted, state, finishExit } = useAnimatedPresence(open, 220);
   const anchorRef = useRef<HTMLDivElement>(null);
@@ -55,7 +57,7 @@ export function Popover({
             ref={panelRef}
             data-side={pos.side}
             data-state={state}
-            className={styles.panel}
+            className={`${styles.panel} ${paddingless ? styles.paddingless : ""}`}
             style={{
               top: pos.top,
               left: pos.left,

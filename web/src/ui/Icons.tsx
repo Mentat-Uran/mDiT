@@ -322,3 +322,68 @@ export function IconFilmstrip(p: IconProps) {
     </BaseIcon>
   );
 }
+
+export function IconGrid(p: IconProps) {
+  return (
+    <BaseIcon {...p}>
+      <rect x="3.5" y="3.5" width="7" height="7" rx="1.5" />
+      <rect x="13.5" y="3.5" width="7" height="7" rx="1.5" />
+      <rect x="3.5" y="13.5" width="7" height="7" rx="1.5" />
+      <rect x="13.5" y="13.5" width="7" height="7" rx="1.5" />
+    </BaseIcon>
+  );
+}
+
+export function IconMinimize(p: IconProps) {
+  return (
+    <BaseIcon {...p}>
+      <path d="M4 14h6v6M20 10h-6V4M14 10l7-7M10 14l-7 7" />
+    </BaseIcon>
+  );
+}
+
+export function IconHeart({
+  filled = false,
+  ...p
+}: IconProps & { filled?: boolean }) {
+  return (
+    <BaseIcon {...p}>
+      <path
+        d="M12 20.4l-1.35-1.23C5.6 14.6 2.5 11.78 2.5 8.35 2.5 5.54 4.7 3.4 7.45 3.4c1.62 0 3.17.76 4.55 2.02C13.38 4.16 14.93 3.4 16.55 3.4 19.3 3.4 21.5 5.54 21.5 8.35c0 3.43-3.1 6.25-8.15 10.82L12 20.4z"
+        fill={filled ? "currentColor" : "none"}
+      />
+    </BaseIcon>
+  );
+}
+
+export function IconStar({
+  filled = false,
+  ...p
+}: IconProps & { filled?: boolean }) {
+  return (
+    <BaseIcon {...p}>
+      <path
+        d="M12 3.2l2.68 5.43 6 .87-4.34 4.23 1.02 5.97L12 16.88 6.64 19.7l1.02-5.97L3.32 9.5l6-.87L12 3.2z"
+        fill={filled ? "currentColor" : "none"}
+      />
+    </BaseIcon>
+  );
+}
+
+export function IconCheckSquare(p: IconProps) {
+  return (
+    <BaseIcon {...p}>
+      <rect x="3.5" y="3.5" width="17" height="17" rx="3" />
+      <path d="M8 12.2l2.7 2.8 5.5-5.8" />
+    </BaseIcon>
+  );
+}
+
+export function IconSearch(p: IconProps) {
+  return (
+    <BaseIcon {...p}>
+      <circle cx="11" cy="11" r="7" />
+      <path d="M20 20l-4.2-4.2" />
+    </BaseIcon>
+  );
+}

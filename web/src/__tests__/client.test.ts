@@ -244,6 +244,44 @@ describe("web/src/client WebSocket transport, heartbeat, and streaming", () => {
     });
     expect(await delPromise).toEqual({ deleted_count: 2, filenames: ["a.png", "b.png"] });
 
+    // updateOutputMeta & updateOutputsMetaBatch send rating/favorite RPCs
+    const metaPromise = client.updateOutputMeta("a.png", { favorite: true, rating: 4 });
+    const metaReq = ws.sent.find((m) => m.type === "update_output_meta")!;
+    expect(metaReq).toMatchObject({ filename: "a.png", favorite: true, rating: 4 });
+    ws.receive({
+      type: "response",
+      id: metaReq.id,
+      ok: true,
+      data: { filename: "a.png", favorite: true, rating: 4 },
+    });
+    expect(await metaPromise).toEqual({ filename: "a.png", favorite: true, rating: 4 });
+
+    const batchMetaPromise = client.updateOutputsMetaBatch(["a.png", "b.png"], {
+      favorite: false,
+    });
+    const batchMetaReq = ws.sent.find((m) => m.type === "update_output_meta_batch")!;
+    expect(batchMetaReq).toMatchObject({
+      filenames: ["a.png", "b.png"],
+      favorite: false,
+    });
+    ws.receive({
+      type: "response",
+      id: batchMetaReq.id,
+      ok: true,
+      data: {
+        updated_count: 2,
+        filenames: ["a.png", "b.png"],
+        favorite: false,
+        rating: null,
+      },
+    });
+    expect(await batchMetaPromise).toEqual({
+      updated_count: 2,
+      filenames: ["a.png", "b.png"],
+      favorite: false,
+      rating: null,
+    });
+
     // Backend generation error propagates full message via MditApiError
     const errPromise = client.generateStream({ recipe: "krea2/t2i", params: { prompt: "oom" } });
     const errReq = ws.sent.filter((m) => m.type === "generate")[1]!;

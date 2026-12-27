@@ -170,6 +170,8 @@ export interface OutputItem {
   width: number | null;
   height: number | null;
   modified_ms: number;
+  favorite?: boolean;
+  rating?: number;
   meta: OutputMeta | null;
 }
 
@@ -186,6 +188,24 @@ export interface DeleteOutputResponse {
 export interface DeleteBatchResponse {
   deleted_count: number;
   filenames: string[];
+}
+
+export interface OutputMetaPatch {
+  favorite?: boolean;
+  rating?: number;
+}
+
+export interface UpdateOutputMetaResponse {
+  filename: string;
+  favorite: boolean;
+  rating: number;
+}
+
+export interface UpdateOutputMetaBatchResponse {
+  updated_count: number;
+  filenames: string[];
+  favorite?: boolean | null;
+  rating?: number | null;
 }
 
 export interface CancelRequestResponse {

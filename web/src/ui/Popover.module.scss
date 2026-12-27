@@ -14,3 +14,8 @@
   box-shadow: $shadow-lg;
   @include motion-popover;
 }
+
+.paddingless {
+  padding: 0;
+  overflow: hidden;
+}

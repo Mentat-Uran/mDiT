@@ -7,6 +7,7 @@ import type {
   DeleteOutputResponse,
   GenerateRequest,
   LoadRecipePayload,
+  OutputMetaPatch,
   OutputsListResponse,
   PromptAssistCallbacks,
   PromptAssistOutcome,
@@ -15,6 +16,8 @@ import type {
   ServerInfo,
   StreamCallbacks,
   StreamOutcome,
+  UpdateOutputMetaBatchResponse,
+  UpdateOutputMetaResponse,
 } from "./types";
 import {
   MditWsTransport,
@@ -136,6 +139,26 @@ export class MditClient {
 
   deleteOutputsBatch(filenames: string[]): Promise<DeleteBatchResponse> {
     return this.ws.call<DeleteBatchResponse>("delete_batch", { filenames });
+  }
+
+  updateOutputMeta(
+    filename: string,
+    patch: OutputMetaPatch,
+  ): Promise<UpdateOutputMetaResponse> {
+    return this.ws.call<UpdateOutputMetaResponse>("update_output_meta", {
+      filename,
+      ...patch,
+    });
+  }
+
+  updateOutputsMetaBatch(
+    filenames: string[],
+    patch: OutputMetaPatch,
+  ): Promise<UpdateOutputMetaBatchResponse> {
+    return this.ws.call<UpdateOutputMetaBatchResponse>("update_output_meta_batch", {
+      filenames,
+      ...patch,
+    });
   }
 
   cancelRequest(requestId: string): Promise<CancelRequestResponse> {

@@ -135,7 +135,9 @@ export interface Messages {
     copyRequestJson: string;
     galleryTitle: string;
     galleryEmpty: string;
-    toggleGallery: string;
+    expandGallery: string;
+    collapseGallery: string;
+    toggleImageInfo: string;
     promptLabel: string;
     batchBadgeTooltip: string;
     batchPreviewTitle: string;
@@ -143,6 +145,59 @@ export interface Messages {
     nextInBatch: string;
     deleteBatch: string;
     confirmDeleteBatch: string;
+  };
+
+  // Expanded gallery view & ratings
+  gallery: {
+    title: string;
+    backToPreview: string;
+    searchPlaceholder: string;
+    favoritesOnly: string;
+    allRatings: string;
+    minStars: string;
+    sortLabel: string;
+    sortNewest: string;
+    sortOldest: string;
+    sortRatingDesc: string;
+    sortNameAsc: string;
+    sortResolutionDesc: string;
+    groupLabel: string;
+    groupNone: string;
+    groupDate: string;
+    groupRecipe: string;
+    groupRating: string;
+    densityCompact: string;
+    densityMedium: string;
+    densityLarge: string;
+    selectMode: string;
+    doneSelecting: string;
+    selectedCount: string;
+    selectAll: string;
+    clearSelection: string;
+    selectGroup: string;
+    batchFavorite: string;
+    batchUnfavorite: string;
+    batchDelete: string;
+    confirmBatchDelete: string;
+    noMatches: string;
+    resetFilters: string;
+    today: string;
+    yesterday: string;
+    unknownRecipe: string;
+    unrated: string;
+    ratingSection: string;
+    favorite: string;
+    unfavorite: string;
+    ratingLabel: string;
+    rateStarsAria: string;
+    clearRatingHint: string;
+    updatedFavoriteBatch: string;
+    updatedUnfavoriteBatch: string;
+    updateMetaFailed: string;
+    expandBatch: string;
+    collapseBatch: string;
+    batchExpandHint: string;
+    batchCollapseHint: string;
   };
 
   // Recipe configuration modal
