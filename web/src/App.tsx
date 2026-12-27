@@ -61,8 +61,6 @@ export function App() {
     openComposer: boolean;
     openConfig: boolean;
   } | null>(null);
-  const [batchCount, setBatchCount] = useState(1);
-  const [batchSize, setBatchSize] = useState(1);
 
   const importInputRef = useRef<HTMLInputElement>(null);
   const canvasImageRef = useRef<HTMLImageElement | null>(null);
@@ -70,12 +68,14 @@ export function App() {
 
   const gen = useGeneration({
     client: studio.client,
+    backendUrl: studio.backendUrl,
     connectionState: studio.connectionState,
+    activeServerJob: studio.serverInfo?.active_job ?? null,
     selectedRecipe: studio.selectedRecipe,
     isSelectedLoaded: studio.isSelectedLoaded,
     currentParams: studio.currentParams,
-    batchCount,
-    batchSize,
+    batchCount: studio.batchCount,
+    batchSize: studio.batchSize,
     onBatchCompleted: (firstFilename) => {
       if (firstFilename) studio.setSelectedFilename(firstFilename);
     },
@@ -531,10 +531,10 @@ export function App() {
           isGenerating={gen.isGenerating}
           isCancelling={gen.isCancelling}
           canGenerate={studio.connectionState === "online"}
-          batchCount={batchCount}
-          batchSize={batchSize}
-          onChangeBatchCount={setBatchCount}
-          onChangeBatchSize={setBatchSize}
+          batchCount={studio.batchCount}
+          batchSize={studio.batchSize}
+          onChangeBatchCount={studio.setBatchCount}
+          onChangeBatchSize={studio.setBatchSize}
           progress={gen.progress}
           activeStage={gen.activeStage}
           elapsedSec={gen.elapsedSec}

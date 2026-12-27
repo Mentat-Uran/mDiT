@@ -177,6 +177,14 @@ export class MditClient {
     return this.ws.streamGenerate(request, callbacks, signal);
   }
 
+  attachGenerateStream(
+    requestId?: string | null,
+    callbacks: StreamCallbacks = {},
+    signal?: AbortSignal,
+  ): Promise<StreamOutcome> {
+    return this.ws.attachGenerateStream(requestId, callbacks, signal);
+  }
+
   promptAssistStream(
     request: PromptAssistRequest,
     callbacks: PromptAssistCallbacks = {},

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { loadSavedBackendUrl, saveBackendUrl } from "../backend";
 import {
   createMditClient,
@@ -10,8 +10,14 @@ import {
   type ScannedModels,
   type ServerInfo,
 } from "../client";
+import {
+  loadStudioDraft,
+  mergeRecipeParamsWithSaved,
+  saveStudioDraft,
+} from "../draftStorage";
 
 export function useStudioBackend() {
+  const initialDraft = useRef(loadStudioDraft());
   const [backendUrl, setBackendUrl] = useState<string>(() => loadSavedBackendUrl());
   const client = useMemo<MditClient>(
     () => createMditClient({ baseUrl: backendUrl }),
@@ -24,10 +30,18 @@ export function useStudioBackend() {
   const [serverInfo, setServerInfo] = useState<ServerInfo | null>(null);
   const [scannedModels, setScannedModels] = useState<ScannedModels | null>(null);
 
-  const [selectedRecipeId, setSelectedRecipeId] = useState<string>("");
+  const [selectedRecipeId, setSelectedRecipeId] = useState<string>(
+    () => initialDraft.current.selectedRecipeId ?? "",
+  );
   const [paramsByRecipe, setParamsByRecipe] = useState<
     Record<string, Record<string, unknown>>
-  >({});
+  >(() => initialDraft.current.paramsByRecipe ?? {});
+  const [batchCount, setBatchCount] = useState<number>(
+    () => initialDraft.current.batchCount ?? 1,
+  );
+  const [batchSize, setBatchSize] = useState<number>(
+    () => initialDraft.current.batchSize ?? 1,
+  );
   const [loadDraftByRecipe, setLoadDraftByRecipe] = useState<
     Record<string, LoadRecipePayload>
   >({});
@@ -45,7 +59,7 @@ export function useStudioBackend() {
     setParamsByRecipe((prev) => {
       const next = { ...prev };
       for (const r of info.available_recipes) {
-        if (!next[r.id]) next[r.id] = structuredClone(r.default_params || {});
+        next[r.id] = mergeRecipeParamsWithSaved(r, prev[r.id]);
       }
       return next;
     });
@@ -148,6 +162,43 @@ export function useStudioBackend() {
   const selectedItem =
     outputs.find((item) => item.filename === selectedFilename) ?? outputs[0] ?? null;
 
+  const latestDraftRef = useRef({
+    selectedRecipeId,
+    paramsByRecipe,
+    batchCount,
+    batchSize,
+  });
+  latestDraftRef.current = {
+    selectedRecipeId,
+    paramsByRecipe,
+    batchCount,
+    batchSize,
+  };
+
+  // Debounce-save composer draft (recipe selection, params, batch config) to localStorage,
+  // and flush synchronously on pagehide/beforeunload so immediate refresh never loses edits.
+  useEffect(() => {
+    if (!selectedRecipeId && Object.keys(paramsByRecipe).length === 0) return;
+    const id = window.setTimeout(() => {
+      saveStudioDraft(latestDraftRef.current);
+    }, 100);
+    return () => window.clearTimeout(id);
+  }, [batchCount, batchSize, paramsByRecipe, selectedRecipeId]);
+
+  useEffect(() => {
+    const flush = () => {
+      const cur = latestDraftRef.current;
+      if (!cur.selectedRecipeId && Object.keys(cur.paramsByRecipe).length === 0) return;
+      saveStudioDraft(cur);
+    };
+    window.addEventListener("beforeunload", flush);
+    window.addEventListener("pagehide", flush);
+    return () => {
+      window.removeEventListener("beforeunload", flush);
+      window.removeEventListener("pagehide", flush);
+    };
+  }, []);
+
   const changeBackendUrl = (next: string) => setBackendUrl(saveBackendUrl(next));
 
   return {
@@ -165,6 +216,10 @@ export function useStudioBackend() {
     isSelectedLoaded,
     paramsByRecipe,
     setParamsByRecipe,
+    batchCount,
+    setBatchCount,
+    batchSize,
+    setBatchSize,
     currentParams,
     loadDraftByRecipe,
     setLoadDraftByRecipe,

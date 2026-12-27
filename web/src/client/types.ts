@@ -118,6 +118,18 @@ export interface RecipeEntry {
   pipeline: PipelineSpec | null;
 }
 
+export interface ActiveJobInfo {
+  request_id: string;
+  recipe: string;
+  stage: string;
+  started_at_ms: number;
+  batch_count: number;
+  batch_size: number;
+  progress?: GenerateProgressEvent | null;
+  first_batch_filename?: string | null;
+  attached_clients?: number;
+}
+
 export interface ServerInfo {
   status: string;
   runtime?: string;
@@ -128,6 +140,7 @@ export interface ServerInfo {
   loading_recipe: string | null;
   busy: boolean;
   active_requests: number;
+  active_job?: ActiveJobInfo | null;
   models_dir: string;
   output_dir: string | null;
   active_models: Record<string, unknown> | null;
@@ -285,8 +298,17 @@ export interface GenerateResult {
   images?: GenerateResultImage[];
 }
 
+export interface GenerateAcceptedMeta {
+  recipe?: string;
+  batch_count?: number;
+  batch_size?: number;
+  started_at_ms?: number;
+  attached?: boolean;
+  first_batch_filename?: string | null;
+}
+
 export interface StreamCallbacks {
-  onAccepted?: (requestId: string) => void;
+  onAccepted?: (requestId: string, meta?: GenerateAcceptedMeta) => void;
   onQueued?: (payload: { request_id: string }) => void;
   onStarted?: (payload: Record<string, unknown>) => void;
   onProgress?: (payload: GenerateProgressEvent) => void;
@@ -299,6 +321,7 @@ export interface StreamCallbacks {
 export interface StreamOutcome {
   result: GenerateResult | null;
   cancelled: boolean;
+  notFound?: boolean;
 }
 
 export type PromptAssistMode = "polish" | "translate";

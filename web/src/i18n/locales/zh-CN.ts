@@ -258,6 +258,8 @@ export const zhCN: Messages = {
     generationCancelled: "已安全停止当前生成任务",
     generationAborted: "已取消当前生成请求",
     generationFailed: "生成失败",
+    generationReconnecting: "连接断开，等待重连恢复生成...",
+    generationResumed: "已恢复正在进行的生成任务",
     unsupportedFile: "不支持的文件类型“{name}”，请选择 .json 格式的 mdit Request 文件。",
     fileTooLarge: "文件“{name}”超过 4 MB，不是有效的 Request JSON。",
     fileReadFailed: "读取文件失败：{error}",
@@ -329,6 +331,7 @@ export const zhCN: Messages = {
   },
 
   stages: {
+    reconnecting: "断线重连中...",
     accepted: "请求已接收",
     queued: "排队等待 GPU",
     started: "准备推理",

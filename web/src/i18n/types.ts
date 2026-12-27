@@ -280,6 +280,8 @@ export interface Messages {
     generationCancelled: string;
     generationAborted: string;
     generationFailed: string;
+    generationReconnecting: string;
+    generationResumed: string;
     unsupportedFile: string;
     fileTooLarge: string;
     fileReadFailed: string;

@@ -1,6 +1,7 @@
 import { MditApiError } from "./errors";
 import type {
   ConnectionSnapshot,
+  GenerateAcceptedMeta,
   GenerateBatchCompletedEvent,
   GenerateProgressEvent,
   GenerateRequest,
@@ -248,6 +249,45 @@ export class MditWsTransport {
     callbacks: StreamCallbacks = {},
     signal?: AbortSignal,
   ): Promise<StreamOutcome> {
+    return this.openGenerateStream(
+      (id) => ({
+        type: "generate",
+        id,
+        recipe: request.recipe,
+        params: request.params,
+        save_name: request.save_name ?? "auto",
+        return_base64: request.return_base64 ?? false,
+        batch_count: request.batch_count ?? 1,
+        batch_size: request.batch_size ?? 1,
+      }),
+      callbacks,
+      signal,
+    );
+  }
+
+  attachGenerateStream(
+    requestId?: string | null,
+    callbacks: StreamCallbacks = {},
+    signal?: AbortSignal,
+  ): Promise<StreamOutcome> {
+    return this.openGenerateStream(
+      (id) => ({
+        type: "attach_generate",
+        id,
+        ...(requestId ? { request_id: requestId } : {}),
+      }),
+      callbacks,
+      signal,
+      requestId ?? null,
+    );
+  }
+
+  private openGenerateStream(
+    buildMessage: (id: string) => Record<string, unknown>,
+    callbacks: StreamCallbacks,
+    signal?: AbortSignal,
+    initialRequestId: string | null = null,
+  ): Promise<StreamOutcome> {
     if (!this.ws || this.ws.readyState !== WS_OPEN) {
       return Promise.reject(
         new MditApiError("WebSocket is not connected to backend.", {
@@ -262,13 +302,13 @@ export class MditWsTransport {
 
     const id = `g${++this.reqSeq}`;
     return new Promise<StreamOutcome>((resolve, reject) => {
-      let acceptedRequestId: string | null = null;
+      let acceptedRequestId: string | null = initialRequestId;
 
       const wrappedCallbacks: StreamCallbacks = {
         ...callbacks,
-        onAccepted: (reqId) => {
+        onAccepted: (reqId, meta) => {
           acceptedRequestId = reqId;
-          callbacks.onAccepted?.(reqId);
+          callbacks.onAccepted?.(reqId, meta);
         },
       };
 
@@ -307,18 +347,7 @@ export class MditWsTransport {
       });
 
       try {
-        this.ws!.send(
-          JSON.stringify({
-            type: "generate",
-            id,
-            recipe: request.recipe,
-            params: request.params,
-            save_name: request.save_name ?? "auto",
-            return_base64: request.return_base64 ?? false,
-            batch_count: request.batch_count ?? 1,
-            batch_size: request.batch_size ?? 1,
-          }),
-        );
+        this.ws!.send(JSON.stringify(buildMessage(id)));
       } catch (err) {
         const entry = this.activeStreams.get(id);
         this.activeStreams.delete(id);
@@ -657,7 +686,10 @@ export class MditWsTransport {
       const data = (msg.data ?? {}) as Record<string, unknown>;
 
       if (evName === "accepted" && typeof data.request_id === "string") {
-        stream.callbacks.onAccepted?.(data.request_id);
+        stream.callbacks.onAccepted?.(
+          data.request_id,
+          data as unknown as GenerateAcceptedMeta,
+        );
       } else if (evName === "queued") {
         stream.callbacks.onQueued?.(data as { request_id: string });
       } else if (evName === "started") {
@@ -668,6 +700,10 @@ export class MditWsTransport {
         stream.callbacks.onBatchCompleted?.(
           data as unknown as GenerateBatchCompletedEvent,
         );
+      } else if (evName === "not_found") {
+        this.activeStreams.delete(msg.id);
+        stream.cleanupAbort?.();
+        stream.resolve({ result: null, cancelled: false, notFound: true });
       } else if (evName === "result") {
         this.activeStreams.delete(msg.id);
         stream.cleanupAbort?.();
@@ -683,10 +719,11 @@ export class MditWsTransport {
         this.activeStreams.delete(msg.id);
         stream.cleanupAbort?.();
         const errMsg = String(data.error || "Generation failed");
+        const errCode = data.code === "BUSY" ? "BUSY" : "GENERATION_ERROR";
         stream.callbacks.onError?.(errMsg);
         stream.reject(
           new MditApiError(errMsg, {
-            code: "GENERATION_ERROR",
+            code: errCode,
             body: data,
           }),
         );

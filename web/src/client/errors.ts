@@ -4,7 +4,8 @@ export type MditErrorCode =
   | "REQUEST_ERROR"
   | "HTTP_ERROR"
   | "GENERATION_ERROR"
-  | "PROMPT_ASSIST_ERROR";
+  | "PROMPT_ASSIST_ERROR"
+  | "BUSY";
 
 export interface MditApiErrorOptions {
   code: MditErrorCode;

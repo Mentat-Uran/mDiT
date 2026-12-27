@@ -348,6 +348,56 @@ describe("web/src/client WebSocket transport, heartbeat, and streaming", () => {
     expect(paDeltas).toEqual(["A fluffy ", "orange cat"]);
     expect(paOut.result?.text).toBe("A fluffy orange cat");
 
+    // attachGenerateStream resumes an active/finished job and handles not_found cleanly
+    const attachProgress: number[] = [];
+    const attachPromise = client.attachGenerateStream("req_resume", {
+      onProgress: (ev) => attachProgress.push(ev.step),
+    });
+    const attachReq = ws.sent.find((m) => m.type === "attach_generate")!;
+    expect(attachReq.request_id).toBe("req_resume");
+    ws.receive({
+      type: "generate_event",
+      id: attachReq.id,
+      event: "accepted",
+      data: { request_id: "req_resume", started_at_ms: 1700000000000, attached: true },
+    });
+    ws.receive({
+      type: "generate_event",
+      id: attachReq.id,
+      event: "progress",
+      data: { stage: "denoise", step: 4, total_steps: 8, step_ms: 300, progress: 0.5 },
+    });
+    ws.receive({
+      type: "generate_event",
+      id: attachReq.id,
+      event: "result",
+      data: {
+        request_id: "req_resume",
+        recipe: "krea2/t2i",
+        width: 1024,
+        height: 1024,
+        seed: 7,
+        mime_type: "image/png",
+        image_bytes: 512,
+        timings: { total_ms: 1200 },
+        filename: "resumed.png",
+        url: "/v1/outputs/resumed.png",
+      },
+    });
+    const attachOut = await attachPromise;
+    expect(attachProgress).toEqual([4]);
+    expect(attachOut.result?.filename).toBe("resumed.png");
+
+    const nfPromise = client.attachGenerateStream("expired_req");
+    const nfReq = ws.sent.filter((m) => m.type === "attach_generate")[1]!;
+    ws.receive({
+      type: "generate_event",
+      id: nfReq.id,
+      event: "not_found",
+      data: { request_id: "expired_req" },
+    });
+    expect(await nfPromise).toEqual({ result: null, cancelled: false, notFound: true });
+
     // Abrupt server disconnect mid-generation rejects with WS_DISCONNECTED (never silent!)
     const dropPromise = client.generateStream({ recipe: "krea2/t2i", params: { prompt: "drop" } });
     ws.drop(1006, "server crashed");

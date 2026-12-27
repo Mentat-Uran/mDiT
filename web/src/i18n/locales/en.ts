@@ -258,6 +258,8 @@ export const en: Messages = {
     generationCancelled: "Generation safely stopped",
     generationAborted: "Generation request cancelled",
     generationFailed: "Generation failed",
+    generationReconnecting: "Connection lost — waiting to resume generation...",
+    generationResumed: "Reconnected to active generation",
     unsupportedFile: 'Unsupported file "{name}". Please choose a .json mdit Request file.',
     fileTooLarge: 'File "{name}" exceeds 4 MB and is not a valid Request JSON.',
     fileReadFailed: "Failed to read file: {error}",
@@ -330,6 +332,7 @@ export const en: Messages = {
   },
 
   stages: {
+    reconnecting: "Reconnecting...",
     accepted: "Queued",
     queued: "Waiting for GPU",
     started: "Preparing",
