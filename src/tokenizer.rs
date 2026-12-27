@@ -38,9 +38,13 @@ text, spatial relationships of the objects and background:<|im_end|>\n\
 const KREA2_SUFFIX: &str = "<|im_end|>\n<|im_start|>assistant\n";
 
 const IM_START_ID: i32 = 151644;
+const IM_END_ID: i32 = 151645;
 const USER_TOKEN_ID: i32 = 872;
 const NEWLINE_TOKEN_ID: i32 = 198;
 const QWEN_PAD_ID: i32 = 151643;
+
+const QWEN35_PAD_ID: i32 = 248044;
+const QWEN35_IM_END_ID: i32 = 248046;
 
 const QWEN2_SPLIT_PAT: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const QWEN35_SPLIT_PAT: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
@@ -99,11 +103,14 @@ fn escape_regex_literal(s: &str) -> String {
 
 struct BpeTokenizer {
     encoder: HashMap<String, i32>,
+    decoder: HashMap<i32, String>,
     bpe_ranks: HashMap<(String, String), usize>,
     special: HashMap<String, i32>,
+    special_decoder: HashMap<i32, String>,
     special_re: Regex,
     split_re: Regex,
     byte_encoder: [char; 256],
+    byte_decoder: HashMap<char, u8>,
     bpe_cache: Mutex<HashMap<String, Vec<String>>>,
 }
 
@@ -121,6 +128,10 @@ impl BpeTokenizer {
 
         let encoder: HashMap<String, i32> =
             serde_json::from_str(&vocab_json).context("parse embedded vocab.json")?;
+        let mut decoder = HashMap::with_capacity(encoder.len());
+        for (tok, &id) in &encoder {
+            decoder.insert(id, tok.clone());
+        }
 
         let mut bpe_ranks = HashMap::with_capacity(encoder.len());
         let mut rank = 0usize;
@@ -138,8 +149,10 @@ impl BpeTokenizer {
         let cfg: TokenizerConfig = serde_json::from_str(&cfg_json)
             .context("parse embedded tokenizer_config.json")?;
         let mut special = HashMap::new();
+        let mut special_decoder = HashMap::new();
         for (tid_str, info) in cfg.added_tokens_decoder {
             if let Ok(tid) = tid_str.parse::<i32>() {
+                special_decoder.insert(tid, info.content.clone());
                 special.insert(info.content, tid);
             }
         }
@@ -154,13 +167,22 @@ impl BpeTokenizer {
         let special_re = Regex::new(&special_pat).context("compile special token regex")?;
         let split_re = Regex::new(split_pat).context("compile BPE split regex")?;
 
+        let byte_encoder = bytes_to_unicode();
+        let mut byte_decoder = HashMap::with_capacity(256);
+        for (b, &ch) in byte_encoder.iter().enumerate() {
+            byte_decoder.insert(ch, b as u8);
+        }
+
         Ok(Self {
             encoder,
+            decoder,
             bpe_ranks,
             special,
+            special_decoder,
             special_re,
             split_re,
-            byte_encoder: bytes_to_unicode(),
+            byte_encoder,
+            byte_decoder,
             bpe_cache: Mutex::new(HashMap::new()),
         })
     }
@@ -253,6 +275,84 @@ impl BpeTokenizer {
             }
         }
     }
+
+    fn append_token_bytes(&self, id: i32, skip_special: bool, out: &mut Vec<u8>) {
+        if let Some(s) = self.special_decoder.get(&id) {
+            if !skip_special {
+                out.extend_from_slice(s.as_bytes());
+            }
+            return;
+        }
+        if let Some(tok) = self.decoder.get(&id) {
+            for ch in tok.chars() {
+                if let Some(&b) = self.byte_decoder.get(&ch) {
+                    out.push(b);
+                }
+            }
+        }
+    }
+
+    fn decode(&self, ids: &[i32], skip_special: bool) -> String {
+        let mut bytes = Vec::with_capacity(ids.len() * 4);
+        for &id in ids {
+            self.append_token_bytes(id, skip_special, &mut bytes);
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+/// UTF-8-safe incremental BPE token stream decoder (holds incomplete trailing
+/// multi-byte UTF-8 sequences across token boundaries without emitting U+FFFD).
+pub struct StreamingUtf8Decoder {
+    pending: Vec<u8>,
+}
+
+impl StreamingUtf8Decoder {
+    pub fn new() -> Self {
+        Self {
+            pending: Vec::new(),
+        }
+    }
+
+    fn drain_valid(&mut self) -> String {
+        let mut out = String::new();
+        loop {
+            match std::str::from_utf8(&self.pending) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    self.pending.clear();
+                    break;
+                }
+                Err(e) => {
+                    let valid_up_to = e.valid_up_to();
+                    if valid_up_to > 0 {
+                        let prefix =
+                            std::str::from_utf8(&self.pending[..valid_up_to]).unwrap_or("");
+                        out.push_str(prefix);
+                        self.pending.drain(..valid_up_to);
+                    }
+                    match e.error_len() {
+                        Some(err_len) => {
+                            out.push('\u{FFFD}');
+                            self.pending.drain(..err_len.min(self.pending.len()));
+                        }
+                        None => break, // Incomplete trailing UTF-8 sequence; wait for next token
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[cfg(test)]
+    pub fn flush(&mut self) -> String {
+        if self.pending.is_empty() {
+            return String::new();
+        }
+        let s = String::from_utf8_lossy(&self.pending).into_owned();
+        self.pending.clear();
+        s
+    }
 }
 
 pub struct Krea2Tokenizer {
@@ -317,6 +417,42 @@ impl Krea2Tokenizer {
         }
         (ids, valid_len)
     }
+
+    pub fn encode_chat(&self, system: &str, user: &str) -> Vec<i32> {
+        let mut formatted = String::with_capacity(system.len() + user.len() + 96);
+        if !system.is_empty() {
+            formatted.push_str("<|im_start|>system\n");
+            formatted.push_str(system);
+            formatted.push_str("<|im_end|>\n");
+        }
+        formatted.push_str("<|im_start|>user\n");
+        formatted.push_str(user);
+        formatted.push_str("<|im_end|>\n<|im_start|>assistant\n");
+        self.inner.encode(&formatted)
+    }
+
+    pub fn count_tokens(&self, text: &str) -> usize {
+        self.inner.encode(text).len()
+    }
+
+    pub fn stop_token_ids(&self) -> Vec<i32> {
+        vec![IM_END_ID, QWEN_PAD_ID]
+    }
+
+    pub fn decode(&self, ids: &[i32], skip_special: bool) -> String {
+        self.inner.decode(ids, skip_special)
+    }
+
+    pub fn decode_stream_token(
+        &self,
+        dec: &mut StreamingUtf8Decoder,
+        id: i32,
+        skip_special: bool,
+    ) -> String {
+        self.inner
+            .append_token_bytes(id, skip_special, &mut dec.pending);
+        dec.drain_valid()
+    }
 }
 
 pub struct Qwen35Tokenizer {
@@ -348,6 +484,49 @@ impl Qwen35Tokenizer {
             formatted.push_str("<|im_end|>\n<|im_start|>assistant\n<think>\n");
         }
         self.inner.encode(&formatted)
+    }
+
+    /// Qwen3.5 chat template for direct non-thinking assistant generation
+    /// (`enable_thinking=False` pre-fills `<think>\n\n</think>\n\n`).
+    pub fn encode_chat(&self, system: &str, user: &str, enable_thinking: bool) -> Vec<i32> {
+        let mut formatted = String::with_capacity(system.len() + user.len() + 128);
+        if !system.is_empty() {
+            formatted.push_str("<|im_start|>system\n");
+            formatted.push_str(system);
+            formatted.push_str("<|im_end|>\n");
+        }
+        formatted.push_str("<|im_start|>user\n");
+        formatted.push_str(user);
+        formatted.push_str("<|im_end|>\n<|im_start|>assistant\n");
+        if enable_thinking {
+            formatted.push_str("<think>\n");
+        } else {
+            formatted.push_str("<think>\n\n</think>\n\n");
+        }
+        self.inner.encode(&formatted)
+    }
+
+    pub fn count_tokens(&self, text: &str) -> usize {
+        self.inner.encode(text).len()
+    }
+
+    pub fn stop_token_ids(&self) -> Vec<i32> {
+        vec![QWEN35_IM_END_ID, QWEN35_PAD_ID]
+    }
+
+    pub fn decode(&self, ids: &[i32], skip_special: bool) -> String {
+        self.inner.decode(ids, skip_special)
+    }
+
+    pub fn decode_stream_token(
+        &self,
+        dec: &mut StreamingUtf8Decoder,
+        id: i32,
+        skip_special: bool,
+    ) -> String {
+        self.inner
+            .append_token_bytes(id, skip_special, &mut dec.pending);
+        dec.drain_valid()
     }
 }
 
@@ -400,5 +579,35 @@ mod tests {
         assert_eq!(empty_ids[0], 248045);
         assert!(empty_ids.contains(&248046));
         assert_eq!(empty_ids[empty_ids.len() - 2], 248068);
+    }
+
+    #[test]
+    fn detokenize_and_streaming_utf8_roundtrip() {
+        let sample = "A neon café sign reading \"霓虹夜市\" in heavy rain, 8k cinematic lighting.";
+        let q3 = Krea2Tokenizer::from_embedded().expect("load qwen3");
+        let ids3 = q3.inner.encode(sample);
+        assert_eq!(q3.decode(&ids3, true), sample);
+        let mut stream3 = StreamingUtf8Decoder::new();
+        let mut acc3 = String::new();
+        for &id in &ids3 {
+            let chunk = q3.decode_stream_token(&mut stream3, id, true);
+            assert!(!chunk.contains('\u{FFFD}'), "unexpected U+FFFD mid-stream");
+            acc3.push_str(&chunk);
+        }
+        acc3.push_str(&stream3.flush());
+        assert_eq!(acc3, sample);
+
+        let q35 = Qwen35Tokenizer::from_embedded().expect("load qwen3.5");
+        let ids35 = q35.inner.encode(sample);
+        assert_eq!(q35.decode(&ids35, true), sample);
+        let mut stream35 = StreamingUtf8Decoder::new();
+        let mut acc35 = String::new();
+        for &id in &ids35 {
+            let chunk = q35.decode_stream_token(&mut stream35, id, true);
+            assert!(!chunk.contains('\u{FFFD}'), "unexpected U+FFFD mid-stream");
+            acc35.push_str(&chunk);
+        }
+        acc35.push_str(&stream35.flush());
+        assert_eq!(acc35, sample);
     }
 }

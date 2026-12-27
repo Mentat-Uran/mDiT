@@ -2,6 +2,7 @@ mod export;
 mod ffi;
 mod image_input;
 mod image_meta;
+mod prompt_assist;
 mod recipes;
 mod request;
 mod server;

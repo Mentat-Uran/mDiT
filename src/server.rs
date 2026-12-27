@@ -1,5 +1,9 @@
+use crate::ffi::core::{ffi as core_ffi, SendLlmSessionHandle};
+use crate::prompt_assist::{
+    run_prompt_assist_session, run_prompt_assist_with, PromptAssistMode, PromptAssistOptions,
+};
 use crate::recipes::{is_cancelled_err, GenerateContext, LoadedRecipe, RecipeRegistry};
-use crate::request::{scan_models_dir, LoadRecipeRequest, MditRequestFile};
+use crate::request::{resolve_model_path, scan_models_dir, LoadRecipeRequest, MditRequestFile};
 
 use anyhow::{bail, Result};
 use axum::body::Bytes;
@@ -350,6 +354,37 @@ impl GenerateApiBody {
     }
 }
 
+#[derive(Debug, Deserialize)]
+pub struct PromptAssistApiBody {
+    pub mode: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub target_lang: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub max_new_tokens: Option<i32>,
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default)]
+    pub seed: Option<u64>,
+}
+
+impl PromptAssistApiBody {
+    fn validate(&self) -> std::result::Result<PromptAssistMode, String> {
+        if self.prompt.trim().is_empty() {
+            return Err("'prompt' must be non-empty.".to_string());
+        }
+        if let Some(max_tok) = self.max_new_tokens {
+            if !(1..=2048).contains(&max_tok) {
+                return Err("'max_new_tokens' must be between 1 and 2048.".to_string());
+            }
+        }
+        PromptAssistMode::parse(&self.mode, self.target_lang.as_deref())
+            .map_err(|e| e.to_string())
+    }
+}
+
 #[derive(Clone)]
 struct LoadedSnapshot {
     recipe_id: String,
@@ -364,12 +399,19 @@ struct JobEntry {
     notify: Arc<Notify>,
 }
 
+struct CachedLlm {
+    model_path: PathBuf,
+    arch: String,
+    handle: SendLlmSessionHandle,
+}
+
 pub struct ServerState {
     pub registry: Arc<RecipeRegistry>,
     pub device_id: i32,
     pub models_dir: PathBuf,
     pub output_dir: Option<PathBuf>,
     gpu_slot: AsyncMutex<Option<Arc<dyn LoadedRecipe>>>,
+    cached_llm: StdMutex<Option<CachedLlm>>,
     snapshot: RwLock<Option<LoadedSnapshot>>,
     loading_recipe: RwLock<Option<String>>,
     jobs: StdMutex<HashMap<String, JobEntry>>,
@@ -402,6 +444,7 @@ impl ServerState {
             models_dir,
             output_dir,
             gpu_slot: AsyncMutex::new(None),
+            cached_llm: StdMutex::new(None),
             snapshot: RwLock::new(None),
             loading_recipe: RwLock::new(None),
             jobs: StdMutex::new(HashMap::new()),
@@ -485,6 +528,14 @@ impl ServerState {
         self.jobs.lock().map(|m| m.len()).unwrap_or(0)
     }
 
+    fn clear_cached_llm(&self) {
+        if let Ok(mut guard) = self.cached_llm.lock() {
+            if guard.take().is_some() {
+                println!("[mdit-server] released cached prompt-assist LLM from VRAM");
+            }
+        }
+    }
+
     pub async fn load_recipe(
         self: &Arc<Self>,
         req: LoadRecipeRequest,
@@ -524,7 +575,8 @@ impl ServerState {
             bail!("Server is shutting down");
         }
 
-        // Unload previous recipe first so VRAM is freed before loading the new weights.
+        // Release any cached standalone LLM and previous recipe before loading new weights.
+        self.clear_cached_llm();
         if slot.is_some() {
             println!("[mdit-server] unloading previous recipe to release VRAM...");
             *slot = None;
@@ -576,6 +628,7 @@ impl ServerState {
     pub async fn unload_recipe(self: &Arc<Self>) -> Value {
         self.cancel_all("unloading recipe");
         let mut slot = self.gpu_slot.lock().await;
+        self.clear_cached_llm();
         if slot.is_some() {
             println!("[mdit-server] recipe unloaded; VRAM released");
         }
@@ -885,6 +938,10 @@ impl ServerState {
         }
 
         loaded.validate_params(&body.params)?;
+
+        // Reclaim any cached standalone prompt-assist LLM weights before starting
+        // image generation so diffusion/VAE have full VRAM headroom.
+        self.clear_cached_llm();
 
         let models_cfg = loaded.models_json();
         let residency = loaded.residency().to_string();
@@ -1255,6 +1312,229 @@ impl ServerState {
         result.insert("images".into(), Value::Array(all_images_json));
         Ok(Value::Object(result))
     }
+
+    fn pick_default_text_encoder(&self) -> Result<(String, PathBuf)> {
+        let scanned = scan_models_dir(&self.models_dir);
+        let list: Vec<String> = scanned
+            .categories
+            .get("text_encoders")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if list.is_empty() {
+            bail!("No text encoder checkpoints found under models/text_encoders/.");
+        }
+        let preferred = [
+            "qwen3vl_4b_fp8_scaled.safetensors",
+            "qwen3.5_9b_w4a8_gptq.safetensors",
+            "qwen3.5_9b_int8_convrot.safetensors",
+        ];
+        for pref in preferred {
+            if let Some(hit) = list.iter().find(|s| s.ends_with(pref)) {
+                let abs = resolve_model_path(&self.models_dir, "text_encoders", hit, false)?;
+                return Ok((hit.clone(), abs));
+            }
+        }
+        for cand in &list {
+            if let Ok(abs) = resolve_model_path(&self.models_dir, "text_encoders", cand, false) {
+                if crate::ffi::core::ffi::llm_detect_arch(&abs.to_string_lossy()).is_ok() {
+                    return Ok((cand.clone(), abs));
+                }
+            }
+        }
+        bail!("No supported Qwen3-VL or Qwen3.5 text encoder found under models/text_encoders/.")
+    }
+
+    async fn execute_prompt_assist(
+        self: Arc<Self>,
+        request_id: String,
+        body: PromptAssistApiBody,
+        mode: PromptAssistMode,
+        cancel: Arc<AtomicBool>,
+        _notify: Arc<Notify>,
+        emit: Arc<dyn Fn(&str, Value) + Send + Sync>,
+    ) -> Result<Value> {
+        let Ok(slot) = self.gpu_slot.try_lock() else {
+            bail!("MDIT_GPU_BUSY: GPU is busy with an active generation or recipe operation.");
+        };
+
+        emit("accepted", json!({ "request_id": request_id }));
+
+        if cancel.load(Ordering::SeqCst) || self.shutting_down.load(Ordering::SeqCst) {
+            bail!("MDIT_CANCELLED: cancelled before start");
+        }
+
+        let explicit_model = body
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let loaded_opt = slot.as_ref().map(Arc::clone);
+        let use_resident_recipe = match (&explicit_model, &loaded_opt) {
+            (None, Some(loaded)) => loaded
+                .text_encoder_info()
+                .map(|(_, _, is_res)| is_res)
+                .unwrap_or(false),
+            (Some(req_model), Some(loaded)) => loaded
+                .text_encoder_info()
+                .map(|(_, rel, is_res)| is_res && rel == *req_model)
+                .unwrap_or(false),
+            _ => false,
+        };
+
+        let opts = PromptAssistOptions {
+            mode,
+            prompt: body.prompt,
+            max_new_tokens: body.max_new_tokens,
+            temperature: body.temperature,
+            seed: body
+                .seed
+                .unwrap_or_else(|| rand::rng().next_u64() & 0x7FFF_FFFF_FFFF_FFFF),
+            ..Default::default()
+        };
+
+        let req_id_chunk = request_id.clone();
+        let emit_chunk = Arc::clone(&emit);
+        let on_chunk: Arc<dyn Fn(&str, usize) + Send + Sync> = Arc::new(move |delta, tok_count| {
+            emit_chunk(
+                "delta",
+                json!({
+                    "request_id": req_id_chunk,
+                    "delta": delta,
+                    "generated_tokens": tok_count,
+                }),
+            );
+        });
+
+        let cancel_run = Arc::clone(&cancel);
+        let result = if use_resident_recipe {
+            self.clear_cached_llm();
+            let loaded = loaded_opt.expect("checked Some");
+            let (arch, rel_model, is_resident) = loaded
+                .text_encoder_info()
+                .expect("checked Some");
+            emit(
+                "started",
+                json!({
+                    "request_id": request_id,
+                    "mode": body.mode,
+                    "model": rel_model,
+                    "arch": arch,
+                    "reused_resident": is_resident,
+                }),
+            );
+            tokio::task::spawn_blocking(move || {
+                run_prompt_assist_with(arch, &opts, cancel_run, on_chunk, |req, sink| {
+                    loaded
+                        .generate_text(req, sink)?
+                        .ok_or_else(|| anyhow::anyhow!("Loaded recipe does not support text generation"))
+                })
+            })
+            .await??
+        } else {
+            let (rel_model, abs_path) = if let Some(m) = explicit_model {
+                let abs = resolve_model_path(&self.models_dir, "text_encoders", &m, false)?;
+                (m, abs)
+            } else if let Some((_, rel, _)) =
+                loaded_opt.as_ref().and_then(|l| l.text_encoder_info())
+            {
+                let abs = resolve_model_path(&self.models_dir, "text_encoders", &rel, true)?;
+                (rel, abs)
+            } else {
+                self.pick_default_text_encoder()?
+            };
+
+            // Reuse cached VRAM LLM session when model matches; otherwise evict
+            // any previous cached session first and load the new one onto GPU.
+            let mut cached = self
+                .cached_llm
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take());
+            let cache_hit = cached
+                .as_ref()
+                .map(|c| c.model_path == abs_path)
+                .unwrap_or(false);
+            if !cache_hit {
+                drop(cached);
+                cached = None;
+            }
+
+            let (arch, reused_resident) = if let Some(ref c) = cached {
+                (c.arch.clone(), true)
+            } else {
+                let detected = core_ffi::llm_detect_arch(&abs_path.to_string_lossy())?;
+                (detected, false)
+            };
+
+            emit(
+                "started",
+                json!({
+                    "request_id": request_id,
+                    "mode": body.mode,
+                    "model": rel_model,
+                    "arch": arch,
+                    "reused_resident": reused_resident,
+                }),
+            );
+
+            let device_id = self.device_id;
+            let abs_for_load = abs_path.clone();
+            let (gen_res, session_back) = tokio::task::spawn_blocking(move || -> Result<_> {
+                let (mut session, load_ms) = match cached {
+                    Some(c) => (c.handle, 0.0),
+                    None => {
+                        let raw =
+                            core_ffi::create_llm_session(device_id, &abs_for_load.to_string_lossy())?;
+                        let ms = raw.load_ms();
+                        (SendLlmSessionHandle(raw), ms)
+                    }
+                };
+                let res =
+                    run_prompt_assist_session(&mut session, load_ms, &opts, cancel_run, on_chunk);
+                Ok((res, session))
+            })
+            .await??;
+
+            // Keep loaded LLM session resident in VRAM until image generation / unload / shutdown.
+            if !self.shutting_down.load(Ordering::SeqCst) {
+                if let Ok(mut guard) = self.cached_llm.lock() {
+                    *guard = Some(CachedLlm {
+                        model_path: abs_path,
+                        arch,
+                        handle: session_back,
+                    });
+                }
+            }
+
+            gen_res?
+        };
+
+        drop(slot);
+
+        if result.cancelled || cancel.load(Ordering::SeqCst) {
+            bail!("MDIT_CANCELLED: prompt assist cancelled");
+        }
+
+        Ok(json!({
+            "request_id": request_id,
+            "text": result.text,
+            "arch": result.arch,
+            "prompt_tokens": result.prompt_tokens,
+            "generated_tokens": result.generated_tokens,
+            "finish_reason": result.finish_reason,
+            "load_ms": (result.load_ms * 100.0).round() / 100.0,
+            "prefill_ms": (result.prefill_ms * 100.0).round() / 100.0,
+            "decode_ms": (result.decode_ms * 100.0).round() / 100.0,
+            "tokens_per_sec": (result.tokens_per_sec * 10.0).round() / 10.0,
+        }))
+    }
 }
 
 /// Automatically cancels any in-flight GPU requests initiated on a WebSocket
@@ -1329,6 +1609,22 @@ enum WsClientMessage {
         #[serde(default = "default_one_u32")]
         batch_size: u32,
     },
+    PromptAssist {
+        #[serde(default)]
+        id: Option<String>,
+        mode: String,
+        prompt: String,
+        #[serde(default)]
+        target_lang: Option<String>,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        max_new_tokens: Option<i32>,
+        #[serde(default)]
+        temperature: Option<f32>,
+        #[serde(default)]
+        seed: Option<u64>,
+    },
     Cancel {
         #[serde(default)]
         id: Option<String>,
@@ -1363,6 +1659,16 @@ fn ws_response_err(id: Option<String>, error: impl Into<String>) -> String {
 fn ws_generate_event(id: Option<&str>, event: &str, data: Value) -> String {
     json!({
         "type": "generate_event",
+        "id": id,
+        "event": event,
+        "data": data,
+    })
+    .to_string()
+}
+
+fn ws_prompt_assist_event(id: Option<&str>, event: &str, data: Value) -> String {
+    json!({
+        "type": "prompt_assist_event",
         "id": id,
         "event": event,
         "data": data,
@@ -1683,6 +1989,95 @@ fn handle_ws_text_message(
                 }
             });
         }
+        WsClientMessage::PromptAssist {
+            id,
+            mode,
+            prompt,
+            target_lang,
+            model,
+            max_new_tokens,
+            temperature,
+            seed,
+        } => {
+            let body = PromptAssistApiBody {
+                mode,
+                prompt,
+                target_lang,
+                model,
+                max_new_tokens,
+                temperature,
+                seed,
+            };
+            let parsed_mode = match body.validate() {
+                Ok(m) => m,
+                Err(msg) => {
+                    let _ = tx.send(ws_prompt_assist_event(
+                        id.as_deref(),
+                        "error",
+                        json!({ "error": msg }),
+                    ));
+                    return;
+                }
+            };
+            if st.shutting_down.load(Ordering::SeqCst) {
+                let _ = tx.send(ws_prompt_assist_event(
+                    id.as_deref(),
+                    "error",
+                    json!({ "error": "Server is shutting down." }),
+                ));
+                return;
+            }
+
+            let request_id = format!("{:012x}", rand::rng().next_u64() & 0xFFFF_FFFF_FFFF);
+            let (cancel, notify) = st.register_job(&request_id);
+            if let Ok(mut set) = conn_jobs.lock() {
+                set.insert(request_id.clone());
+            }
+
+            let st_c = Arc::clone(st);
+            let tx_c = tx.clone();
+            let jobs_c = Arc::clone(conn_jobs);
+            let req_id_c = request_id.clone();
+
+            tokio::spawn(async move {
+                let tx_ev = tx_c.clone();
+                let id_ev = id.clone();
+                let emit: Arc<dyn Fn(&str, Value) + Send + Sync> =
+                    Arc::new(move |ev_name, payload| {
+                        let _ =
+                            tx_ev.send(ws_prompt_assist_event(id_ev.as_deref(), ev_name, payload));
+                    });
+
+                let outcome = Arc::clone(&st_c)
+                    .execute_prompt_assist(req_id_c.clone(), body, parsed_mode, cancel, notify, emit)
+                    .await;
+
+                st_c.unregister_job(&req_id_c);
+                if let Ok(mut set) = jobs_c.lock() {
+                    set.remove(&req_id_c);
+                }
+
+                match outcome {
+                    Ok(val) => {
+                        let _ = tx_c.send(ws_prompt_assist_event(id.as_deref(), "result", val));
+                    }
+                    Err(e) if is_cancelled_err(&e) => {
+                        let _ = tx_c.send(ws_prompt_assist_event(
+                            id.as_deref(),
+                            "cancelled",
+                            json!({ "request_id": req_id_c, "reason": format_err_chain(&e) }),
+                        ));
+                    }
+                    Err(e) => {
+                        let _ = tx_c.send(ws_prompt_assist_event(
+                            id.as_deref(),
+                            "error",
+                            json!({ "request_id": req_id_c, "error": format_err_chain(&e) }),
+                        ));
+                    }
+                }
+            });
+        }
     }
 }
 
@@ -1745,6 +2140,37 @@ async fn handle_cancel_job(
 async fn handle_cancel_all(State(st): State<Arc<ServerState>>) -> Json<Value> {
     let count = st.cancel_all("API cancel_all");
     Json(json!({ "cancelled_count": count }))
+}
+
+async fn handle_prompt_assist(
+    State(st): State<Arc<ServerState>>,
+    body: std::result::Result<Json<PromptAssistApiBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Json(req) = match body {
+        Ok(b) => b,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, e.body_text()),
+    };
+    let parsed_mode = match req.validate() {
+        Ok(m) => m,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+    };
+    if st.shutting_down.load(Ordering::SeqCst) {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "Server is shutting down.");
+    }
+    let request_id = format!("{:012x}", rand::rng().next_u64() & 0xFFFF_FFFF_FFFF);
+    let (cancel, notify) = st.register_job(&request_id);
+    let emit: Arc<dyn Fn(&str, Value) + Send + Sync> = Arc::new(|_, _| {});
+    let outcome = Arc::clone(&st)
+        .execute_prompt_assist(request_id.clone(), req, parsed_mode, cancel, notify, emit)
+        .await;
+    st.unregister_job(&request_id);
+    match outcome {
+        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+        Err(e) if is_cancelled_err(&e) || e.to_string().contains("MDIT_GPU_BUSY") => {
+            json_error(StatusCode::CONFLICT, format_err_chain(&e))
+        }
+        Err(e) => json_error(StatusCode::BAD_REQUEST, format_err_chain(&e)),
+    }
 }
 
 async fn handle_list_outputs(State(st): State<Arc<ServerState>>) -> Json<Value> {
@@ -2052,6 +2478,7 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
             "/v1/generate",
             post(handle_generate).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
         )
+        .route("/v1/prompt_assist", post(handle_prompt_assist))
         .route("/v1/generate/{request_id}/cancel", post(handle_cancel_job))
         .route("/v1/cancel_all", post(handle_cancel_all))
         .route("/v1/outputs", get(handle_list_outputs))
@@ -2128,6 +2555,7 @@ pub async fn run_server(
     // Wait briefly for any cancelled GPU job to finish current CUDA step and release VRAM cleanly.
     let cleanup = async {
         let mut slot = state.gpu_slot.lock().await;
+        state.clear_cached_llm();
         *slot = None;
     };
     let _ = tokio::time::timeout(Duration::from_secs(15), cleanup).await;
@@ -2398,6 +2826,7 @@ mod tests {
 
         // 7. Cancel endpoints respond cleanly
         let resp = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method(Method::POST)
@@ -2408,6 +2837,24 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+
+        // 8. POST /v1/prompt_assist returns 409 Conflict immediately while GPU slot is busy
+        let _busy_guard = state.gpu_slot.lock().await;
+        let busy_pa = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/prompt_assist")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"mode": "polish", "prompt": "orange cat"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(busy_pa.status(), StatusCode::CONFLICT);
+        drop(_busy_guard);
 
         let _ = fs::remove_dir_all(&tmp_root);
     }
@@ -2464,6 +2911,28 @@ mod tests {
         let bad: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
         assert_eq!(bad["type"], "response");
         assert_eq!(bad["ok"], false);
+
+        // 6. PromptAssist validation errors (empty prompt / invalid mode / path traversal)
+        handle_ws_text_message(
+            r#"{"type":"prompt_assist","id":"pa-1","mode":"polish","prompt":"   "}"#,
+            &state,
+            &tx,
+            &jobs,
+        );
+        let pa_err: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+        assert_eq!(pa_err["type"], "prompt_assist_event");
+        assert_eq!(pa_err["id"], "pa-1");
+        assert_eq!(pa_err["event"], "error");
+
+        handle_ws_text_message(
+            r#"{"type":"prompt_assist","id":"pa-2","mode":"bogus","prompt":"hello"}"#,
+            &state,
+            &tx,
+            &jobs,
+        );
+        let pa_err2: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+        assert_eq!(pa_err2["type"], "prompt_assist_event");
+        assert_eq!(pa_err2["event"], "error");
 
         let _ = fs::remove_dir_all(&tmp_root);
     }
