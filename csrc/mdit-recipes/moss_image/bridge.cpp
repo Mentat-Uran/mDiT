@@ -202,11 +202,17 @@ I2IResultFfi MossImageI2IHandle::generate(const I2IRequestFfi &req_ffi,
 std::unique_ptr<MossImageT2IHandle>
 create_moss_image_t2i(std::int32_t device_id, rust::Str qwen35_path,
                       rust::Str dit_path, rust::Str vae_path,
+                      rust::Slice<const LoraSpecFfi> loras,
                       std::int32_t residency) {
   mdit::recipes::moss_image::T2IRecipeConfig cfg;
   cfg.qwen35_path.assign(qwen35_path.data(), qwen35_path.size());
   cfg.dit_path.assign(dit_path.data(), dit_path.size());
   cfg.vae_path.assign(vae_path.data(), vae_path.size());
+  cfg.loras.reserve(loras.size());
+  for (const auto &l : loras) {
+    cfg.loras.push_back(mdit::models::LoraSpec{
+        std::string(l.path.data(), l.path.size()), l.strength});
+  }
   cfg.residency = parse_residency_i32(residency);
   auto inner = std::make_unique<mdit::recipes::moss_image::T2IRecipe>(
       mdit::gpu::device_from_ordinal(device_id), std::move(cfg));

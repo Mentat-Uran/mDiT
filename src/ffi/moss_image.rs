@@ -205,6 +205,7 @@ pub mod ffi {
             qwen35_path: &str,
             dit_path: &str,
             vae_path: &str,
+            loras: &[LoraSpecFfi],
             residency: i32,
         ) -> Result<UniquePtr<MossImageT2IHandle>>;
 

@@ -47,6 +47,7 @@ private:
 std::unique_ptr<MossImageT2IHandle>
 create_moss_image_t2i(std::int32_t device_id, rust::Str qwen35_path,
                       rust::Str dit_path, rust::Str vae_path,
+                      rust::Slice<const LoraSpecFfi> loras,
                       std::int32_t residency);
 
 std::unique_ptr<MossImageI2IHandle>

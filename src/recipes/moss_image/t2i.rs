@@ -20,6 +20,17 @@ use std::sync::{Arc, Mutex};
 const DEFAULT_NEGATIVE_PROMPT: &str =
     "nsfw, worst quality, bad anatomy, watermark, jpeg artifact";
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LoraEntry {
+    path: String,
+    #[serde(default = "default_one_f32")]
+    strength: f32,
+}
+
+fn default_one_f32() -> f32 {
+    1.0
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct MossImageT2IModels {
     #[serde(default)]
@@ -28,6 +39,8 @@ struct MossImageT2IModels {
     dit: String,
     #[serde(default)]
     vae: String,
+    #[serde(default)]
+    loras: Vec<LoraEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -255,6 +268,7 @@ impl MossImageT2IRegistered {
                     "flux2-vae_small.safetensors",
                 ],
             ),
+            loras: Vec::new(),
         }
     }
 
@@ -587,6 +601,13 @@ impl RegisteredRecipe for MossImageT2IRegistered {
                     category: "vae",
                     required: true,
                 },
+                ModelFieldSpec {
+                    key: "loras",
+                    label: "LoRAs (ConvRot256 Load-Time Merge)",
+                    kind: "lora_list",
+                    category: "loras",
+                    required: false,
+                },
             ],
             request_schema: Self::request_schema(),
             default_load: LoadRecipeRequest {
@@ -638,12 +659,27 @@ impl RegisteredRecipe for MossImageT2IRegistered {
         let vae_path =
             resolve_model_path(models_dir, "vae", &models.vae, allow_absolute_paths)?;
 
+        let mut ffi_loras = Vec::with_capacity(models.loras.len());
+        let mut resolved_loras = Vec::with_capacity(models.loras.len());
+        for l in &models.loras {
+            if l.path.trim().is_empty() {
+                continue;
+            }
+            let lp = resolve_model_path(models_dir, "loras", &l.path, allow_absolute_paths)?;
+            ffi_loras.push(moss_ffi::LoraSpecFfi {
+                path: lp.to_string_lossy().into_owned(),
+                strength: l.strength,
+            });
+            resolved_loras.push((lp, l.strength));
+        }
+
         let tokenizer = Qwen35Tokenizer::from_embedded()?;
         let handle = moss_ffi::create_moss_image_t2i(
             device_id,
             &te_path.to_string_lossy(),
             &dit_path.to_string_lossy(),
             &vae_path.to_string_lossy(),
+            &ffi_loras,
             residency_code,
         )
         .map_err(|e| anyhow!("load moss_image/t2i failed: {e}"))?;
@@ -658,6 +694,7 @@ impl RegisteredRecipe for MossImageT2IRegistered {
             te_path,
             dit_path,
             vae_path,
+            resolved_loras,
             tokenizer,
             handle: Mutex::new(SendMossImageHandle(handle)),
         }))
@@ -672,6 +709,7 @@ struct MossImageT2ILoaded {
     te_path: PathBuf,
     dit_path: PathBuf,
     vae_path: PathBuf,
+    resolved_loras: Vec<(PathBuf, f32)>,
     tokenizer: Qwen35Tokenizer,
     handle: Mutex<SendMossImageHandle>,
 }
@@ -720,6 +758,11 @@ impl LoadedRecipe for MossImageT2ILoaded {
         } else {
             "Stage Partitioned"
         };
+        let lora_items: Vec<Value> = self
+            .resolved_loras
+            .iter()
+            .map(|(p, s)| json!({ "name": file_basename(&p.to_string_lossy()), "strength": s }))
+            .collect();
 
         json!({
             "nodes": [
@@ -747,6 +790,19 @@ impl LoadedRecipe for MossImageT2ILoaded {
                         "Architecture": "24 GatedDeltaNet + 8 GatedAttention (D=256)",
                         "Output": "Final Norm Hidden State (4096d)",
                         "Residency": te_res
+                    }
+                },
+                {
+                    "id": "loras",
+                    "stage": "prepare_cond",
+                    "title": format!("LoRA Stack ({})", lora_items.len()),
+                    "subtitle": if lora_items.is_empty() { "No LoRA attached" } else { "ConvRot256 Load-Time Merge" },
+                    "kind": "adapter",
+                    "precision": "BF16/FP16 -> FP32 Merge -> INT8",
+                    "items": lora_items,
+                    "details": {
+                        "Count": lora_items.len().to_string(),
+                        "Merge": "GPU dequant + LoRA merge + ConvRot256 re-quant"
                     }
                 },
                 {
@@ -793,6 +849,7 @@ impl LoadedRecipe for MossImageT2ILoaded {
             "edges": [
                 { "from": "prompt", "to": "text_encoder", "label": "pos/neg token_ids" },
                 { "from": "text_encoder", "to": "dit", "label": "context [L, 4096]" },
+                { "from": "loras", "to": "dit", "label": format!("{} merged", self.resolved_loras.len()) },
                 { "from": "dit", "to": "vae", "label": "latents [128, H/16, W/16]" },
                 { "from": "vae", "to": "output", "label": "RGB8 [H, W, 3]" }
             ]
@@ -976,7 +1033,8 @@ mod tests {
             .get("moss_image/t2i")
             .unwrap()
             .descriptor(Path::new("models"));
-        assert_eq!(desc.model_schema.len(), 3);
+        assert_eq!(desc.model_schema.len(), 4);
+        assert!(desc.model_schema.iter().any(|m| m.key == "loras" && m.kind == "lora_list"));
         assert!(!desc.request_schema.is_empty());
     }
 }
