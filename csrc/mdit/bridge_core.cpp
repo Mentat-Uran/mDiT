@@ -4,10 +4,17 @@
 #include "cuda/quant/nvfp4.hpp"
 #include "cuda/quant/nvfp4_linear.hpp"
 #include "cuda/runtime.hpp"
+#include "models/llm_sampler.hpp"
+#include "models/qwen35.hpp"
+#include "models/qwen3vl.hpp"
+#include "models/weights_io.hpp"
 
+#include <chrono>
 #include <cstddef>
 #include <span>
+#include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace mdit::ffi {
 
@@ -136,6 +143,167 @@ GemmBenchOut bench_nvfp4_gemm(std::int32_t device_id, std::int32_t rows,
   out.avg_ms = avg_ms;
   out.tflops = tflops;
   return out;
+}
+
+rust::String llm_detect_arch(rust::Str model_path) {
+  const std::string path(model_path.data(), model_path.size());
+  mdit::models::SafeTensorsFile st(path);
+  if (st.has("model.language_model.embed_tokens.weight")) {
+    return rust::String("qwen35");
+  }
+  if (st.has("model.embed_tokens.weight") &&
+      st.has("model.layers.0.self_attn.q_proj.weight")) {
+    return rust::String("qwen3vl");
+  }
+  throw std::runtime_error(
+      "Unsupported LLM checkpoint (expected Qwen3-VL FP8 or Qwen3.5 W4A8): " +
+      path);
+}
+
+namespace {
+
+mdit::models::LlmGenerateParams to_llm_params(const LlmGenerateReqFfi &req) {
+  mdit::models::LlmGenerateParams params;
+  params.max_new_tokens = req.max_new_tokens;
+  params.temperature = req.temperature;
+  params.top_p = req.top_p;
+  params.top_k = req.top_k;
+  params.repetition_penalty = req.repetition_penalty;
+  params.seed = req.seed;
+  params.stop_token_ids.assign(req.stop_token_ids.begin(),
+                               req.stop_token_ids.end());
+  return params;
+}
+
+LlmGenerateOutFfi to_llm_out(const mdit::models::LlmGenerateResult &gen_res,
+                             double load_ms) {
+  LlmGenerateOutFfi out;
+  out.generated_ids.reserve(gen_res.generated_ids.size());
+  for (std::int32_t tid : gen_res.generated_ids) {
+    out.generated_ids.push_back(tid);
+  }
+  out.load_ms = load_ms;
+  out.prefill_ms = gen_res.prefill_ms;
+  out.decode_ms = gen_res.decode_ms;
+  out.cancelled = gen_res.cancelled;
+  out.stopped_by_eos = gen_res.stopped_by_eos;
+  return out;
+}
+
+} // namespace
+
+LlmGenerateOutFfi llm_generate_qwen3vl(
+    DeviceId dev, cudaStream_t stream, models::Qwen3VLEncoder *resident,
+    const std::string &model_path, const LlmGenerateReqFfi &req,
+    const models::LlmTokenCallback &on_tok,
+    const models::LlmCancelCheck &on_cancel) {
+  mdit::gpu::DeviceGuard guard(dev);
+  const auto params = to_llm_params(req);
+  std::span<const std::int32_t> prompt_span(req.prompt_ids.data(),
+                                            req.prompt_ids.size());
+  if (resident != nullptr) {
+    const auto gen_res =
+        resident->generate(stream, prompt_span, params, on_tok, on_cancel);
+    return to_llm_out(gen_res, 0.0);
+  }
+  const auto t_load0 = std::chrono::steady_clock::now();
+  mdit::models::Qwen3VLConfig cfg;
+  cfg.num_layers_to_run = cfg.total_layers;
+  cfg.load_lm_head = true;
+  mdit::models::Qwen3VLEncoder enc(dev, stream, model_path, cfg);
+  const double load_ms = std::chrono::duration<double, std::milli>(
+                             std::chrono::steady_clock::now() - t_load0)
+                             .count();
+  const auto gen_res =
+      enc.generate(stream, prompt_span, params, on_tok, on_cancel);
+  return to_llm_out(gen_res, load_ms);
+}
+
+LlmGenerateOutFfi llm_generate_qwen35(
+    DeviceId dev, cublasHandle_t blas, cudaStream_t stream,
+    models::Qwen35Encoder *resident, const std::string &model_path,
+    const LlmGenerateReqFfi &req, const models::LlmTokenCallback &on_tok,
+    const models::LlmCancelCheck &on_cancel) {
+  mdit::gpu::DeviceGuard guard(dev);
+  const auto params = to_llm_params(req);
+  std::span<const std::int32_t> prompt_span(req.prompt_ids.data(),
+                                            req.prompt_ids.size());
+  if (resident != nullptr) {
+    const auto gen_res = resident->generate(blas, stream, prompt_span, params,
+                                            on_tok, on_cancel);
+    return to_llm_out(gen_res, 0.0);
+  }
+  const auto t_load0 = std::chrono::steady_clock::now();
+  mdit::models::Qwen35Config cfg;
+  cfg.load_lm_head = true;
+  mdit::models::Qwen35Encoder enc(dev, stream, model_path, cfg);
+  const double load_ms = std::chrono::duration<double, std::milli>(
+                             std::chrono::steady_clock::now() - t_load0)
+                             .count();
+  const auto gen_res =
+      enc.generate(blas, stream, prompt_span, params, on_tok, on_cancel);
+  return to_llm_out(gen_res, load_ms);
+}
+
+struct LlmSessionHandle::Impl {
+  DeviceId dev;
+  gpu::Stream stream;
+  std::unique_ptr<gpu::CublasHandle> blas;
+  std::unique_ptr<models::Qwen3VLEncoder> qwen3vl;
+  std::unique_ptr<models::Qwen35Encoder> qwen35;
+
+  explicit Impl(DeviceId d) : dev(d), stream(d) {}
+};
+
+LlmSessionHandle::LlmSessionHandle(DeviceId dev, std::string model_path,
+                                   std::string arch)
+    : impl_(std::make_unique<Impl>(dev)), arch_(std::move(arch)) {
+  mdit::gpu::DeviceGuard guard(dev);
+  const auto t0 = std::chrono::steady_clock::now();
+  if (arch_ == "qwen3vl") {
+    mdit::models::Qwen3VLConfig cfg;
+    cfg.num_layers_to_run = cfg.total_layers;
+    cfg.load_lm_head = true;
+    impl_->qwen3vl = std::make_unique<mdit::models::Qwen3VLEncoder>(
+        dev, impl_->stream.get(), model_path, cfg);
+  } else {
+    impl_->blas = std::make_unique<mdit::gpu::CublasHandle>(dev);
+    mdit::models::Qwen35Config cfg;
+    cfg.load_lm_head = true;
+    impl_->qwen35 = std::make_unique<mdit::models::Qwen35Encoder>(
+        dev, impl_->stream.get(), model_path, cfg);
+  }
+  load_ms_ = std::chrono::duration<double, std::milli>(
+                 std::chrono::steady_clock::now() - t0)
+                 .count();
+}
+
+LlmSessionHandle::~LlmSessionHandle() = default;
+
+rust::String LlmSessionHandle::arch() const {
+  return rust::String(arch_.data(), arch_.size());
+}
+
+LlmGenerateOutFfi LlmSessionHandle::generate(const LlmGenerateReqFfi &req,
+                                             LlmTokenSink &sink) {
+  auto on_tok = [&](std::int32_t tid) { emit_llm_token(sink, tid); };
+  auto on_cancel = [&]() -> bool { return is_llm_cancelled(sink); };
+  if (impl_->qwen3vl != nullptr) {
+    return llm_generate_qwen3vl(impl_->dev, impl_->stream.get(),
+                                impl_->qwen3vl.get(), "", req, on_tok,
+                                on_cancel);
+  }
+  return llm_generate_qwen35(impl_->dev, impl_->blas->get(),
+                             impl_->stream.get(), impl_->qwen35.get(), "", req,
+                             on_tok, on_cancel);
+}
+
+std::unique_ptr<LlmSessionHandle>
+create_llm_session(std::int32_t device_id, rust::Str model_path) {
+  const std::string path(model_path.data(), model_path.size());
+  const std::string arch = std::string(llm_detect_arch(model_path));
+  const mdit::DeviceId dev = mdit::gpu::device_from_ordinal(device_id);
+  return std::make_unique<LlmSessionHandle>(dev, path, arch);
 }
 
 } // namespace mdit::ffi

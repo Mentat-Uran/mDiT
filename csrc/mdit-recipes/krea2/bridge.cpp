@@ -187,6 +187,26 @@ I2IResultFfi Krea2I2IHandle::generate(const I2IRequestFfi &req_ffi,
   return out;
 }
 
+mdit::ffi::LlmGenerateOutFfi
+Krea2T2IHandle::generate_text(const mdit::ffi::LlmGenerateReqFfi &req,
+                              LlmSink &sink) {
+  auto on_tok = [&](std::int32_t tid) { emit_llm_token(sink, tid); };
+  auto on_cancel = [&]() -> bool { return is_llm_cancelled(sink); };
+  return mdit::ffi::llm_generate_qwen3vl(
+      inner_->device(), inner_->stream(), inner_->resident_text_encoder(),
+      inner_->config().qwen3vl_path, req, on_tok, on_cancel);
+}
+
+mdit::ffi::LlmGenerateOutFfi
+Krea2I2IHandle::generate_text(const mdit::ffi::LlmGenerateReqFfi &req,
+                              LlmSink &sink) {
+  auto on_tok = [&](std::int32_t tid) { emit_llm_token(sink, tid); };
+  auto on_cancel = [&]() -> bool { return is_llm_cancelled(sink); };
+  return mdit::ffi::llm_generate_qwen3vl(
+      inner_->device(), inner_->stream(), inner_->resident_text_encoder(),
+      inner_->config().qwen3vl_path, req, on_tok, on_cancel);
+}
+
 std::unique_ptr<Krea2T2IHandle>
 create_krea2_t2i(std::int32_t device_id, rust::Str qwen3vl_path,
                  rust::Str dit_path, rust::Str vae_path,

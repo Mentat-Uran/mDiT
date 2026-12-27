@@ -5,6 +5,7 @@ class Krea2T2IHandle;
 class Krea2I2IHandle;
 } // namespace mdit::ffi::krea2
 
+#include "mdit/bridge_core.hpp"
 #include "mdit/src/ffi/krea2.rs.h"
 #include "rust/cxx.h"
 
@@ -26,6 +27,8 @@ public:
 
   double startup_load_ms() const;
   T2IResultFfi generate(const T2IRequestFfi &req, ProgressSink &sink);
+  mdit::ffi::LlmGenerateOutFfi
+  generate_text(const mdit::ffi::LlmGenerateReqFfi &req, LlmSink &sink);
 
 private:
   std::unique_ptr<mdit::recipes::krea2::T2IRecipe> inner_;
@@ -39,6 +42,8 @@ public:
 
   double startup_load_ms() const;
   I2IResultFfi generate(const I2IRequestFfi &req, ProgressSink &sink);
+  mdit::ffi::LlmGenerateOutFfi
+  generate_text(const mdit::ffi::LlmGenerateReqFfi &req, LlmSink &sink);
 
 private:
   std::unique_ptr<mdit::recipes::krea2::I2IRecipe> inner_;

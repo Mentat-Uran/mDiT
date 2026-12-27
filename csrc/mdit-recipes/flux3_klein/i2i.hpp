@@ -77,6 +77,11 @@ public:
 
   const T2IRecipeConfig &config() const { return cfg_; }
   double startup_load_ms() const { return startup_load_ms_; }
+  DeviceId device() const noexcept { return dev_; }
+  cudaStream_t stream() const noexcept { return stream_.get(); }
+  models::Qwen3VLEncoder *resident_text_encoder() const noexcept {
+    return qwen_.get();
+  }
 
 private:
   DeviceId dev_;

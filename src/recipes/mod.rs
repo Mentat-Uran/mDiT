@@ -129,6 +129,21 @@ pub trait LoadedRecipe: Send + Sync {
         cancel: Arc<AtomicBool>,
         emit: Arc<dyn Fn(&str, Value) + Send + Sync>,
     ) -> Result<GeneratedOutput>;
+
+    /// Returns `(arch, model_rel_path, is_resident)` for this recipe's built-in text encoder
+    /// when it supports autoregressive text generation (prompt polish / translation).
+    fn text_encoder_info(&self) -> Option<(&'static str, String, bool)> {
+        None
+    }
+
+    /// Generate text using this recipe's text encoder (reusing resident weights in `all_resident`).
+    fn generate_text(
+        &self,
+        _req: &crate::ffi::core::ffi::LlmGenerateReqFfi,
+        _sink: crate::ffi::core::LlmTokenSink,
+    ) -> Result<Option<crate::ffi::core::ffi::LlmGenerateOutFfi>> {
+        Ok(None)
+    }
 }
 
 pub trait RegisteredRecipe: Send + Sync {

@@ -5,6 +5,7 @@ class Flux3KleinT2IHandle;
 class Flux3KleinI2IHandle;
 } // namespace mdit::ffi::flux3_klein
 
+#include "mdit/bridge_core.hpp"
 #include "mdit/src/ffi/flux3_klein.rs.h"
 #include "rust/cxx.h"
 
@@ -26,6 +27,8 @@ public:
 
   double startup_load_ms() const;
   T2IResultFfi generate(const T2IRequestFfi &req, ProgressSink &sink);
+  mdit::ffi::LlmGenerateOutFfi
+  generate_text(const mdit::ffi::LlmGenerateReqFfi &req, LlmSink &sink);
 
 private:
   std::unique_ptr<mdit::recipes::flux3_klein::T2IRecipe> inner_;
@@ -39,6 +42,8 @@ public:
 
   double startup_load_ms() const;
   I2IResultFfi generate(const I2IRequestFfi &req, ProgressSink &sink);
+  mdit::ffi::LlmGenerateOutFfi
+  generate_text(const mdit::ffi::LlmGenerateReqFfi &req, LlmSink &sink);
 
 private:
   std::unique_ptr<mdit::recipes::flux3_klein::I2IRecipe> inner_;

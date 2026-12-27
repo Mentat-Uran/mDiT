@@ -112,6 +112,9 @@ T2IResult T2IRecipe::generate(const T2IRequest &req,
   NvtxScope total_nvtx("mdit::flux3_klein::T2IRecipe::generate");
   const auto t_total0 = Clock::now();
   check_cancel(stream_, is_cancelled, "before start");
+  if (qwen_) {
+    qwen_->release_lm_head();
+  }
 
   const std::vector<std::uint64_t> active_seeds =
       req.seeds.empty() ? std::vector<std::uint64_t>{req.seed} : req.seeds;

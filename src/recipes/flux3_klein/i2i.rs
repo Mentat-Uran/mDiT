@@ -635,6 +635,32 @@ impl LoadedRecipe for Flux3KleinI2ILoaded {
         Ok(())
     }
 
+    fn text_encoder_info(&self) -> Option<(&'static str, String, bool)> {
+        Some((
+            "qwen3vl",
+            self.models.text_encoder.clone(),
+            self.residency == "all_resident",
+        ))
+    }
+
+    fn generate_text(
+        &self,
+        req: &crate::ffi::core::ffi::LlmGenerateReqFfi,
+        sink: crate::ffi::core::LlmTokenSink,
+    ) -> Result<Option<crate::ffi::core::ffi::LlmGenerateOutFfi>> {
+        let mut guard = self
+            .handle
+            .lock()
+            .map_err(|_| anyhow!("GPU handle mutex poisoned"))?;
+        let mut llm_sink = crate::ffi::flux3_klein::LlmSink(sink);
+        let out = guard
+            .0
+            .pin_mut()
+            .generate_text(req, &mut llm_sink)
+            .map_err(|e| anyhow!("{e}"))?;
+        Ok(Some(out))
+    }
+
     fn pipeline_spec(&self, output_dir: Option<&Path>) -> Value {
         let te_name = file_basename(&self.te_path.to_string_lossy());
         let dit_name = file_basename(&self.dit_path.to_string_lossy());

@@ -67,6 +67,16 @@ fn is_cancelled(sink: &ProgressSink) -> bool {
     sink.cancel.load(Ordering::SeqCst)
 }
 
+pub struct LlmSink(pub crate::ffi::core::LlmTokenSink);
+
+fn emit_llm_token(sink: &mut LlmSink, token_id: i32) {
+    sink.0.emit(token_id);
+}
+
+fn is_llm_cancelled(sink: &LlmSink) -> bool {
+    sink.0.is_cancelled()
+}
+
 fn extend_bytes(dst: &mut Vec<u8>, src: &[u8]) {
     dst.extend_from_slice(src);
 }
@@ -161,6 +171,7 @@ pub mod ffi {
 
     extern "Rust" {
         type ProgressSink;
+        type LlmSink;
 
         fn emit_progress(
             sink: &mut ProgressSink,
@@ -178,11 +189,20 @@ pub mod ffi {
 
         fn is_cancelled(sink: &ProgressSink) -> bool;
 
+        fn emit_llm_token(sink: &mut LlmSink, token_id: i32);
+        fn is_llm_cancelled(sink: &LlmSink) -> bool;
+
         fn extend_bytes(dst: &mut Vec<u8>, src: &[u8]);
     }
 
     unsafe extern "C++" {
+        include!("mdit/bridge_core.hpp");
         include!("mdit-recipes/flux3_klein/bridge.hpp");
+
+        #[namespace = "mdit::ffi"]
+        type LlmGenerateReqFfi = crate::ffi::core::ffi::LlmGenerateReqFfi;
+        #[namespace = "mdit::ffi"]
+        type LlmGenerateOutFfi = crate::ffi::core::ffi::LlmGenerateOutFfi;
 
         type Flux3KleinT2IHandle;
         type Flux3KleinI2IHandle;
@@ -204,6 +224,12 @@ pub mod ffi {
             sink: &mut ProgressSink,
         ) -> Result<T2IResultFfi>;
 
+        fn generate_text(
+            self: Pin<&mut Flux3KleinT2IHandle>,
+            req: &LlmGenerateReqFfi,
+            sink: &mut LlmSink,
+        ) -> Result<LlmGenerateOutFfi>;
+
         fn create_flux3_klein_i2i(
             device_id: i32,
             qwen3vl_path: &str,
@@ -220,6 +246,12 @@ pub mod ffi {
             req: &I2IRequestFfi,
             sink: &mut ProgressSink,
         ) -> Result<I2IResultFfi>;
+
+        fn generate_text(
+            self: Pin<&mut Flux3KleinI2IHandle>,
+            req: &LlmGenerateReqFfi,
+            sink: &mut LlmSink,
+        ) -> Result<LlmGenerateOutFfi>;
     }
 }
 

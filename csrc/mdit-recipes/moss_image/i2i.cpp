@@ -152,6 +152,9 @@ I2IResult I2IRecipe::generate(const I2IRequest &req,
   NvtxScope total_nvtx("mdit::moss_image::I2IRecipe::generate");
   const auto t_total0 = Clock::now();
   check_cancel_i2i(stream_, is_cancelled, "before start");
+  if (qwen_) {
+    qwen_->release_lm_head();
+  }
 
   const std::vector<std::uint64_t> active_seeds =
       req.seeds.empty() ? std::vector<std::uint64_t>{req.seed} : req.seeds;

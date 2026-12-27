@@ -199,6 +199,28 @@ I2IResultFfi MossImageI2IHandle::generate(const I2IRequestFfi &req_ffi,
   return out;
 }
 
+mdit::ffi::LlmGenerateOutFfi
+MossImageT2IHandle::generate_text(const mdit::ffi::LlmGenerateReqFfi &req,
+                                  LlmSink &sink) {
+  auto on_tok = [&](std::int32_t tid) { emit_llm_token(sink, tid); };
+  auto on_cancel = [&]() -> bool { return is_llm_cancelled(sink); };
+  return mdit::ffi::llm_generate_qwen35(
+      inner_->device(), inner_->blas(), inner_->stream(),
+      inner_->resident_text_encoder(), inner_->config().qwen35_path, req,
+      on_tok, on_cancel);
+}
+
+mdit::ffi::LlmGenerateOutFfi
+MossImageI2IHandle::generate_text(const mdit::ffi::LlmGenerateReqFfi &req,
+                                  LlmSink &sink) {
+  auto on_tok = [&](std::int32_t tid) { emit_llm_token(sink, tid); };
+  auto on_cancel = [&]() -> bool { return is_llm_cancelled(sink); };
+  return mdit::ffi::llm_generate_qwen35(
+      inner_->device(), inner_->blas(), inner_->stream(),
+      inner_->resident_text_encoder(), inner_->config().qwen35_path, req,
+      on_tok, on_cancel);
+}
+
 std::unique_ptr<MossImageT2IHandle>
 create_moss_image_t2i(std::int32_t device_id, rust::Str qwen35_path,
                       rust::Str dit_path, rust::Str vae_path,
