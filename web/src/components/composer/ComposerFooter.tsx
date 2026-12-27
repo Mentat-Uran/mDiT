@@ -55,28 +55,12 @@ export function ComposerFooter({
       ? stageLabel(activeStage)
       : messages.common.loading;
 
-  const progressPrefixes: string[] = [];
-  if (!isCancelling && progress) {
-    if ((progress.batch_count ?? 1) > 1) {
-      progressPrefixes.push(
-        fmt(messages.composer.batchProgressPrefix, {
+  const currentStageText =
+    !isCancelling && progress && (progress.batch_count ?? 1) > 1
+      ? `${fmt(messages.composer.batchProgressPrefix, {
           batch: (progress.batch_index ?? 0) + 1,
           batches: progress.batch_count ?? 1,
-        }),
-      );
-    }
-    if ((progress.batch_size ?? 1) > 1 && (progress.stage === "denoise" || progress.stage === "vae_decode")) {
-      progressPrefixes.push(
-        fmt(messages.composer.batchImageProgressPrefix, {
-          img: (progress.image_index ?? 0) + 1,
-          size: progress.batch_size ?? 1,
-        }),
-      );
-    }
-  }
-  const currentStageText =
-    progressPrefixes.length > 0
-      ? `${progressPrefixes.join(" · ")} · ${baseStageText}`
+        })} · ${baseStageText}`
       : baseStageText;
 
   return (

@@ -98,7 +98,6 @@ export const en: Messages = {
     batchSize: "Batch size",
     generateBatch: "Generate ({total})",
     batchProgressPrefix: "Batch {batch}/{batches}",
-    batchImageProgressPrefix: "Img {img}/{size}",
   },
 
   stage: {

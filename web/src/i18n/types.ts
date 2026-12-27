@@ -115,7 +115,6 @@ export interface Messages {
     batchSize: string;
     generateBatch: string;
     batchProgressPrefix: string;
-    batchImageProgressPrefix: string;
   };
 
   // Canvas & gallery stage

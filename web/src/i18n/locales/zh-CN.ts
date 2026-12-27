@@ -98,7 +98,6 @@ export const zhCN: Messages = {
     batchSize: "单次数量",
     generateBatch: "批量生成 ({total} 张)",
     batchProgressPrefix: "第 {batch}/{batches} 批",
-    batchImageProgressPrefix: "第 {img}/{size} 张",
   },
 
   stage: {
