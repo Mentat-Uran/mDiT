@@ -85,16 +85,20 @@ pub struct RecipeDescriptorJson {
     pub default_params: Value,
 }
 
+pub struct GeneratedImage {
+    pub seed: u64,
+    pub rgb_u8: Vec<u8>,
+}
+
 pub struct GeneratedOutput {
     pub width: i32,
     pub height: i32,
-    pub seed: u64,
     pub image_format: String,
     pub png_compress: u8,
     pub jpeg_quality: u8,
-    pub rgb_u8: Vec<u8>,
+    pub images: Vec<GeneratedImage>,
     pub timings: Value,
-    /// Normalized params written back to `.meta.json` (with resolved seed, defaults, etc.)
+    /// Normalized params written back to metadata (with defaults filled; per-image seed set on save)
     pub resolved_params: Value,
 }
 
@@ -103,6 +107,8 @@ pub struct GeneratedOutput {
 pub struct GenerateContext {
     pub output_dir: Option<PathBuf>,
     pub allow_local_image_paths: bool,
+    /// Explicit seeds for a batch run. When empty, the recipe uses `params.seed` (or 1 random seed).
+    pub batch_seeds: Vec<u64>,
 }
 
 pub trait LoadedRecipe: Send + Sync {

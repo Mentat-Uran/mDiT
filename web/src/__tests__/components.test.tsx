@@ -1,8 +1,14 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { describe, expect, it, vi } from "vitest";
+import {
+  flattenBatchNavOrder,
+  groupOutputsIntoBatches,
+} from "../batchGroups";
 import type { OutputItem, RecipeEntry, ScannedModels } from "../client";
+import { CanvasStage } from "../components/CanvasStage";
 import { ComposerPanel } from "../components/ComposerPanel";
+import { computeVisibleThumbRange, GalleryStrip } from "../components/GalleryStrip";
 import { HeaderBar } from "../components/HeaderBar";
 import { computeFlipTransformFromRects, Lightbox } from "../components/Lightbox";
 import { RecipeConfigModal } from "../components/RecipeConfigModal";
@@ -830,5 +836,261 @@ describe("Modular Studio UI components & i18n", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("GalleryStrip virtualizes large history, uses thumb_url, and unmounts tray after collapse", () => {
+    vi.useFakeTimers();
+    try {
+      expect(computeVisibleThumbRange(0, 680, 200)).toEqual({ start: 0, end: 14 });
+      expect(computeVisibleThumbRange(3400, 680, 200)).toEqual({ start: 45, end: 64 });
+
+      const items: OutputItem[] = Array.from({ length: 120 }, (_, i) => ({
+        filename: `img_${String(i).padStart(3, "0")}.png`,
+        url: `/v1/outputs/img_${String(i).padStart(3, "0")}.png`,
+        thumb_url: `/v1/outputs/img_${String(i).padStart(3, "0")}.png?thumb=160&v=${1000 + i}`,
+        mime_type: "image/png",
+        size_bytes: 12_000_000,
+        width: 3840,
+        height: 2160,
+        modified_ms: 1000 + i,
+        meta: null,
+      }));
+
+      const onSelect = vi.fn();
+      const { container } = wrap(
+        <GalleryStrip
+          baseUrl=""
+          items={items}
+          selected={items[0]}
+          onSelect={onSelect}
+          onRefresh={vi.fn()}
+        />,
+        "en",
+      );
+
+      // Virtualized: renders only a small slice of the 120 items
+      const initialImgs = Array.from(container.querySelectorAll("img"));
+      expect(initialImgs.length).toBeGreaterThan(0);
+      expect(initialImgs.length).toBeLessThan(30);
+      // Uses lightweight thumbnail URL instead of full-resolution URL
+      expect(initialImgs[0].getAttribute("src")).toBe(
+        "/v1/outputs/img_000.png?thumb=160&v=1000",
+      );
+
+      // Scrolling shifts the rendered window instead of mounting all 120 images
+      const vp = initialImgs[0].closest("[class*='viewport']") as HTMLDivElement;
+      Object.defineProperty(vp, "clientWidth", { value: 680, configurable: true });
+      Object.defineProperty(vp, "scrollWidth", { value: 120 * 68 + 28, configurable: true });
+      vp.scrollLeft = 68 * 50;
+      fireEvent.scroll(vp);
+
+      const scrolledImgs = Array.from(container.querySelectorAll("img"));
+      expect(scrolledImgs.length).toBeLessThan(30);
+      expect(scrolledImgs.some((img) => img.alt === "img_050.png")).toBe(true);
+      expect(scrolledImgs.some((img) => img.alt === "img_000.png")).toBe(false);
+
+      // Collapsing unmounts thumbnails after exit transition and restores scroll on expand
+      const toggleBtn = screen.getByRole("button", { name: /History/i });
+      fireEvent.click(toggleBtn);
+      expect(toggleBtn).toHaveAttribute("aria-expanded", "false");
+      act(() => {
+        vi.advanceTimersByTime(220);
+      });
+      expect(container.querySelectorAll("img").length).toBe(0);
+
+      fireEvent.click(toggleBtn);
+      expect(toggleBtn).toHaveAttribute("aria-expanded", "true");
+      const restoredImgs = Array.from(container.querySelectorAll("img"));
+      expect(restoredImgs.some((img) => img.alt === "img_050.png")).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("Batch grouping renders batch cards in History, right-side BatchRail switching, batch-first Lightbox nav, and Composer batch controls", async () => {
+    const mkItem = (
+      filename: string,
+      modified_ms: number,
+      batch?: { id: string; index: number; size: number },
+    ): OutputItem => ({
+      filename,
+      url: `/v1/outputs/${filename}`,
+      thumb_url: `/v1/outputs/${filename}?thumb=160&v=${modified_ms}`,
+      mime_type: "image/png",
+      size_bytes: 1024,
+      width: 1024,
+      height: 1024,
+      modified_ms,
+      meta: batch ? { batch, params: { prompt: "batch prompt", seed: 100 + batch.index } } : null,
+    });
+
+    // Backend returns newest-first; batch A has 3 items (stored out-of-order by mtime), B is single, C has 2 items
+    const a2 = mkItem("a_2.png", 5003, { id: "batchA", index: 2, size: 3 });
+    const a0 = mkItem("a_0.png", 5001, { id: "batchA", index: 0, size: 3 });
+    const a1 = mkItem("a_1.png", 5002, { id: "batchA", index: 1, size: 3 });
+    const singleB = mkItem("b_single.png", 4000);
+    const c1 = mkItem("c_1.png", 3002, { id: "batchC", index: 1, size: 2 });
+    const c0 = mkItem("c_0.png", 3001, { id: "batchC", index: 0, size: 2 });
+    const rawItems = [a2, a1, a0, singleB, c1, c0];
+
+    const groups = groupOutputsIntoBatches(rawItems);
+    expect(groups).toHaveLength(3);
+    expect(groups[0].isBatch).toBe(true);
+    expect(groups[0].items.map((x) => x.filename)).toEqual(["a_0.png", "a_1.png", "a_2.png"]);
+    expect(groups[1].isBatch).toBe(false);
+    expect(groups[2].items.map((x) => x.filename)).toEqual(["c_0.png", "c_1.png"]);
+
+    // Flattened Lightbox navigation order: batch A internal first -> single B -> batch C internal
+    expect(flattenBatchNavOrder(groups).map((x) => x.filename)).toEqual([
+      "a_0.png",
+      "a_1.png",
+      "a_2.png",
+      "b_single.png",
+      "c_0.png",
+      "c_1.png",
+    ]);
+
+    // CanvasStage shows right-side BatchRail when viewing a batch, supports up/down switching & keyboard arrows
+    const onSelect = vi.fn();
+    const onDeleteBatch = vi.fn().mockResolvedValue(undefined);
+    const { rerender } = wrap(
+      <CanvasStage
+        baseUrl=""
+        items={rawItems}
+        selected={a0}
+        isGenerating={false}
+        onSelect={onSelect}
+        onRefresh={vi.fn()}
+        onZoom={vi.fn()}
+        onCopy={vi.fn()}
+        onSaveAs={vi.fn()}
+        onDelete={vi.fn().mockResolvedValue(undefined)}
+        onDeleteBatch={onDeleteBatch}
+        onReuseParams={vi.fn()}
+        onCopyText={vi.fn()}
+      />,
+      "en",
+    );
+
+    const rail = screen.getByTestId("batch-rail");
+    expect(rail).toHaveTextContent("1/3");
+    // History strip header shows 3 groups (6 total images)
+    expect(screen.getByText("3 (6)")).toBeInTheDocument();
+
+    // Click Down button -> switches to a_1.png
+    fireEvent.click(screen.getByLabelText("Next in batch (↓)"));
+    expect(onSelect).toHaveBeenCalledWith(a1);
+
+    // ArrowDown keyboard shortcut also steps inside batch
+    onSelect.mockClear();
+    fireEvent.keyDown(window, { key: "ArrowDown" });
+    expect(onSelect).toHaveBeenCalledWith(a1);
+
+    // Overflow menu exposes "Delete batch (3)" with 2-step confirm
+    fireEvent.click(screen.getByLabelText("More actions"));
+    fireEvent.click(screen.getByText("Delete batch (3)"));
+    expect(onDeleteBatch).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByText("Confirm delete 3?"));
+    await waitFor(() => expect(onDeleteBatch).toHaveBeenCalledWith([a0, a1, a2]));
+
+    // Selecting standalone image hides BatchRail
+    rerender(
+      <ThemeProvider>
+        <I18nProvider initialLocale="en">
+          <CanvasStage
+            baseUrl=""
+            items={rawItems}
+            selected={singleB}
+            isGenerating={false}
+            onSelect={onSelect}
+            onRefresh={vi.fn()}
+            onZoom={vi.fn()}
+            onCopy={vi.fn()}
+            onSaveAs={vi.fn()}
+            onDelete={vi.fn().mockResolvedValue(undefined)}
+            onDeleteBatch={onDeleteBatch}
+            onReuseParams={vi.fn()}
+            onCopyText={vi.fn()}
+          />
+        </I18nProvider>
+      </ThemeProvider>,
+    );
+    expect(screen.queryByTestId("batch-rail")).toBeNull();
+
+    // Lightbox left/right navigates inside batch first, then crosses to adjacent single/batch
+    const lbSelect = vi.fn();
+    const lbRender = wrap(
+      <Lightbox
+        open={true}
+        baseUrl=""
+        items={rawItems}
+        current={a1}
+        onSelect={lbSelect}
+        onClose={vi.fn()}
+        onCopy={vi.fn()}
+        onSaveAs={vi.fn()}
+        onDelete={vi.fn().mockResolvedValue(undefined)}
+        onReuseParams={vi.fn()}
+        onCopyText={vi.fn()}
+      />,
+      "en",
+    );
+    expect(screen.getByText("Batch 2/3 · 2 / 6")).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "ArrowRight" });
+    expect(lbSelect).toHaveBeenLastCalledWith(a2);
+
+    // At end of batch A (a2), ArrowRight crosses into singleB
+    lbRender.rerender(
+      <ThemeProvider>
+        <I18nProvider initialLocale="en">
+          <Lightbox
+            open={true}
+            baseUrl=""
+            items={rawItems}
+            current={a2}
+            onSelect={lbSelect}
+            onClose={vi.fn()}
+            onCopy={vi.fn()}
+            onSaveAs={vi.fn()}
+            onDelete={vi.fn().mockResolvedValue(undefined)}
+            onReuseParams={vi.fn()}
+            onCopyText={vi.fn()}
+          />
+        </I18nProvider>
+      </ThemeProvider>,
+    );
+    fireEvent.keyDown(window, { key: "ArrowRight" });
+    expect(lbSelect).toHaveBeenLastCalledWith(singleB);
+
+    // ComposerPanel renders batch count & batch size controls with total image badge
+    const onBatchCount = vi.fn();
+    const onBatchSize = vi.fn();
+    wrap(
+      <ComposerPanel
+        recipe={CUSTOM_RECIPE}
+        params={{ ...CUSTOM_RECIPE.default_params }}
+        onChangeParams={vi.fn()}
+        isLoaded={true}
+        isLoadingRecipe={false}
+        isGenerating={false}
+        isCancelling={false}
+        canGenerate={true}
+        batchCount={2}
+        batchSize={3}
+        onChangeBatchCount={onBatchCount}
+        onChangeBatchSize={onBatchSize}
+        progress={null}
+        activeStage={null}
+        elapsedSec={0}
+        onGenerate={vi.fn()}
+        onCancel={vi.fn()}
+        onOpenRecipeConfig={vi.fn()}
+      />,
+      "en",
+    );
+    expect(screen.getByLabelText("Batches")).toHaveValue(2);
+    expect(screen.getByLabelText("Batch size")).toHaveValue(3);
+    expect(screen.getByText("Generate (6)")).toBeInTheDocument();
+    expect(screen.getByText(/6 images · random seed per image/i)).toBeInTheDocument();
   });
 });

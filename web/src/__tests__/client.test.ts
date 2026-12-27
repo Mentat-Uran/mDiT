@@ -153,17 +153,23 @@ describe("web/src/client WebSocket transport, heartbeat, and streaming", () => {
     const scan = await scanPromise;
     expect(scan.categories.vae).toEqual(["vae/a.safetensors"]);
 
-    // Generate stream: accepted -> progress -> result
+    // Generate stream: accepted -> progress -> batch_completed -> result (with batch params)
     const accepted: string[] = [];
     const stages: string[] = [];
+    const completedBatches: string[] = [];
     const genPromise = client.generateStream(
-      { recipe: "krea2/t2i", params: { prompt: "test" } },
+      { recipe: "krea2/t2i", params: { prompt: "test" }, batch_count: 2, batch_size: 3 },
       {
         onAccepted: (id) => accepted.push(id),
         onProgress: (ev) => stages.push(ev.stage),
+        onBatchCompleted: (ev) => {
+          if (ev.first_filename) completedBatches.push(ev.first_filename);
+        },
       },
     );
     const genReq = ws.sent.find((m) => m.type === "generate")!;
+    expect(genReq.batch_count).toBe(2);
+    expect(genReq.batch_size).toBe(3);
     ws.receive({
       type: "generate_event",
       id: genReq.id,
@@ -174,7 +180,31 @@ describe("web/src/client WebSocket transport, heartbeat, and streaming", () => {
       type: "generate_event",
       id: genReq.id,
       event: "progress",
-      data: { stage: "denoise", step: 2, total_steps: 8, step_ms: 420, progress: 0.25 },
+      data: {
+        stage: "denoise",
+        step: 2,
+        total_steps: 8,
+        step_ms: 420,
+        progress: 0.25,
+        batch_index: 0,
+        batch_count: 2,
+        image_index: 1,
+        batch_size: 3,
+      },
+    });
+    ws.receive({
+      type: "generate_event",
+      id: genReq.id,
+      event: "batch_completed",
+      data: {
+        request_id: "req123",
+        batch_index: 0,
+        batch_count: 2,
+        batch_size: 3,
+        batch_id: "req123_b0",
+        filenames: ["b0_0.png", "b0_1.png", "b0_2.png"],
+        first_filename: "b0_0.png",
+      },
     });
     ws.receive({
       type: "generate_event",
@@ -191,13 +221,28 @@ describe("web/src/client WebSocket transport, heartbeat, and streaming", () => {
         timings: { total_ms: 2000 },
         filename: "out.png",
         url: "/v1/outputs/out.png",
+        total_images: 6,
       },
     });
     const out = await genPromise;
     expect(out.cancelled).toBe(false);
     expect(accepted).toEqual(["req123"]);
     expect(stages).toEqual(["denoise"]);
+    expect(completedBatches).toEqual(["b0_0.png"]);
     expect(out.result?.filename).toBe("out.png");
+    expect(out.result?.total_images).toBe(6);
+
+    // deleteOutputsBatch sends delete_batch RPC
+    const delPromise = client.deleteOutputsBatch(["a.png", "b.png"]);
+    const delReq = ws.sent.find((m) => m.type === "delete_batch")!;
+    expect(delReq.filenames).toEqual(["a.png", "b.png"]);
+    ws.receive({
+      type: "response",
+      id: delReq.id,
+      ok: true,
+      data: { deleted_count: 2, filenames: ["a.png", "b.png"] },
+    });
+    expect(await delPromise).toEqual({ deleted_count: 2, filenames: ["a.png", "b.png"] });
 
     // Backend generation error propagates full message via MditApiError
     const errPromise = client.generateStream({ recipe: "krea2/t2i", params: { prompt: "oom" } });

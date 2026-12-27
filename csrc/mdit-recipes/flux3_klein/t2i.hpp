@@ -3,6 +3,7 @@
 #include "cuda/runtime.hpp"
 #include "models/flux2_vae.hpp"
 #include "models/flux3_dit.hpp"
+#include "models/prompt_cache.hpp"
 #include "models/qwen3vl.hpp"
 #include "types.hpp"
 
@@ -36,6 +37,7 @@ struct T2IRequest {
   int steps = 16;
   float alpha = 16.0F; // timestep shift alpha (mu = ln(alpha); default 16.0, reference 6.93)
   std::uint64_t seed = 42ULL;
+  std::vector<std::uint64_t> seeds;
 
   int vae_tile_size = 128;
   int vae_tile_overlap = 16;
@@ -49,10 +51,15 @@ struct ProgressEvent {
   double step_ms = 0.0;
   double elapsed_ms = 0.0;
   double progress = 0.0; // [0.0, 1.0]
+  int image_index = 0;
+  int batch_size = 1;
 };
 
 using ProgressCallback = std::function<void(const ProgressEvent &)>;
 using CancelCheck = std::function<bool()>;
+using ImageCallback =
+    std::function<void(int image_index, std::uint64_t seed, int width,
+                       int height, std::vector<std::uint8_t> &&rgb_u8)>;
 
 struct T2ITimings {
   double load_text_ms = 0.0;
@@ -86,7 +93,8 @@ public:
 
   T2IResult generate(const T2IRequest &req,
                      const ProgressCallback &on_progress = nullptr,
-                     const CancelCheck &is_cancelled = nullptr);
+                     const CancelCheck &is_cancelled = nullptr,
+                     const ImageCallback &on_image = nullptr);
 
   const T2IRecipeConfig &config() const { return cfg_; }
   double startup_load_ms() const { return startup_load_ms_; }
@@ -100,6 +108,7 @@ private:
   std::unique_ptr<models::Qwen3VLEncoder> qwen_;
   std::unique_ptr<models::Flux3DiT> dit_;
   std::unique_ptr<models::Flux2VAE> vae_;
+  models::HostPromptCache prompt_cache_;
   double startup_load_ms_ = 0.0;
 };
 

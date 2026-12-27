@@ -25,6 +25,10 @@ export interface ComposerPanelProps {
   isGenerating: boolean;
   isCancelling: boolean;
   canGenerate: boolean;
+  batchCount?: number;
+  batchSize?: number;
+  onChangeBatchCount?: (next: number) => void;
+  onChangeBatchSize?: (next: number) => void;
   progress: GenerateProgressEvent | null;
   activeStage: string | null;
   elapsedSec: number;
@@ -52,6 +56,10 @@ export function ComposerPanel({
   isGenerating,
   isCancelling,
   canGenerate,
+  batchCount = 1,
+  batchSize = 1,
+  onChangeBatchCount,
+  onChangeBatchSize,
   progress,
   activeStage,
   elapsedSec,
@@ -186,6 +194,10 @@ export function ComposerPanel({
         isCancelling={isCancelling}
         canGenerate={canGenerate}
         hasRequiredFilled={hasRequiredFilled}
+        batchCount={batchCount}
+        batchSize={batchSize}
+        onChangeBatchCount={onChangeBatchCount}
+        onChangeBatchSize={onChangeBatchSize}
         progress={progress}
         activeStage={activeStage}
         elapsedSec={elapsedSec}

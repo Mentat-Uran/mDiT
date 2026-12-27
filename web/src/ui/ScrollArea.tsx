@@ -87,6 +87,10 @@ export function useOverlayScrollbar({
     hasX: false,
     thumbH: 0,
     thumbW: 0,
+    appliedThumbH: -1,
+    appliedThumbY: -1,
+    appliedThumbW: -1,
+    appliedThumbX: -1,
     maxScrollY: 0,
     maxScrollX: 0,
   });
@@ -146,6 +150,8 @@ export function useOverlayScrollbar({
     }
 
     let thumbH = 0;
+    let appliedThumbH = -1;
+    let appliedThumbY = -1;
     if (nextHasY) {
       const trackH =
         trackYRef.current?.clientHeight ||
@@ -161,13 +167,21 @@ export function useOverlayScrollbar({
             ? Math.max(0, Math.min(maxThumbY, (vp.scrollTop / maxScrollY) * maxThumbY))
             : 0;
         if (thumbYRef.current) {
-          thumbYRef.current.style.height = `${thumbH}px`;
-          thumbYRef.current.style.transform = `translate3d(0, ${thumbY}px, 0)`;
+          if (metricsRef.current.appliedThumbH !== thumbH) {
+            thumbYRef.current.style.height = `${thumbH}px`;
+          }
+          if (metricsRef.current.appliedThumbY !== thumbY) {
+            thumbYRef.current.style.transform = `translate3d(0, ${thumbY}px, 0)`;
+          }
+          appliedThumbH = thumbH;
+          appliedThumbY = thumbY;
         }
       }
     }
 
     let thumbW = 0;
+    let appliedThumbW = -1;
+    let appliedThumbX = -1;
     if (nextHasX) {
       const trackW =
         trackXRef.current?.clientWidth ||
@@ -183,8 +197,14 @@ export function useOverlayScrollbar({
             ? Math.max(0, Math.min(maxThumbX, (vp.scrollLeft / maxScrollX) * maxThumbX))
             : 0;
         if (thumbXRef.current) {
-          thumbXRef.current.style.width = `${thumbW}px`;
-          thumbXRef.current.style.transform = `translate3d(${thumbX}px, 0, 0)`;
+          if (metricsRef.current.appliedThumbW !== thumbW) {
+            thumbXRef.current.style.width = `${thumbW}px`;
+          }
+          if (metricsRef.current.appliedThumbX !== thumbX) {
+            thumbXRef.current.style.transform = `translate3d(${thumbX}px, 0, 0)`;
+          }
+          appliedThumbW = thumbW;
+          appliedThumbX = thumbX;
         }
       }
     }
@@ -194,6 +214,10 @@ export function useOverlayScrollbar({
       hasX: nextHasX,
       thumbH,
       thumbW,
+      appliedThumbH,
+      appliedThumbY,
+      appliedThumbW,
+      appliedThumbX,
       maxScrollY,
       maxScrollX,
     };

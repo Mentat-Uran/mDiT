@@ -116,6 +116,14 @@ export function IconMore(p: IconProps) {
   );
 }
 
+export function IconChevronUp(p: IconProps) {
+  return (
+    <BaseIcon {...p}>
+      <path d="M18 15l-6-6-6 6" />
+    </BaseIcon>
+  );
+}
+
 export function IconChevronDown(p: IconProps) {
   return (
     <BaseIcon {...p}>

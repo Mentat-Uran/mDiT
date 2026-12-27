@@ -14,6 +14,9 @@ export interface UseGenerationOptions {
   selectedRecipe: RecipeEntry | null;
   isSelectedLoaded: boolean;
   currentParams: Record<string, unknown>;
+  batchCount: number;
+  batchSize: number;
+  onBatchCompleted?: (firstFilename?: string) => void;
   onGenerated: (filename?: string) => Promise<void>;
   pushToast: PushToast;
 }
@@ -24,6 +27,9 @@ export function useGeneration({
   selectedRecipe,
   isSelectedLoaded,
   currentParams,
+  batchCount,
+  batchSize,
+  onBatchCompleted,
   onGenerated,
   pushToast,
 }: UseGenerationOptions) {
@@ -86,8 +92,16 @@ export function useGeneration({
     setProgress(null);
 
     try {
+      const safeBatchCount = Math.max(1, Math.min(64, Math.round(batchCount || 1)));
+      const safeBatchSize = Math.max(1, Math.min(16, Math.round(batchSize || 1)));
+      let focusedFirstBatch = false;
       const { result, cancelled } = await client.generateStream(
-        { recipe: selectedRecipe.id, params: currentParams },
+        {
+          recipe: selectedRecipe.id,
+          params: currentParams,
+          batch_count: safeBatchCount,
+          batch_size: safeBatchSize,
+        },
         {
           onAccepted: (reqId) => setActiveRequestId(reqId),
           onQueued: () => setActiveStage("queued"),
@@ -96,6 +110,12 @@ export function useGeneration({
             setActiveStage(ev.stage);
             setProgress(ev);
           },
+          onBatchCompleted: (ev) => {
+            if (ev.batch_index === 0 && ev.first_filename) {
+              focusedFirstBatch = true;
+              onBatchCompleted?.(ev.first_filename);
+            }
+          },
           onCancelled: () => pushToast("info", messages.toasts.generationCancelled),
         },
         controller.signal,
@@ -103,16 +123,28 @@ export function useGeneration({
 
       if (result && !cancelled) {
         setLastTimings(result.timings);
-        await onGenerated(result.filename);
+        await onGenerated(focusedFirstBatch ? undefined : result.filename);
+        const totalImages = result.total_images ?? 1;
         const totalSec = ((result.timings.total_ms ?? 0) / 1000).toFixed(2);
-        pushToast(
-          "success",
-          fmt(messages.toasts.generationDone, {
-            width: result.width,
-            height: result.height,
-            sec: totalSec,
-          }),
-        );
+        if (totalImages > 1) {
+          pushToast(
+            "success",
+            fmt(messages.toasts.generationDoneBatch, {
+              count: totalImages,
+              width: result.width,
+              height: result.height,
+            }),
+          );
+        } else {
+          pushToast(
+            "success",
+            fmt(messages.toasts.generationDone, {
+              width: result.width,
+              height: result.height,
+              sec: totalSec,
+            }),
+          );
+        }
       }
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") {

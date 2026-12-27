@@ -228,6 +228,7 @@ async fn cmd_generate(
             &GenerateContext {
                 output_dir: None,
                 allow_local_image_paths: true,
+                batch_seeds: Vec::new(),
             },
             cancel,
             emit,
@@ -276,8 +277,12 @@ async fn cmd_generate(
         "webp" => "webp",
         _ => "png",
     };
+    let first_img = out
+        .images
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("Recipe produced no output image"))?;
     let (img_bytes, _) = server::encode_image_bytes(
-        &out.rgb_u8,
+        &first_img.rgb_u8,
         out.width as u32,
         out.height as u32,
         fmt,
@@ -310,7 +315,7 @@ async fn cmd_generate(
             img_bytes.len() as f64 / 1e6,
             out.width,
             out.height,
-            out.seed,
+            first_img.seed,
             vae_enc_ms,
             tm["load_text_ms"].as_f64().unwrap_or(0.0) / 1e3,
             tm["encode_text_ms"].as_f64().unwrap_or(0.0),
@@ -337,7 +342,7 @@ async fn cmd_generate(
             img_bytes.len() as f64 / 1e6,
             out.width,
             out.height,
-            out.seed,
+            first_img.seed,
             tm["load_text_ms"].as_f64().unwrap_or(0.0) / 1e3,
             tm["encode_text_ms"].as_f64().unwrap_or(0.0),
             tm["load_dit_ms"].as_f64().unwrap_or(0.0) / 1e3,

@@ -27,12 +27,14 @@ struct NvtxScope {
 
 void emit_progress(const ProgressCallback &cb, const std::string &stage,
                    int step, int total_steps, double step_ms,
-                   Clock::time_point t_start, double progress) {
+                   Clock::time_point t_start, double progress,
+                   int image_index = 0, int batch_size = 1) {
   if (!cb) {
     return;
   }
   cb(ProgressEvent{stage, step, total_steps, step_ms,
-                   elapsed_ms(t_start, Clock::now()), progress});
+                   elapsed_ms(t_start, Clock::now()), progress, image_index,
+                   batch_size});
 }
 
 void check_cancel(gpu::Stream &stream, const CancelCheck &is_cancelled,
@@ -193,10 +195,15 @@ T2IRecipe::T2IRecipe(DeviceId dev, T2IRecipeConfig config)
 
 T2IResult T2IRecipe::generate(const T2IRequest &req,
                               const ProgressCallback &on_progress,
-                              const CancelCheck &is_cancelled) {
+                              const CancelCheck &is_cancelled,
+                              const ImageCallback &on_image) {
   NvtxScope total_nvtx("mdit::moss_image::T2IRecipe::generate");
   const auto t_total0 = Clock::now();
   check_cancel(stream_, is_cancelled, "before start");
+
+  const std::vector<std::uint64_t> active_seeds =
+      req.seeds.empty() ? std::vector<std::uint64_t>{req.seed} : req.seeds;
+  const int batch_size = static_cast<int>(active_seeds.size());
 
   if (req.width <= 0 || req.height <= 0 || (req.width % 16) != 0 ||
       (req.height % 16) != 0) {
@@ -229,37 +236,60 @@ T2IResult T2IRecipe::generate(const T2IRequest &req,
   // ==========================================================================
   // Stage 1: Qwen3.5-9B text encoding (positive + negative when CFG enabled)
   // ==========================================================================
-  emit_progress(on_progress, "text_encode", 0, req.steps, 0.0, t_total0, 0.02);
+  emit_progress(on_progress, "text_encode", 0, req.steps, 0.0, t_total0, 0.02, 0,
+                batch_size);
   gpu::DeviceBuffer<__nv_bfloat16> qwen_pos;
   gpu::DeviceBuffer<__nv_bfloat16> qwen_neg;
   {
     NvtxScope nvtx("stage1_qwen35");
-    std::unique_ptr<models::Qwen35Encoder> local_qwen;
-    models::Qwen35Encoder *qwen_ptr = qwen_.get();
-    if (qwen_ptr == nullptr) {
-      const auto t0 = Clock::now();
-      local_qwen = std::make_unique<models::Qwen35Encoder>(dev_, stream_.get(),
-                                                           cfg_.qwen35_path);
-      timings.load_text_ms = elapsed_ms(t0, Clock::now());
-      qwen_ptr = local_qwen.get();
+    const auto t_cache0 = Clock::now();
+    const models::PromptCacheKey pos_key{req.pos_token_ids, 0, 0};
+    const models::PromptCacheKey neg_key{req.neg_token_ids, 0, 0};
+    const bool pos_hit =
+        prompt_cache_.try_fetch(pos_key, dev_, stream_.get(), qwen_pos);
+    const bool neg_hit =
+        !use_cfg ||
+        prompt_cache_.try_fetch(neg_key, dev_, stream_.get(), qwen_neg);
+    if (!pos_hit || !neg_hit) {
+      std::unique_ptr<models::Qwen35Encoder> local_qwen;
+      models::Qwen35Encoder *qwen_ptr = qwen_.get();
+      if (qwen_ptr == nullptr) {
+        const auto t0 = Clock::now();
+        local_qwen = std::make_unique<models::Qwen35Encoder>(
+            dev_, stream_.get(), cfg_.qwen35_path);
+        timings.load_text_ms = elapsed_ms(t0, Clock::now());
+        qwen_ptr = local_qwen.get();
+      }
+      check_cancel(stream_, is_cancelled, "after Qwen3.5 load");
+      const auto t_enc0 = Clock::now();
+      if (!pos_hit) {
+        qwen_pos =
+            qwen_ptr->encode(blas_.get(), stream_.get(), req.pos_token_ids);
+        prompt_cache_.store(pos_key, stream_.get(), qwen_pos);
+      }
+      if (!neg_hit) {
+        check_cancel(stream_, is_cancelled, "before negative text encode");
+        qwen_neg =
+            qwen_ptr->encode(blas_.get(), stream_.get(), req.neg_token_ids);
+        prompt_cache_.store(neg_key, stream_.get(), qwen_neg);
+      }
+      timings.encode_text_ms = elapsed_ms(t_enc0, Clock::now());
+    } else {
+      timings.encode_text_ms = elapsed_ms(t_cache0, Clock::now());
     }
-    check_cancel(stream_, is_cancelled, "after Qwen3.5 load");
-    const auto t_enc0 = Clock::now();
-    qwen_pos = qwen_ptr->encode(blas_.get(), stream_.get(), req.pos_token_ids);
-    if (use_cfg) {
-      qwen_neg =
-          qwen_ptr->encode(blas_.get(), stream_.get(), req.neg_token_ids);
-    }
-    timings.encode_text_ms = elapsed_ms(t_enc0, Clock::now());
   }
   check_cancel(stream_, is_cancelled, "after text encode");
   emit_progress(on_progress, "prepare_cond", 0, req.steps,
-                timings.encode_text_ms, t_total0, 0.08);
+                timings.encode_text_ms, t_total0, 0.08, 0, batch_size);
 
   // ==========================================================================
   // Stage 2: MOSS-Image DiT conditioning + ER-SDE / Euler CFG+SLG denoising
   // ==========================================================================
   gpu::DeviceBuffer<float> latent(dev_, latent_elems);
+  std::vector<std::vector<float>> finished_latents;
+  if (batch_size > 1) {
+    finished_latents.resize(static_cast<std::size_t>(batch_size));
+  }
   {
     NvtxScope nvtx("stage2_moss_dit");
     std::unique_ptr<models::MossImageDiT> local_dit;
@@ -304,9 +334,6 @@ T2IResult T2IRecipe::generate(const T2IRequest &req,
 
     gpu::DeviceBuffer<float> d_timestep(dev_, 1);
     gpu::PinnedBuffer<float> h_timestep(1);
-
-    gpu::fill_seeded_normal(stream_.get(), latent.data(), latent_elems,
-                                req.seed);
     stream_.synchronize();
     timings.prepare_cond_ms = elapsed_ms(t_prep0, Clock::now());
 
@@ -336,7 +363,7 @@ T2IResult T2IRecipe::generate(const T2IRequest &req,
         percent_to_sigma_discrete_flow(req.shift, req.slg_end_percent);
 
     const bool has_kernel_timeout = gpu::device_has_kernel_timeout(dev_);
-    bool use_graph = req.use_cuda_graph && (req.steps >= 2);
+    bool use_graph = req.use_cuda_graph && (req.steps >= 2 || batch_size >= 2);
 
     CapturedGraph cond_graph;
     CapturedGraph uncond_norm_graph;
@@ -358,148 +385,167 @@ T2IResult T2IRecipe::generate(const T2IRequest &req,
                                 v_uncond.data(), /*skip_layer=*/slg_layer);
     };
 
+    const int total_denoise_steps = batch_size * req.steps;
     const auto t_den0 = Clock::now();
-    for (int s = 0; s < req.steps; ++s) {
-      check_cancel(stream_, is_cancelled, "during denoise");
-      const auto ts0 = Clock::now();
-
-      const float sigma = sigmas[static_cast<std::size_t>(s)];
-      const float sigma_next = sigmas[static_cast<std::size_t>(s + 1)];
-      h_timestep.data()[0] = sigma * 1000.0F;
-      gpu::check_cuda(cudaMemcpyAsync(d_timestep.data(), h_timestep.data(),
-                                      sizeof(float), cudaMemcpyHostToDevice,
-                                      stream_.get()),
-                      "Upload MOSS timestep");
-
-      const bool use_slg = use_cfg && (slg_layer >= 0) &&
-                           (static_cast<double>(sigma) <= sigma_slg_start) &&
-                           (static_cast<double>(sigma) >= sigma_slg_end);
-
-      if (s == 0 || !use_graph) {
-        run_cond();
-        if (use_cfg) {
-          if (use_slg) {
-            run_uncond_slg();
-          } else {
-            run_uncond_norm();
-          }
-        }
-      } else {
-        timings.graph_capture_ms +=
-            cond_graph.capture_and_launch(stream_.get(), run_cond);
-        if (use_cfg) {
-          if (use_slg) {
-            timings.graph_capture_ms +=
-                uncond_slg_graph.capture_and_launch(stream_.get(), run_uncond_slg);
-          } else {
-            timings.graph_capture_ms += uncond_norm_graph.capture_and_launch(
-                stream_.get(), run_uncond_norm);
-          }
-        }
-      }
-
-      if (req.sampler == SamplerType::EULER) {
-        const float dt = sigma_next - sigma;
-        if (use_cfg) {
-          gpu::flow_euler_cfg_step(stream_.get(), latent.data(),
-                                       v_cond.data(), v_uncond.data(),
-                                       latent_elems, req.cfg_scale, dt);
-        } else {
-          gpu::flow_euler_step(stream_.get(), latent.data(), v_cond.data(),
-                                   latent_elems, dt);
-        }
-      } else {
-        // VP ER-SDE-Solver-3 (max_stage = 3, s_noise = 1.0)
-        const bool is_final = (sigma_next <= 0.0F);
-        const int stage_used = std::min(3, s + 1);
-        float c_x = 0.0F, c_d0 = 0.0F, c_d1 = 0.0F, inv_dl1 = 0.0F;
-        float c_d2 = 0.0F, inv_dl2_half = 0.0F, c_noise = 0.0F;
-
-        if (!is_final) {
-          const double lam_s = er_lambdas[static_cast<std::size_t>(s)];
-          const double lam_t = er_lambdas[static_cast<std::size_t>(s + 1)];
-          const double alpha_s = 1.0 - static_cast<double>(sigma);
-          const double alpha_t = 1.0 - static_cast<double>(sigma_next);
-          const double r_alpha = alpha_t / alpha_s;
-          const double ns_s = er_sde_noise_scaler(lam_s);
-          const double ns_t = er_sde_noise_scaler(lam_t);
-          const double r = ns_t / ns_s;
-
-          c_x = static_cast<float>(r_alpha * r);
-          c_d0 = static_cast<float>(alpha_t * (1.0 - r));
-
-          if (stage_used >= 2) {
-            constexpr int N_INT = 200;
-            const double dt = lam_t - lam_s;
-            const double step_sz = -dt / static_cast<double>(N_INT);
-            double sum_inv = 0.0;
-            double sum_u = 0.0;
-            for (int k = 0; k < N_INT; ++k) {
-              const double pos = lam_t + static_cast<double>(k) * step_sz;
-              const double inv_sc = 1.0 / er_sde_noise_scaler(pos);
-              sum_inv += inv_sc;
-              sum_u += (pos - lam_s) * inv_sc;
-            }
-            const double s_int = sum_inv * step_sz;
-            inv_dl1 = static_cast<float>(
-                1.0 / (lam_s - er_lambdas[static_cast<std::size_t>(s - 1)]));
-            c_d1 = static_cast<float>(alpha_t * (dt + s_int * ns_t));
-
-            if (stage_used >= 3) {
-              const double s_u = sum_u * step_sz;
-              inv_dl2_half = static_cast<float>(
-                  2.0 / (lam_s - er_lambdas[static_cast<std::size_t>(s - 2)]));
-              c_d2 = static_cast<float>(alpha_t *
-                                        (0.5 * dt * dt + s_u * ns_t));
-            }
-          }
-
-          const double var = lam_t * lam_t - lam_s * lam_s * r * r;
-          if (var > 0.0) {
-            c_noise = static_cast<float>(alpha_t * std::sqrt(var));
-            const std::uint64_t step_seed =
-                req.seed ^ (0x9E3779B97F4A7C15ULL *
-                            static_cast<std::uint64_t>(s + 1));
-            gpu::fill_seeded_normal(stream_.get(), step_noise.data(),
-                                        latent_elems, step_seed);
-          }
-        }
-
-        gpu::er_sde_cfg_step(
-            stream_.get(), latent.data(), v_cond.data(),
-            use_cfg ? v_uncond.data() : nullptr, old_denoised.data(),
-            old_denoised_d.data(),
-            (c_noise != 0.0F) ? step_noise.data() : nullptr, latent_elems,
-            sigma, req.cfg_scale, is_final, stage_used, c_x, c_d0, c_d1,
-            inv_dl1, c_d2, inv_dl2_half, c_noise);
-      }
-
+    for (int bi = 0; bi < batch_size; ++bi) {
+      check_cancel(stream_, is_cancelled, "before batch item denoise");
+      const std::uint64_t cur_seed =
+          active_seeds[static_cast<std::size_t>(bi)];
+      gpu::fill_seeded_normal(stream_.get(), latent.data(), latent_elems,
+                              cur_seed);
       stream_.synchronize();
-      const double step_ms = elapsed_ms(ts0, Clock::now());
-      if (s == 0 && use_graph && has_kernel_timeout) {
-        // Each captured graph executes one DiT forward pass (cond or uncond).
-        const double single_graph_ms = use_cfg ? (step_ms * 0.5) : step_ms;
-        if (single_graph_ms >= gpu::KERNEL_TIMEOUT_CUDA_GRAPH_MAX_MS) {
-          use_graph = false;
+
+      for (int s = 0; s < req.steps; ++s) {
+        check_cancel(stream_, is_cancelled, "during denoise");
+        const auto ts0 = Clock::now();
+
+        const float sigma = sigmas[static_cast<std::size_t>(s)];
+        const float sigma_next = sigmas[static_cast<std::size_t>(s + 1)];
+        h_timestep.data()[0] = sigma * 1000.0F;
+        gpu::check_cuda(cudaMemcpyAsync(d_timestep.data(), h_timestep.data(),
+                                        sizeof(float), cudaMemcpyHostToDevice,
+                                        stream_.get()),
+                        "Upload MOSS timestep");
+
+        const bool use_slg = use_cfg && (slg_layer >= 0) &&
+                             (static_cast<double>(sigma) <= sigma_slg_start) &&
+                             (static_cast<double>(sigma) >= sigma_slg_end);
+
+        const bool warmup_step = (bi == 0 && s == 0);
+        if (warmup_step || !use_graph) {
+          run_cond();
+          if (use_cfg) {
+            if (use_slg) {
+              run_uncond_slg();
+            } else {
+              run_uncond_norm();
+            }
+          }
+        } else {
+          timings.graph_capture_ms +=
+              cond_graph.capture_and_launch(stream_.get(), run_cond);
+          if (use_cfg) {
+            if (use_slg) {
+              timings.graph_capture_ms += uncond_slg_graph.capture_and_launch(
+                  stream_.get(), run_uncond_slg);
+            } else {
+              timings.graph_capture_ms += uncond_norm_graph.capture_and_launch(
+                  stream_.get(), run_uncond_norm);
+            }
+          }
         }
+
+        if (req.sampler == SamplerType::EULER) {
+          const float dt = sigma_next - sigma;
+          if (use_cfg) {
+            gpu::flow_euler_cfg_step(stream_.get(), latent.data(),
+                                         v_cond.data(), v_uncond.data(),
+                                         latent_elems, req.cfg_scale, dt);
+          } else {
+            gpu::flow_euler_step(stream_.get(), latent.data(), v_cond.data(),
+                                     latent_elems, dt);
+          }
+        } else {
+          // VP ER-SDE-Solver-3 (max_stage = 3, s_noise = 1.0)
+          const bool is_final = (sigma_next <= 0.0F);
+          const int stage_used = std::min(3, s + 1);
+          float c_x = 0.0F, c_d0 = 0.0F, c_d1 = 0.0F, inv_dl1 = 0.0F;
+          float c_d2 = 0.0F, inv_dl2_half = 0.0F, c_noise = 0.0F;
+
+          if (!is_final) {
+            const double lam_s = er_lambdas[static_cast<std::size_t>(s)];
+            const double lam_t = er_lambdas[static_cast<std::size_t>(s + 1)];
+            const double alpha_s = 1.0 - static_cast<double>(sigma);
+            const double alpha_t = 1.0 - static_cast<double>(sigma_next);
+            const double r_alpha = alpha_t / alpha_s;
+            const double ns_s = er_sde_noise_scaler(lam_s);
+            const double ns_t = er_sde_noise_scaler(lam_t);
+            const double r = ns_t / ns_s;
+
+            c_x = static_cast<float>(r_alpha * r);
+            c_d0 = static_cast<float>(alpha_t * (1.0 - r));
+
+            if (stage_used >= 2) {
+              constexpr int N_INT = 200;
+              const double dt = lam_t - lam_s;
+              const double step_sz = -dt / static_cast<double>(N_INT);
+              double sum_inv = 0.0;
+              double sum_u = 0.0;
+              for (int k = 0; k < N_INT; ++k) {
+                const double pos = lam_t + static_cast<double>(k) * step_sz;
+                const double inv_sc = 1.0 / er_sde_noise_scaler(pos);
+                sum_inv += inv_sc;
+                sum_u += (pos - lam_s) * inv_sc;
+              }
+              const double s_int = sum_inv * step_sz;
+              inv_dl1 = static_cast<float>(
+                  1.0 / (lam_s - er_lambdas[static_cast<std::size_t>(s - 1)]));
+              c_d1 = static_cast<float>(alpha_t * (dt + s_int * ns_t));
+
+              if (stage_used >= 3) {
+                const double s_u = sum_u * step_sz;
+                inv_dl2_half = static_cast<float>(
+                    2.0 / (lam_s - er_lambdas[static_cast<std::size_t>(s - 2)]));
+                c_d2 = static_cast<float>(alpha_t *
+                                          (0.5 * dt * dt + s_u * ns_t));
+              }
+            }
+
+            const double var = lam_t * lam_t - lam_s * lam_s * r * r;
+            if (var > 0.0) {
+              c_noise = static_cast<float>(alpha_t * std::sqrt(var));
+              const std::uint64_t step_seed =
+                  cur_seed ^ (0x9E3779B97F4A7C15ULL *
+                              static_cast<std::uint64_t>(s + 1));
+              gpu::fill_seeded_normal(stream_.get(), step_noise.data(),
+                                          latent_elems, step_seed);
+            }
+          }
+
+          gpu::er_sde_cfg_step(
+              stream_.get(), latent.data(), v_cond.data(),
+              use_cfg ? v_uncond.data() : nullptr, old_denoised.data(),
+              old_denoised_d.data(),
+              (c_noise != 0.0F) ? step_noise.data() : nullptr, latent_elems,
+              sigma, req.cfg_scale, is_final, stage_used, c_x, c_d0, c_d1,
+              inv_dl1, c_d2, inv_dl2_half, c_noise);
+        }
+
+        stream_.synchronize();
+        const double step_ms = elapsed_ms(ts0, Clock::now());
+        if (warmup_step && use_graph && has_kernel_timeout) {
+          const double single_graph_ms = use_cfg ? (step_ms * 0.5) : step_ms;
+          if (single_graph_ms >= gpu::KERNEL_TIMEOUT_CUDA_GRAPH_MAX_MS) {
+            use_graph = false;
+          }
+        }
+        const int done_steps = bi * req.steps + s + 1;
+        const double prog =
+            0.10 + 0.80 * (static_cast<double>(done_steps) /
+                           static_cast<double>(total_denoise_steps));
+        emit_progress(on_progress, "denoise", s + 1, req.steps, step_ms,
+                      t_total0, prog, bi, batch_size);
       }
-      const double prog =
-          0.10 +
-          0.80 * (static_cast<double>(s + 1) / static_cast<double>(req.steps));
-      emit_progress(on_progress, "denoise", s + 1, req.steps, step_ms, t_total0,
-                    prog);
+
+      if (batch_size > 1) {
+        auto &dst = finished_latents[static_cast<std::size_t>(bi)];
+        dst.resize(latent_elems);
+        gpu::check_cuda(
+            cudaMemcpyAsync(dst.data(), latent.data(), latent.bytes(),
+                            cudaMemcpyDeviceToHost, stream_.get()),
+            "Copy finished MOSS latent to host");
+        stream_.synchronize();
+      }
     }
     timings.denoise_ms = elapsed_ms(t_den0, Clock::now());
   }
 
   check_cancel(stream_, is_cancelled, "after denoise");
-  emit_progress(on_progress, "vae_decode", req.steps, req.steps, 0.0, t_total0,
-                0.92);
 
   // ==========================================================================
   // Stage 3: FLUX.2 VAE tiled decode -> [H, W, 3] RGB8
   // ==========================================================================
-  std::vector<std::uint8_t> rgb;
+  std::vector<std::uint8_t> first_rgb;
   {
     NvtxScope nvtx("stage3_flux2_vae");
     std::unique_ptr<models::Flux2VAE> local_vae;
@@ -513,20 +559,43 @@ T2IResult T2IRecipe::generate(const T2IRequest &req,
     }
     check_cancel(stream_, is_cancelled, "after Flux2VAE load");
     const auto t_dec0 = Clock::now();
-    rgb = vae_ptr->decode_tiled_to_rgb_u8(
-        blas_.get(), stream_.get(), latent.data(), lat_h, lat_w,
-        req.vae_tile_size, req.vae_tile_overlap, is_cancelled);
+    for (int bi = 0; bi < batch_size; ++bi) {
+      check_cancel(stream_, is_cancelled, "before Flux2VAE item decode");
+      const double frac =
+          0.92 + 0.07 * (static_cast<double>(bi) /
+                         static_cast<double>(batch_size));
+      emit_progress(on_progress, "vae_decode", bi + 1, batch_size, 0.0,
+                    t_total0, frac, bi, batch_size);
+      if (batch_size > 1) {
+        const auto &src = finished_latents[static_cast<std::size_t>(bi)];
+        gpu::check_cuda(
+            cudaMemcpyAsync(latent.data(), src.data(), latent.bytes(),
+                            cudaMemcpyHostToDevice, stream_.get()),
+            "Upload MOSS latent for VAE decode");
+        stream_.synchronize();
+      }
+      auto rgb = vae_ptr->decode_tiled_to_rgb_u8(
+          blas_.get(), stream_.get(), latent.data(), lat_h, lat_w,
+          req.vae_tile_size, req.vae_tile_overlap, is_cancelled);
+      if (on_image) {
+        on_image(bi, active_seeds[static_cast<std::size_t>(bi)], req.width,
+                 req.height, std::move(rgb));
+      } else if (bi == 0) {
+        first_rgb = std::move(rgb);
+      }
+    }
     timings.vae_decode_ms = elapsed_ms(t_dec0, Clock::now());
   }
 
   timings.total_ms = elapsed_ms(t_total0, Clock::now());
-  emit_progress(on_progress, "vae_decode", req.steps, req.steps,
-                timings.vae_decode_ms, t_total0, 1.0);
+  emit_progress(on_progress, "vae_decode", batch_size, batch_size,
+                timings.vae_decode_ms, t_total0, 1.0, batch_size - 1,
+                batch_size);
 
   T2IResult result;
   result.width = req.width;
   result.height = req.height;
-  result.rgb_u8 = std::move(rgb);
+  result.rgb_u8 = std::move(first_rgb);
   result.timings = timings;
   return result;
 }

@@ -140,11 +140,20 @@ export interface ScannedModels {
   categories: Record<string, string[]>;
 }
 
+export interface BatchMeta {
+  id: string;
+  index: number;
+  size: number;
+  batch_index?: number;
+  batch_count?: number;
+}
+
 export interface OutputMeta {
   recipe?: string;
   residency?: string;
   models?: Record<string, unknown>;
   params?: Record<string, unknown>;
+  batch?: BatchMeta;
   // Backward-read tolerance for previously saved outputs
   prompt?: string;
   seed?: number;
@@ -155,6 +164,7 @@ export interface OutputMeta {
 export interface OutputItem {
   filename: string;
   url: string;
+  thumb_url?: string;
   mime_type: string;
   size_bytes: number;
   width: number | null;
@@ -173,6 +183,11 @@ export interface DeleteOutputResponse {
   filename: string;
 }
 
+export interface DeleteBatchResponse {
+  deleted_count: number;
+  filenames: string[];
+}
+
 export interface CancelRequestResponse {
   request_id: string;
   cancelled: boolean;
@@ -189,6 +204,20 @@ export interface GenerateProgressEvent {
   total_steps: number;
   step_ms: number;
   progress: number;
+  batch_index?: number;
+  batch_count?: number;
+  image_index?: number;
+  batch_size?: number;
+}
+
+export interface GenerateBatchCompletedEvent {
+  request_id: string;
+  batch_index: number;
+  batch_count: number;
+  batch_size: number;
+  batch_id?: string | null;
+  filenames: string[];
+  first_filename?: string | null;
 }
 
 export interface GenerateRequest {
@@ -196,6 +225,24 @@ export interface GenerateRequest {
   params: Record<string, unknown>;
   save_name?: string | null;
   return_base64?: boolean;
+  batch_count?: number;
+  batch_size?: number;
+}
+
+export interface GenerateResultImage {
+  width: number;
+  height: number;
+  seed: number;
+  mime_type: string;
+  image_bytes: number;
+  batch_id?: string;
+  batch_index?: number;
+  image_index?: number;
+  saved_path?: string;
+  filename?: string;
+  url?: string;
+  thumb_url?: string;
+  image_base64?: string;
 }
 
 export interface GenerateResult {
@@ -210,7 +257,12 @@ export interface GenerateResult {
   saved_path?: string;
   filename?: string;
   url?: string;
+  thumb_url?: string;
   image_base64?: string;
+  batch_count?: number;
+  batch_size?: number;
+  total_images?: number;
+  images?: GenerateResultImage[];
 }
 
 export interface StreamCallbacks {
@@ -218,6 +270,7 @@ export interface StreamCallbacks {
   onQueued?: (payload: { request_id: string }) => void;
   onStarted?: (payload: Record<string, unknown>) => void;
   onProgress?: (payload: GenerateProgressEvent) => void;
+  onBatchCompleted?: (payload: GenerateBatchCompletedEvent) => void;
   onResult?: (payload: GenerateResult) => void;
   onCancelled?: (reason: string) => void;
   onError?: (message: string) => void;

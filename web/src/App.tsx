@@ -54,6 +54,8 @@ export function App() {
   const [globalDragOver, setGlobalDragOver] = useState(false);
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const [lightboxMounted, setLightboxMounted] = useState(false);
+  const [batchCount, setBatchCount] = useState(1);
+  const [batchSize, setBatchSize] = useState(1);
 
   const importInputRef = useRef<HTMLInputElement>(null);
   const canvasImageRef = useRef<HTMLImageElement | null>(null);
@@ -64,6 +66,11 @@ export function App() {
     selectedRecipe: studio.selectedRecipe,
     isSelectedLoaded: studio.isSelectedLoaded,
     currentParams: studio.currentParams,
+    batchCount,
+    batchSize,
+    onBatchCompleted: (firstFilename) => {
+      if (firstFilename) studio.setSelectedFilename(firstFilename);
+    },
     onGenerated: async (filename) => {
       if (filename) studio.setSelectedFilename(filename);
       await studio.loadOutputs(filename);
@@ -121,6 +128,15 @@ export function App() {
       // ignore
     }
   }, []);
+
+  const handleSelectOutput = useCallback(
+    (item: OutputItem) => studio.setSelectedFilename(item.filename),
+    [studio.setSelectedFilename],
+  );
+
+  const handleRefreshOutputs = useCallback(() => {
+    void studio.loadOutputs();
+  }, [studio.loadOutputs]);
 
   const openRecipeConfig = () => {
     void studio.refreshModelsScan();
@@ -210,6 +226,32 @@ export function App() {
         return nextList;
       });
       pushToast("info", fmt(messages.toasts.deletedImage, { filename: item.filename }));
+    } catch (err) {
+      pushToast("error", err instanceof Error ? err.message : messages.toasts.deleteFailed);
+    }
+  };
+
+  const handleDeleteBatch = async (batchItems: OutputItem[]) => {
+    if (batchItems.length === 0) return;
+    const targetNames = new Set(batchItems.map((x) => x.filename));
+    try {
+      const res = await studio.client.deleteOutputsBatch(Array.from(targetNames));
+      studio.setOutputs((prev) => {
+        const firstIdx = prev.findIndex((x) => targetNames.has(x.filename));
+        const nextList = prev.filter((x) => !targetNames.has(x.filename));
+        if (studio.selectedFilename && targetNames.has(studio.selectedFilename)) {
+          const fallback = nextList[firstIdx] ?? nextList[firstIdx - 1] ?? null;
+          studio.setSelectedFilename(fallback ? fallback.filename : null);
+          if (!fallback) setLightboxOpen(false);
+        }
+        return nextList;
+      });
+      pushToast(
+        "info",
+        fmt(messages.toasts.deletedBatch, {
+          count: res.deleted_count || batchItems.length,
+        }),
+      );
     } catch (err) {
       pushToast("error", err instanceof Error ? err.message : messages.toasts.deleteFailed);
     }
@@ -334,6 +376,10 @@ export function App() {
           isGenerating={gen.isGenerating}
           isCancelling={gen.isCancelling}
           canGenerate={studio.connectionState === "online"}
+          batchCount={batchCount}
+          batchSize={batchSize}
+          onChangeBatchCount={setBatchCount}
+          onChangeBatchSize={setBatchSize}
           progress={gen.progress}
           activeStage={gen.activeStage}
           elapsedSec={gen.elapsedSec}
@@ -356,12 +402,13 @@ export function App() {
           isGenerating={gen.isGenerating}
           hideImage={lightboxOpen || lightboxMounted}
           imageRef={canvasImageRef}
-          onSelect={(item) => studio.setSelectedFilename(item.filename)}
-          onRefresh={() => void studio.loadOutputs()}
+          onSelect={handleSelectOutput}
+          onRefresh={handleRefreshOutputs}
           onZoom={() => studio.selectedItem && setLightboxOpen(true)}
           onCopy={(item) => void handleCopy(item)}
           onSaveAs={(item) => void handleSaveAs(item)}
           onDelete={handleDelete}
+          onDeleteBatch={handleDeleteBatch}
           onReuseParams={handleReuseParams}
           onCopyText={handleCopyText}
         />

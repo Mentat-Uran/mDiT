@@ -111,6 +111,12 @@ export interface Messages {
     resPresets: string;
     resizeHandle: string;
     generationErrorTitle: string;
+    batchCount: string;
+    batchSize: string;
+    batchSummary: string;
+    generateBatch: string;
+    batchProgressPrefix: string;
+    batchImageProgressPrefix: string;
   };
 
   // Canvas & gallery stage
@@ -128,6 +134,12 @@ export interface Messages {
     galleryEmpty: string;
     toggleGallery: string;
     promptLabel: string;
+    batchBadgeTooltip: string;
+    batchPreviewTitle: string;
+    prevInBatch: string;
+    nextInBatch: string;
+    deleteBatch: string;
+    confirmDeleteBatch: string;
   };
 
   // Recipe configuration modal
@@ -203,6 +215,7 @@ export interface Messages {
     unloadedRecipe: string;
     unloadFailed: string;
     generationDone: string;
+    generationDoneBatch: string;
     generationCancelled: string;
     generationAborted: string;
     generationFailed: string;
@@ -219,6 +232,7 @@ export interface Messages {
     savedImage: string;
     saveFailed: string;
     deletedImage: string;
+    deletedBatch: string;
     deleteFailed: string;
     reusedParams: string;
     copiedItem: string;

@@ -69,12 +69,21 @@ convert_image_input(const ImageInputFfi &src) {
 auto make_progress_cb(ProgressSink &sink) {
   return [&sink](const mdit::recipes::moss_image::ProgressEvent &ev) {
     emit_progress(sink, rust::Str(ev.stage.data(), ev.stage.size()), ev.step,
-                  ev.total_steps, ev.step_ms, ev.elapsed_ms, ev.progress);
+                  ev.total_steps, ev.step_ms, ev.elapsed_ms, ev.progress,
+                  ev.image_index, ev.batch_size);
   };
 }
 
 auto make_cancel_cb(ProgressSink &sink) {
   return [&sink]() -> bool { return is_cancelled(sink); };
+}
+
+auto make_image_cb(ProgressSink &sink) {
+  return [&sink](int image_index, std::uint64_t seed, int /*width*/,
+                 int /*height*/, std::vector<std::uint8_t> &&rgb_u8) {
+    emit_image(sink, image_index, seed,
+               rust::Slice<const std::uint8_t>(rgb_u8.data(), rgb_u8.size()));
+  };
 }
 
 } // namespace
@@ -106,19 +115,17 @@ T2IResultFfi MossImageT2IHandle::generate(const T2IRequestFfi &req_ffi,
   req.slg_start_percent = req_ffi.slg_start_percent;
   req.slg_end_percent = req_ffi.slg_end_percent;
   req.seed = req_ffi.seed;
+  req.seeds.assign(req_ffi.seeds.begin(), req_ffi.seeds.end());
   req.vae_tile_size = req_ffi.vae_tile_size;
   req.vae_tile_overlap = req_ffi.vae_tile_overlap;
   req.use_cuda_graph = req_ffi.use_cuda_graph;
 
-  const auto res =
-      inner_->generate(req, make_progress_cb(sink), make_cancel_cb(sink));
+  const auto res = inner_->generate(req, make_progress_cb(sink),
+                                    make_cancel_cb(sink), make_image_cb(sink));
 
   T2IResultFfi out;
   out.width = res.width;
   out.height = res.height;
-  extend_bytes(out.rgb_u8,
-               rust::Slice<const std::uint8_t>(res.rgb_u8.data(),
-                                               res.rgb_u8.size()));
   out.timings.load_text_ms = res.timings.load_text_ms;
   out.timings.encode_text_ms = res.timings.encode_text_ms;
   out.timings.load_dit_ms = res.timings.load_dit_ms;
@@ -167,19 +174,17 @@ I2IResultFfi MossImageI2IHandle::generate(const I2IRequestFfi &req_ffi,
   req.slg_start_percent = req_ffi.slg_start_percent;
   req.slg_end_percent = req_ffi.slg_end_percent;
   req.seed = req_ffi.seed;
+  req.seeds.assign(req_ffi.seeds.begin(), req_ffi.seeds.end());
   req.vae_tile_size = req_ffi.vae_tile_size;
   req.vae_tile_overlap = req_ffi.vae_tile_overlap;
   req.use_cuda_graph = req_ffi.use_cuda_graph;
 
-  const auto res =
-      inner_->generate(req, make_progress_cb(sink), make_cancel_cb(sink));
+  const auto res = inner_->generate(req, make_progress_cb(sink),
+                                    make_cancel_cb(sink), make_image_cb(sink));
 
   I2IResultFfi out;
   out.width = res.width;
   out.height = res.height;
-  extend_bytes(out.rgb_u8,
-               rust::Slice<const std::uint8_t>(res.rgb_u8.data(),
-                                               res.rgb_u8.size()));
   out.timings.load_vae_ms = res.timings.load_vae_ms;
   out.timings.vae_encode_ms = res.timings.vae_encode_ms;
   out.timings.load_text_ms = res.timings.load_text_ms;

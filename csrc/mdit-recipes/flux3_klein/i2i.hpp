@@ -31,6 +31,7 @@ struct I2IRequest {
   float alpha = 16.0F;
   float denoise = 1.0F; // 1.0 = official BFL native edit; <1.0 = add SDEdit blend
   std::uint64_t seed = 42ULL;
+  std::vector<std::uint64_t> seeds;
 
   int vae_tile_size = 128;
   int vae_tile_overlap = 16;
@@ -71,7 +72,8 @@ public:
 
   I2IResult generate(const I2IRequest &req,
                      const ProgressCallback &on_progress = nullptr,
-                     const CancelCheck &is_cancelled = nullptr);
+                     const CancelCheck &is_cancelled = nullptr,
+                     const ImageCallback &on_image = nullptr);
 
   const T2IRecipeConfig &config() const { return cfg_; }
   double startup_load_ms() const { return startup_load_ms_; }
@@ -85,6 +87,7 @@ private:
   std::unique_ptr<models::Qwen3VLEncoder> qwen_;
   std::unique_ptr<models::Flux3DiT> dit_;
   std::unique_ptr<models::Flux2VAE> vae_;
+  models::HostPromptCache prompt_cache_;
   double startup_load_ms_ = 0.0;
 };
 

@@ -5,9 +5,9 @@ use crate::image_input::{
     align_dim_multiple, decode_image_spec, resize_by_megapixels_rgb8, resize_to_rgb8,
 };
 use crate::recipes::{
-    arch_precision_labels, parse_residency_i32, FieldSpec, GenerateContext, GeneratedOutput,
-    LoadedRecipe, ModelFieldSpec, RecipeDescriptorJson, RegisteredRecipe, ResolutionPreset,
-    SelectOption,
+    arch_precision_labels, parse_residency_i32, FieldSpec, GenerateContext, GeneratedImage,
+    GeneratedOutput, LoadedRecipe, ModelFieldSpec, RecipeDescriptorJson, RegisteredRecipe,
+    ResolutionPreset, SelectOption,
 };
 use crate::request::{resolve_model_path, scan_models_dir, LoadRecipeRequest};
 use crate::tokenizer::Krea2Tokenizer;
@@ -828,9 +828,14 @@ impl LoadedRecipe for Krea2I2ILoaded {
             bail!("MDIT_CANCELLED: cancelled before execution");
         }
         let mut p = Krea2I2IParams::parse_and_validate(params_val)?;
-        let seed = p
-            .seed
-            .unwrap_or_else(|| rand::rng().next_u64() & 0x7FFF_FFFF_FFFF_FFFF);
+        let seeds: Vec<u64> = if !ctx.batch_seeds.is_empty() {
+            ctx.batch_seeds.clone()
+        } else {
+            vec![p
+                .seed
+                .unwrap_or_else(|| rand::rng().next_u64() & 0x7FFF_FFFF_FFFF_FFFF)]
+        };
+        let seed = seeds[0];
         p.seed = Some(seed);
 
         let src = decode_image_spec(
@@ -910,6 +915,7 @@ impl LoadedRecipe for Krea2I2ILoaded {
             cfg_scale: p.cfg_scale,
             shift: p.shift,
             seed,
+            seeds,
             vae_tile_size: p.vae_tile_size,
             vae_tile_overlap: p.vae_tile_overlap,
             use_cuda_graph: p.use_cuda_graph,
@@ -953,6 +959,8 @@ impl LoadedRecipe for Krea2I2ILoaded {
                     "step_ms": ev.step_ms,
                     "elapsed_ms": ev.elapsed_ms,
                     "progress": ev.progress,
+                    "image_index": ev.image_index,
+                    "batch_size": ev.batch_size,
                 }),
             );
         });
@@ -962,6 +970,13 @@ impl LoadedRecipe for Krea2I2ILoaded {
             .pin_mut()
             .generate(&req, &mut sink)
             .map_err(|e| anyhow!("{e}"))?;
+
+        let mut raw_images = sink.take_images();
+        raw_images.sort_by_key(|(idx, _, _)| *idx);
+        let images = raw_images
+            .into_iter()
+            .map(|(_, s, rgb_u8)| GeneratedImage { seed: s, rgb_u8 })
+            .collect();
 
         let timings = json!({
             "load_vae_ms": out.timings.load_vae_ms,
@@ -982,11 +997,10 @@ impl LoadedRecipe for Krea2I2ILoaded {
         Ok(GeneratedOutput {
             width: out.width,
             height: out.height,
-            seed,
             image_format: p.image_format.clone(),
             png_compress: p.png_compress,
             jpeg_quality: p.jpeg_quality,
-            rgb_u8: out.rgb_u8,
+            images,
             timings,
             resolved_params: serde_json::to_value(&p)?,
         })

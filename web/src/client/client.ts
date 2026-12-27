@@ -3,6 +3,7 @@ import type {
   CancelAllResponse,
   CancelRequestResponse,
   ConnectionSnapshot,
+  DeleteBatchResponse,
   DeleteOutputResponse,
   GenerateRequest,
   LoadRecipePayload,
@@ -99,6 +100,12 @@ export class MditClient {
     return this.resolveUrl(`/v1/outputs/${encodeURIComponent(filename)}`);
   }
 
+  outputThumbUrl(filename: string, size = 160): string {
+    return this.resolveUrl(
+      `/v1/outputs/${encodeURIComponent(filename)}?thumb=${Math.round(size)}`,
+    );
+  }
+
   getServerInfo(): Promise<ServerInfo> {
     return this.ws.call<ServerInfo>("get_state");
   }
@@ -122,6 +129,10 @@ export class MditClient {
 
   deleteOutput(filename: string): Promise<DeleteOutputResponse> {
     return this.ws.call<DeleteOutputResponse>("delete_output", { filename });
+  }
+
+  deleteOutputsBatch(filenames: string[]): Promise<DeleteBatchResponse> {
+    return this.ws.call<DeleteBatchResponse>("delete_batch", { filenames });
   }
 
   cancelRequest(requestId: string): Promise<CancelRequestResponse> {

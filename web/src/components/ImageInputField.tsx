@@ -247,10 +247,11 @@ export function ImageInputField({
                       }}
                     >
                       <img
-                        src={resolveApiUrl(baseUrl, o.url)}
+                        src={resolveApiUrl(baseUrl, o.thumb_url ?? o.url)}
                         alt={o.filename}
                         draggable={false}
                         loading="lazy"
+                        decoding="async"
                       />
                     </button>
                   </Tooltip>

@@ -7,16 +7,26 @@
   display: flex;
   flex-direction: column;
   background: $bg-canvas;
+  contain: layout style;
+}
+
+.stageBody {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
 }
 
 .viewport {
   position: relative;
   flex: 1;
+  min-width: 0;
   min-height: 0;
   display: grid;
   place-items: center;
   padding: 58px 28px 28px;
   overflow: hidden;
+  contain: layout style;
   background-image: radial-gradient(var(--canvas-dot) 1px, transparent 1px);
   background-size: 22px 22px;
 }
@@ -90,6 +100,7 @@
   position: absolute;
   inset: 58px 28px 28px;
   pointer-events: none;
+  contain: layout style;
 }
 
 .image {
@@ -164,4 +175,110 @@
   svg {
     @include motion-pulse;
   }
+}
+
+.batchRail {
+  width: 88px;
+  flex-shrink: 0;
+  border-left: 1px solid $border-hairline;
+  background: $bg-surface;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 10px 8px;
+  gap: 6px;
+  min-height: 0;
+  contain: layout style;
+}
+
+.batchRailHeader {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.batchRailTitle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: $font-mono;
+  font-size: $text-xs;
+  font-weight: 600;
+  color: $text-secondary;
+}
+
+.batchNavBtn {
+  width: 64px;
+  flex-shrink: 0;
+}
+
+.batchRailScroll {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+}
+
+.batchRailList {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 0;
+}
+
+.batchItem {
+  position: relative;
+  width: 64px;
+  height: 64px;
+  padding: 0;
+  border-radius: $radius-sm;
+  border: 1.5px solid transparent;
+  background: $bg-input;
+  overflow: hidden;
+  cursor: pointer;
+  flex-shrink: 0;
+  contain: layout style paint;
+  transition:
+    border-color $dur-fast $ease-out,
+    transform $dur-fast $ease-out,
+    box-shadow $dur-fast $ease-out;
+
+  img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+
+  &:hover {
+    border-color: $border-strong;
+    transform: translateY(-1px) scale(1.02);
+  }
+
+  @include motion-press(0.97);
+}
+
+.batchItemActive {
+  border-color: $accent;
+  box-shadow: 0 0 0 2px $accent-soft;
+}
+
+.batchItemIdx {
+  position: absolute;
+  left: 3px;
+  top: 3px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 5px;
+  background: rgba(10, 10, 14, 0.72);
+  color: #f4f4f6;
+  font-family: $font-mono;
+  font-size: 10px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
 }

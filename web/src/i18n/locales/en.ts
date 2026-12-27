@@ -94,6 +94,12 @@ export const en: Messages = {
     resPresets: "Aspect & Size",
     resizeHandle: "Drag to resize · Double-click to reset",
     generationErrorTitle: "Generation failed",
+    batchCount: "Batches",
+    batchSize: "Batch size",
+    batchSummary: "{total} images · random seed per image",
+    generateBatch: "Generate ({total})",
+    batchProgressPrefix: "Batch {batch}/{batches}",
+    batchImageProgressPrefix: "Img {img}/{size}",
   },
 
   stage: {
@@ -110,6 +116,12 @@ export const en: Messages = {
     galleryEmpty: "No images yet",
     toggleGallery: "Toggle gallery strip",
     promptLabel: "Prompt",
+    batchBadgeTooltip: "Batch ({count} images)",
+    batchPreviewTitle: "Batch images",
+    prevInBatch: "Previous in batch (↑)",
+    nextInBatch: "Next in batch (↓)",
+    deleteBatch: "Delete batch ({count})",
+    confirmDeleteBatch: "Confirm delete {count}?",
   },
 
   configModal: {
@@ -182,6 +194,7 @@ export const en: Messages = {
     unloadedRecipe: "Recipe unloaded and VRAM released",
     unloadFailed: "Failed to unload recipe",
     generationDone: "Generated {width}×{height} in {sec}s",
+    generationDoneBatch: "Generated {count} images ({width}×{height})",
     generationCancelled: "Generation safely stopped",
     generationAborted: "Generation request cancelled",
     generationFailed: "Generation failed",
@@ -199,6 +212,7 @@ export const en: Messages = {
     savedImage: "Saved {filename}",
     saveFailed: "Failed to save image",
     deletedImage: "Deleted {filename}",
+    deletedBatch: "Deleted batch ({count} images)",
     deleteFailed: "Failed to delete image",
     reusedParams: "Applied parameters from {filename}",
     copiedItem: "Copied {label}",

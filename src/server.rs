@@ -26,8 +26,16 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::{broadcast, mpsc, Mutex as AsyncMutex, Notify};
+use tokio::sync::{broadcast, mpsc, Mutex as AsyncMutex, Notify, Semaphore};
 use tower_http::cors::{Any, CorsLayer};
+
+const DEFAULT_THUMB_SIZE: u32 = 160;
+const MIN_THUMB_SIZE: u32 = 32;
+const MAX_THUMB_SIZE: u32 = 512;
+const THUMB_JPEG_QUALITY: u8 = 82;
+const THUMB_CACHE_MAX_ENTRIES: usize = 1024;
+const THUMB_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+const THUMB_MAX_CONCURRENT_DECODES: usize = 4;
 
 #[derive(RustEmbed)]
 #[folder = "web/dist"]
@@ -125,6 +133,149 @@ pub fn encode_image_bytes(
     Ok((buf, mime))
 }
 
+fn encode_square_thumbnail_from_dynamic(
+    img: &image::DynamicImage,
+    target: u32,
+) -> Result<Vec<u8>> {
+    let (w, h) = (img.width(), img.height());
+    let side = w.min(h).max(1);
+    let x = (w.saturating_sub(side)) / 2;
+    let y = (h.saturating_sub(side)) / 2;
+    let cropped = img.crop_imm(x, y, side, side);
+    let resized = if side > target {
+        cropped.resize_exact(target, target, image::imageops::FilterType::Triangle)
+    } else {
+        cropped
+    };
+    let rgb = resized.to_rgb8();
+    let mut out = Vec::with_capacity(8192);
+    let enc = JpegEncoder::new_with_quality(&mut out, THUMB_JPEG_QUALITY);
+    enc.write_image(
+        rgb.as_raw(),
+        rgb.width(),
+        rgb.height(),
+        ExtendedColorType::Rgb8,
+    )?;
+    Ok(out)
+}
+
+fn encode_square_thumbnail_from_rgb(
+    rgb_u8: Vec<u8>,
+    width: u32,
+    height: u32,
+    target: u32,
+) -> Result<Vec<u8>> {
+    let Some(img) = image::RgbImage::from_raw(width, height, rgb_u8) else {
+        bail!("Invalid RGB buffer dimensions for thumbnail");
+    };
+    encode_square_thumbnail_from_dynamic(&image::DynamicImage::ImageRgb8(img), target)
+}
+
+fn etag_matches(if_none_match: Option<&HeaderValue>, etag: &str) -> bool {
+    let Some(raw) = if_none_match.and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    if trimmed == "*" {
+        return true;
+    }
+    trimmed.split(',').any(|part| {
+        let candidate = part.trim();
+        let candidate = candidate.strip_prefix("W/").unwrap_or(candidate);
+        candidate == etag
+    })
+}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct ThumbCacheKey {
+    filename: String,
+    mtime_ms: u64,
+    size_bytes: u64,
+    size: u32,
+}
+
+struct ThumbCacheEntry {
+    bytes: Bytes,
+    tick: u64,
+}
+
+struct ThumbCache {
+    entries: HashMap<ThumbCacheKey, ThumbCacheEntry>,
+    total_bytes: usize,
+    clock: u64,
+}
+
+impl ThumbCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            total_bytes: 0,
+            clock: 0,
+        }
+    }
+
+    fn get(&mut self, key: &ThumbCacheKey) -> Option<Bytes> {
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+        let entry = self.entries.get_mut(key)?;
+        entry.tick = tick;
+        Some(entry.bytes.clone())
+    }
+
+    fn insert(&mut self, key: ThumbCacheKey, bytes: Bytes) {
+        let len = bytes.len();
+        if len > THUMB_CACHE_MAX_BYTES {
+            return;
+        }
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+        if let Some(prev) = self.entries.insert(key, ThumbCacheEntry { bytes, tick }) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.bytes.len());
+        }
+        self.total_bytes += len;
+        while self.entries.len() > THUMB_CACHE_MAX_ENTRIES
+            || self.total_bytes > THUMB_CACHE_MAX_BYTES
+        {
+            let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.tick)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes.len());
+            }
+        }
+    }
+
+    fn remove_filename(&mut self, filename: &str) {
+        let keys: Vec<ThumbCacheKey> = self
+            .entries
+            .keys()
+            .filter(|k| k.filename == filename)
+            .cloned()
+            .collect();
+        for k in keys {
+            if let Some(removed) = self.entries.remove(&k) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes.len());
+            }
+        }
+    }
+}
+
+struct OutputFileMeta {
+    path: PathBuf,
+    safe_name: String,
+    mime: &'static str,
+    size_bytes: u64,
+    mtime_ms: u64,
+}
+
+const MAX_BATCH_COUNT: u32 = 64;
+const MAX_BATCH_SIZE: u32 = 16;
+
 #[derive(Debug, Deserialize)]
 pub struct GenerateApiBody {
     pub recipe: String,
@@ -134,14 +285,40 @@ pub struct GenerateApiBody {
     pub return_base64: bool,
     #[serde(default)]
     pub save_name: Option<String>,
+    #[serde(default = "default_one_u32")]
+    pub batch_count: u32,
+    #[serde(default = "default_one_u32")]
+    pub batch_size: u32,
 }
 
 fn default_true() -> bool {
     true
 }
 
+fn default_one_u32() -> u32 {
+    1
+}
+
 fn format_err_chain(err: &anyhow::Error) -> String {
     format!("{err:#}")
+}
+
+fn make_indexed_filename(base: &str, batch_idx: u32, img_idx: usize, multi_batch: bool, multi_img: bool) -> String {
+    if !multi_batch && !multi_img {
+        return base.to_string();
+    }
+    let suffix = if multi_batch && multi_img {
+        format!("_b{batch_idx}_{img_idx}")
+    } else if multi_img {
+        format!("_{img_idx}")
+    } else {
+        format!("_b{batch_idx}")
+    };
+    let p = Path::new(base);
+    match (p.file_stem().and_then(|s| s.to_str()), p.extension().and_then(|s| s.to_str())) {
+        (Some(stem), Some(ext)) => format!("{stem}{suffix}.{ext}"),
+        _ => format!("{base}{suffix}"),
+    }
 }
 
 impl GenerateApiBody {
@@ -151,6 +328,16 @@ impl GenerateApiBody {
         }
         if !self.params.is_object() {
             return Err("'params' must be a JSON object.".to_string());
+        }
+        if self.batch_count == 0 || self.batch_count > MAX_BATCH_COUNT {
+            return Err(format!(
+                "'batch_count' must be between 1 and {MAX_BATCH_COUNT}."
+            ));
+        }
+        if self.batch_size == 0 || self.batch_size > MAX_BATCH_SIZE {
+            return Err(format!(
+                "'batch_size' must be between 1 and {MAX_BATCH_SIZE}."
+            ));
         }
         if let Some(ref name) = self.save_name {
             if name.contains('/') || name.contains('\\') || name.contains("..") {
@@ -186,6 +373,8 @@ pub struct ServerState {
     snapshot: RwLock<Option<LoadedSnapshot>>,
     loading_recipe: RwLock<Option<String>>,
     jobs: StdMutex<HashMap<String, JobEntry>>,
+    thumb_cache: StdMutex<ThumbCache>,
+    thumb_sem: Arc<Semaphore>,
     ws_broadcast: broadcast::Sender<String>,
     shutdown_notify: Notify,
     shutting_down: AtomicBool,
@@ -216,6 +405,8 @@ impl ServerState {
             snapshot: RwLock::new(None),
             loading_recipe: RwLock::new(None),
             jobs: StdMutex::new(HashMap::new()),
+            thumb_cache: StdMutex::new(ThumbCache::new()),
+            thumb_sem: Arc::new(Semaphore::new(THUMB_MAX_CONCURRENT_DECODES)),
             ws_broadcast,
             shutdown_notify: Notify::new(),
             shutting_down: AtomicBool::new(false),
@@ -489,24 +680,27 @@ impl ServerState {
                         .ok()
                         .and_then(|s| serde_json::from_str(&s).ok())
                 });
+                let encoded = encode_url_segment(&name);
+                let mtime_u64 = mtime_ms as u64;
                 json!({
                     "filename": name,
-                    "url": format!("/v1/outputs/{}", encode_url_segment(&name)),
+                    "url": format!("/v1/outputs/{encoded}"),
+                    "thumb_url": format!("/v1/outputs/{encoded}?thumb={DEFAULT_THUMB_SIZE}&v={mtime_u64}"),
                     "mime_type": mime,
                     "size_bytes": size_bytes,
                     "width": dims.map(|d| d.0),
                     "height": dims.map(|d| d.1),
-                    "modified_ms": mtime_ms as u64,
+                    "modified_ms": mtime_u64,
                     "meta": meta,
                 })
             })
             .collect()
     }
 
-    pub fn read_output(
+    fn resolve_output_file(
         &self,
         filename: &str,
-    ) -> std::result::Result<(Vec<u8>, &'static str, String), (StatusCode, String)> {
+    ) -> std::result::Result<OutputFileMeta, (StatusCode, String)> {
         let Some(ref dir) = self.output_dir else {
             return Err((
                 StatusCode::NOT_FOUND,
@@ -520,12 +714,34 @@ impl ServerState {
             .ok_or_else(|| (StatusCode::NOT_FOUND, format!("Output not found: {filename}")))?;
         let mime = mime_for_image_ext(ext)
             .ok_or_else(|| (StatusCode::NOT_FOUND, format!("Output not found: {filename}")))?;
-        if !dest.is_file() {
+        let md = fs::metadata(&dest)
+            .map_err(|_| (StatusCode::NOT_FOUND, format!("Output not found: {filename}")))?;
+        if !md.is_file() {
             return Err((StatusCode::NOT_FOUND, format!("Output not found: {filename}")));
         }
-        let bytes = fs::read(&dest)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        Ok((bytes, mime, file_basename(&dest)))
+        let mtime_ms = md
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        Ok(OutputFileMeta {
+            safe_name: file_basename(&dest),
+            path: dest,
+            mime,
+            size_bytes: md.len(),
+            mtime_ms,
+        })
+    }
+
+    fn get_cached_thumb(&self, key: &ThumbCacheKey) -> Option<Bytes> {
+        self.thumb_cache.lock().ok()?.get(key)
+    }
+
+    fn put_cached_thumb(&self, key: ThumbCacheKey, bytes: Bytes) {
+        if let Ok(mut cache) = self.thumb_cache.lock() {
+            cache.insert(key, bytes);
+        }
     }
 
     pub fn delete_output(
@@ -552,9 +768,58 @@ impl ServerState {
         if mp.is_file() {
             let _ = fs::remove_file(mp);
         }
-        let res = json!({ "deleted": true, "filename": file_basename(&dest) });
+        let safe_name = file_basename(&dest);
+        if let Ok(mut cache) = self.thumb_cache.lock() {
+            cache.remove_filename(&safe_name);
+        }
+        let res = json!({ "deleted": true, "filename": safe_name });
         self.broadcast_outputs_changed();
         Ok(res)
+    }
+
+    pub fn delete_outputs_batch(
+        &self,
+        filenames: &[String],
+    ) -> std::result::Result<Value, (StatusCode, String)> {
+        let Some(ref dir) = self.output_dir else {
+            return Err((
+                StatusCode::NOT_FOUND,
+                "Output directory is not configured.".into(),
+            ));
+        };
+        if filenames.is_empty() {
+            return Ok(json!({ "deleted_count": 0, "filenames": [] }));
+        }
+        let mut resolved = Vec::with_capacity(filenames.len());
+        for filename in filenames {
+            let dest =
+                safe_output_path(dir, filename).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+            let ext = dest.extension().and_then(|e| e.to_str());
+            if ext.and_then(mime_for_image_ext).is_some() && dest.is_file() {
+                resolved.push(dest);
+            }
+        }
+        let mut deleted = Vec::with_capacity(resolved.len());
+        for dest in resolved {
+            if fs::remove_file(&dest).is_ok() {
+                let mp = meta_path_for(&dest);
+                if mp.is_file() {
+                    let _ = fs::remove_file(mp);
+                }
+                let safe_name = file_basename(&dest);
+                if let Ok(mut cache) = self.thumb_cache.lock() {
+                    cache.remove_filename(&safe_name);
+                }
+                deleted.push(safe_name);
+            }
+        }
+        if !deleted.is_empty() {
+            self.broadcast_outputs_changed();
+        }
+        Ok(json!({
+            "deleted_count": deleted.len(),
+            "filenames": deleted,
+        }))
     }
 
     async fn execute_generate(
@@ -565,11 +830,23 @@ impl ServerState {
         notify: Arc<Notify>,
         emit: Arc<dyn Fn(&str, Value) + Send + Sync>,
     ) -> Result<Value> {
+        let batch_count = body.batch_count.max(1);
+        let batch_size = body.batch_size.max(1);
+        let is_multi_image = batch_count > 1 || batch_size > 1;
+        let total_planned_images = (batch_count as usize) * (batch_size as usize);
+        let shared_batch_id: Option<String> = if is_multi_image {
+            Some(request_id.clone())
+        } else {
+            None
+        };
+
         emit(
             "accepted",
             json!({
                 "request_id": request_id,
                 "recipe": body.recipe,
+                "batch_count": batch_count,
+                "batch_size": batch_size,
             }),
         );
 
@@ -578,7 +855,7 @@ impl ServerState {
         }
 
         // Fast check whether GPU is currently busy so we can emit `queued`.
-        let slot_guard = match self.gpu_slot.try_lock() {
+        let mut slot_guard = Some(match self.gpu_slot.try_lock() {
             Ok(g) => g,
             Err(_) => {
                 emit("queued", json!({ "request_id": request_id }));
@@ -590,13 +867,13 @@ impl ServerState {
                     guard = self.gpu_slot.lock() => guard,
                 }
             }
-        };
+        });
 
         if cancel.load(Ordering::SeqCst) || self.shutting_down.load(Ordering::SeqCst) {
             bail!("MDIT_CANCELLED: cancelled before GPU execution");
         }
 
-        let Some(loaded) = slot_guard.as_ref().map(Arc::clone) else {
+        let Some(loaded) = slot_guard.as_ref().and_then(|g| g.as_ref().map(Arc::clone)) else {
             bail!("No recipe is currently loaded. Please load a recipe first.");
         };
         if loaded.id() != body.recipe {
@@ -609,146 +886,373 @@ impl ServerState {
 
         loaded.validate_params(&body.params)?;
 
-        let req_id_c = request_id.clone();
-        let params_c = body.params.clone();
-        let gen_ctx = GenerateContext {
-            output_dir: self.output_dir.clone(),
-            allow_local_image_paths: false,
-        };
-        let cancel_c = Arc::clone(&cancel);
-        let emit_c = Arc::clone(&emit);
-        let loaded_c = Arc::clone(&loaded);
-
-        let gen_out = tokio::task::spawn_blocking(move || {
-            loaded_c.generate(&req_id_c, &params_c, &gen_ctx, cancel_c, emit_c)
-        })
-        .await??;
-
-        // Release GPU slot as soon as GPU inference finishes (before PNG disk I/O)!
         let models_cfg = loaded.models_json();
         let residency = loaded.residency().to_string();
         let recipe_id = loaded.id().to_string();
-        drop(slot_guard);
 
-        if cancel.load(Ordering::SeqCst) || self.shutting_down.load(Ordering::SeqCst) {
-            bail!("MDIT_CANCELLED: cancelled before image encode");
-        }
+        let mut all_images_json: Vec<Value> =
+            Vec::with_capacity((batch_count as usize) * (batch_size as usize));
+        let mut last_timings = json!({});
+        let mut first_image_summary: Option<(
+            i32,
+            i32,
+            u64,
+            &'static str,
+            usize,
+            Option<String>,
+            Option<String>,
+            Option<u64>,
+            Option<Vec<u8>>,
+        )> = None;
 
-        emit(
-            "progress",
-            json!({
-                "request_id": request_id,
-                "stage": "image_encode",
-                "step": 0,
-                "total_steps": 1,
-                "step_ms": 0.0,
-                "progress": 0.99,
-            }),
-        );
-
-        let created_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-
-        let req_record = MditRequestFile {
-            recipe: recipe_id.clone(),
-            residency,
-            models: models_cfg,
-            params: gen_out.resolved_params.clone(),
-        };
-        let mut embed_meta = serde_json::to_value(&req_record)?;
-        if let Some(obj) = embed_meta.as_object_mut() {
-            obj.insert("timings".into(), gen_out.timings.clone());
-            obj.insert("created_at_ms".into(), json!(created_ms));
-        }
-
-        let t_enc0 = Instant::now();
-        let fmt = gen_out.image_format.clone();
-        let png_comp = gen_out.png_compress;
-        let jpg_q = gen_out.jpeg_quality;
-        let width_u32 = gen_out.width as u32;
-        let height_u32 = gen_out.height as u32;
-        let rgb = gen_out.rgb_u8;
-        let meta_for_encode = embed_meta.clone();
-        let (img_bytes, mime_type) = tokio::task::spawn_blocking(move || {
-            encode_image_bytes(
-                &rgb,
-                width_u32,
-                height_u32,
-                &fmt,
-                png_comp,
-                jpg_q,
-                Some(&meta_for_encode),
-            )
-        })
-        .await??;
-        let encode_img_ms = t_enc0.elapsed().as_secs_f64() * 1000.0;
-
-        let mut timings = gen_out.timings;
-        if let Some(obj) = timings.as_object_mut() {
-            obj.insert("image_encode_ms".into(), json!(encode_img_ms));
-        }
-
-        let mut saved_path: Option<String> = None;
-        let mut saved_filename: Option<String> = None;
-
-        if let (Some(ref save_name), Some(ref out_dir)) = (&body.save_name, &self.output_dir) {
-            let candidate = if save_name.eq_ignore_ascii_case("auto") {
-                let ext = if gen_out.image_format == "jpeg" {
-                    "jpg"
-                } else {
-                    gen_out.image_format.as_str()
-                };
-                let ts = Local::now().format("%Y%m%d_%H%M%S");
-                let short_id = &request_id[..request_id.len().min(4)];
-                let prefix = recipe_id.replace('/', "_");
-                format!("{prefix}_{ts}_s{}_{short_id}.{ext}", gen_out.seed)
-            } else {
-                save_name.clone()
-            };
-
-            let dest = safe_output_path(out_dir, &candidate).map_err(|e| anyhow::anyhow!(e))?;
-            fs::write(&dest, &img_bytes)?;
-            let fname = file_basename(&dest);
-
-            // PNG & JPEG carry self-contained embedded metadata; keep sidecar only for WebP.
-            if gen_out.image_format == "webp" {
-                if let Some(obj) = embed_meta.as_object_mut() {
-                    obj.insert("timings".into(), timings.clone());
-                }
-                fs::write(
-                    meta_path_for(&dest),
-                    serde_json::to_string_pretty(&embed_meta)?,
-                )?;
+        for batch_idx in 0..batch_count {
+            if cancel.load(Ordering::SeqCst) || self.shutting_down.load(Ordering::SeqCst) {
+                bail!("MDIT_CANCELLED: cancelled before batch {batch_idx}");
             }
 
-            saved_path = Some(dest.display().to_string());
-            saved_filename = Some(fname);
-            self.broadcast_outputs_changed();
+            let batch_seeds: Vec<u64> = if is_multi_image {
+                let mut rng = rand::rng();
+                (0..batch_size)
+                    .map(|_| rng.next_u64() & 0x7FFF_FFFF_FFFF_FFFF)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let batch_id = shared_batch_id.clone();
+
+            let req_id_c = request_id.clone();
+            let params_c = body.params.clone();
+            let gen_ctx = GenerateContext {
+                output_dir: self.output_dir.clone(),
+                allow_local_image_paths: false,
+                batch_seeds,
+            };
+            let cancel_c = Arc::clone(&cancel);
+            let emit_outer = Arc::clone(&emit);
+            let emit_batch: Arc<dyn Fn(&str, Value) + Send + Sync> =
+                Arc::new(move |ev_name, mut payload| {
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert("batch_index".into(), json!(batch_idx));
+                        obj.insert("batch_count".into(), json!(batch_count));
+                        if !obj.contains_key("batch_size") {
+                            obj.insert("batch_size".into(), json!(batch_size));
+                        }
+                        if ev_name == "progress" {
+                            let local_p = obj
+                                .get("progress")
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(0.0)
+                                .clamp(0.0, 1.0);
+                            let overall =
+                                ((batch_idx as f64) + local_p * 0.98) / (batch_count as f64);
+                            obj.insert("progress".into(), json!(overall));
+                        }
+                    }
+                    emit_outer(ev_name, payload);
+                });
+            let loaded_c = Arc::clone(&loaded);
+
+            let gen_out = tokio::task::spawn_blocking(move || {
+                loaded_c.generate(&req_id_c, &params_c, &gen_ctx, cancel_c, emit_batch)
+            })
+            .await??;
+
+            // Release GPU slot immediately after the final batch's GPU inference finishes.
+            if batch_idx + 1 == batch_count {
+                slot_guard.take();
+            }
+
+            if cancel.load(Ordering::SeqCst) || self.shutting_down.load(Ordering::SeqCst) {
+                bail!("MDIT_CANCELLED: cancelled before image encode");
+            }
+
+            emit(
+                "progress",
+                json!({
+                    "request_id": request_id,
+                    "stage": "image_encode",
+                    "step": 0,
+                    "total_steps": gen_out.images.len(),
+                    "step_ms": 0.0,
+                    "batch_index": batch_idx,
+                    "batch_count": batch_count,
+                    "batch_size": batch_size,
+                    "image_index": 0,
+                    "progress": ((batch_idx as f64) + 0.99) / (batch_count as f64),
+                }),
+            );
+
+            let created_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+
+            let t_enc0 = Instant::now();
+            let fmt = gen_out.image_format.clone();
+            let png_comp = gen_out.png_compress;
+            let jpg_q = gen_out.jpeg_quality;
+            let width_u32 = gen_out.width as u32;
+            let height_u32 = gen_out.height as u32;
+            let will_save = body.save_name.is_some() && self.output_dir.is_some();
+            let base_params = gen_out.resolved_params.clone();
+            let batch_timings = gen_out.timings.clone();
+            let recipe_id_c = recipe_id.clone();
+            let residency_c = residency.clone();
+            let models_cfg_c = models_cfg.clone();
+            let batch_id_c = batch_id.clone();
+            let images_raw = gen_out.images;
+
+            let encoded_items = tokio::task::spawn_blocking(move || {
+                let mut out = Vec::with_capacity(images_raw.len());
+                for (img_idx, img) in images_raw.into_iter().enumerate() {
+                    let global_idx = (batch_idx as usize) * (batch_size as usize) + img_idx;
+                    let mut per_params = base_params.clone();
+                    if let Some(obj) = per_params.as_object_mut() {
+                        obj.insert("seed".into(), json!(img.seed));
+                    }
+                    let req_record = MditRequestFile {
+                        recipe: recipe_id_c.clone(),
+                        residency: residency_c.clone(),
+                        models: models_cfg_c.clone(),
+                        params: per_params,
+                    };
+                    let mut embed_meta = serde_json::to_value(&req_record)?;
+                    if let Some(obj) = embed_meta.as_object_mut() {
+                        obj.insert("timings".into(), batch_timings.clone());
+                        obj.insert("created_at_ms".into(), json!(created_ms));
+                        if let Some(ref bid) = batch_id_c {
+                            obj.insert(
+                                "batch".into(),
+                                json!({
+                                    "id": bid,
+                                    "index": global_idx,
+                                    "size": total_planned_images,
+                                    "batch_index": batch_idx,
+                                    "batch_count": batch_count,
+                                }),
+                            );
+                        }
+                    }
+                    let (bytes, mime) = encode_image_bytes(
+                        &img.rgb_u8,
+                        width_u32,
+                        height_u32,
+                        &fmt,
+                        png_comp,
+                        jpg_q,
+                        Some(&embed_meta),
+                    )?;
+                    let thumb = if will_save {
+                        encode_square_thumbnail_from_rgb(
+                            img.rgb_u8,
+                            width_u32,
+                            height_u32,
+                            DEFAULT_THUMB_SIZE,
+                        )
+                        .ok()
+                        .map(Bytes::from)
+                    } else {
+                        None
+                    };
+                    out.push((img_idx, img.seed, bytes, mime, thumb, embed_meta));
+                }
+                Ok::<_, anyhow::Error>(out)
+            })
+            .await??;
+            let encode_img_ms = t_enc0.elapsed().as_secs_f64() * 1000.0;
+
+            let mut timings = gen_out.timings;
+            if let Some(obj) = timings.as_object_mut() {
+                obj.insert("image_encode_ms".into(), json!(encode_img_ms));
+            }
+            last_timings = timings.clone();
+
+            let ts = Local::now().format("%Y%m%d_%H%M%S").to_string();
+            let short_id = &request_id[..request_id.len().min(4)];
+            let prefix = recipe_id.replace('/', "_");
+            let ext = if gen_out.image_format == "jpeg" {
+                "jpg"
+            } else {
+                gen_out.image_format.as_str()
+            };
+
+            let mut batch_saved_filenames: Vec<String> = Vec::with_capacity(encoded_items.len());
+            for (img_idx, img_seed, img_bytes, mime_type, prebuilt_thumb, mut embed_meta) in
+                encoded_items
+            {
+                let mut saved_path: Option<String> = None;
+                let mut saved_filename: Option<String> = None;
+                let mut saved_mtime_ms: Option<u64> = None;
+
+                if let (Some(ref save_name), Some(ref out_dir)) = (&body.save_name, &self.output_dir)
+                {
+                    let candidate = if save_name.eq_ignore_ascii_case("auto") {
+                        if batch_size > 1 {
+                            format!(
+                                "{prefix}_{ts}_b{batch_idx}_{img_idx}_s{img_seed}_{short_id}.{ext}"
+                            )
+                        } else if batch_count > 1 {
+                            format!("{prefix}_{ts}_b{batch_idx}_s{img_seed}_{short_id}.{ext}")
+                        } else {
+                            format!("{prefix}_{ts}_s{img_seed}_{short_id}.{ext}")
+                        }
+                    } else {
+                        make_indexed_filename(
+                            save_name,
+                            batch_idx,
+                            img_idx,
+                            batch_count > 1,
+                            batch_size > 1,
+                        )
+                    };
+
+                    let dest =
+                        safe_output_path(out_dir, &candidate).map_err(|e| anyhow::anyhow!(e))?;
+                    fs::write(&dest, &img_bytes)?;
+                    let fname = file_basename(&dest);
+
+                    if let Ok(md) = fs::metadata(&dest) {
+                        let mtime_ms = md
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0);
+                        saved_mtime_ms = Some(mtime_ms);
+                        if let Some(thumb_bytes) = prebuilt_thumb {
+                            self.put_cached_thumb(
+                                ThumbCacheKey {
+                                    filename: fname.clone(),
+                                    mtime_ms,
+                                    size_bytes: md.len(),
+                                    size: DEFAULT_THUMB_SIZE,
+                                },
+                                thumb_bytes,
+                            );
+                        }
+                    }
+
+                    // PNG & JPEG carry self-contained embedded metadata; keep sidecar only for WebP.
+                    if gen_out.image_format == "webp" {
+                        if let Some(obj) = embed_meta.as_object_mut() {
+                            obj.insert("timings".into(), timings.clone());
+                        }
+                        fs::write(
+                            meta_path_for(&dest),
+                            serde_json::to_string_pretty(&embed_meta)?,
+                        )?;
+                    }
+
+                    saved_path = Some(dest.display().to_string());
+                    saved_filename = Some(fname.clone());
+                    batch_saved_filenames.push(fname);
+                }
+
+                let mut entry = serde_json::Map::new();
+                entry.insert("width".into(), json!(gen_out.width));
+                entry.insert("height".into(), json!(gen_out.height));
+                entry.insert("seed".into(), json!(img_seed));
+                entry.insert("mime_type".into(), json!(mime_type));
+                entry.insert("image_bytes".into(), json!(img_bytes.len()));
+                entry.insert("batch_index".into(), json!(batch_idx));
+                entry.insert(
+                    "image_index".into(),
+                    json!((batch_idx as usize) * (batch_size as usize) + img_idx),
+                );
+                if let Some(ref bid) = batch_id {
+                    entry.insert("batch_id".into(), json!(bid));
+                }
+                if let (Some(ref sp), Some(ref sf)) = (&saved_path, &saved_filename) {
+                    let encoded = encode_url_segment(sf);
+                    entry.insert("saved_path".into(), json!(sp));
+                    entry.insert("filename".into(), json!(sf));
+                    entry.insert("url".into(), json!(format!("/v1/outputs/{encoded}")));
+                    if let Some(mtime_ms) = saved_mtime_ms {
+                        entry.insert(
+                            "thumb_url".into(),
+                            json!(format!(
+                                "/v1/outputs/{encoded}?thumb={DEFAULT_THUMB_SIZE}&v={mtime_ms}"
+                            )),
+                        );
+                    }
+                }
+                if body.return_base64 && !is_multi_image {
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&img_bytes);
+                    entry.insert("image_base64".into(), json!(b64));
+                }
+                all_images_json.push(Value::Object(entry));
+
+                if first_image_summary.is_none() {
+                    first_image_summary = Some((
+                        gen_out.width,
+                        gen_out.height,
+                        img_seed,
+                        mime_type,
+                        img_bytes.len(),
+                        saved_path,
+                        saved_filename,
+                        saved_mtime_ms,
+                        if body.return_base64 && !is_multi_image {
+                            Some(img_bytes)
+                        } else {
+                            None
+                        },
+                    ));
+                }
+            }
+
+            if !batch_saved_filenames.is_empty() {
+                self.broadcast_outputs_changed();
+                emit(
+                    "batch_completed",
+                    json!({
+                        "request_id": request_id,
+                        "batch_index": batch_idx,
+                        "batch_count": batch_count,
+                        "batch_size": batch_size,
+                        "batch_id": batch_id,
+                        "filenames": batch_saved_filenames,
+                        "first_filename": batch_saved_filenames.first(),
+                    }),
+                );
+            }
         }
 
         let mut result = serde_json::Map::new();
         result.insert("request_id".into(), json!(request_id));
         result.insert("recipe".into(), json!(recipe_id));
-        result.insert("width".into(), json!(gen_out.width));
-        result.insert("height".into(), json!(gen_out.height));
-        result.insert("seed".into(), json!(gen_out.seed));
-        result.insert("mime_type".into(), json!(mime_type));
-        result.insert("image_bytes".into(), json!(img_bytes.len()));
-        result.insert("timings".into(), timings);
-        if let (Some(sp), Some(sf)) = (saved_path, saved_filename) {
-            result.insert("saved_path".into(), json!(sp));
-            result.insert("filename".into(), json!(sf));
-            result.insert(
-                "url".into(),
-                json!(format!("/v1/outputs/{}", encode_url_segment(&sf))),
-            );
+        result.insert("batch_count".into(), json!(batch_count));
+        result.insert("batch_size".into(), json!(batch_size));
+        result.insert("total_images".into(), json!(all_images_json.len()));
+        result.insert("timings".into(), last_timings);
+        if let Some((w, h, seed, mime_type, len, sp, sf, mtime_opt, maybe_bytes)) =
+            first_image_summary
+        {
+            result.insert("width".into(), json!(w));
+            result.insert("height".into(), json!(h));
+            result.insert("seed".into(), json!(seed));
+            result.insert("mime_type".into(), json!(mime_type));
+            result.insert("image_bytes".into(), json!(len));
+            if let (Some(sp), Some(sf)) = (sp, sf) {
+                let encoded = encode_url_segment(&sf);
+                result.insert("saved_path".into(), json!(sp));
+                result.insert("filename".into(), json!(sf));
+                result.insert("url".into(), json!(format!("/v1/outputs/{encoded}")));
+                if let Some(mtime_ms) = mtime_opt {
+                    result.insert(
+                        "thumb_url".into(),
+                        json!(format!(
+                            "/v1/outputs/{encoded}?thumb={DEFAULT_THUMB_SIZE}&v={mtime_ms}"
+                        )),
+                    );
+                }
+            }
+            if let Some(raw_bytes) = maybe_bytes {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&raw_bytes);
+                result.insert("image_base64".into(), json!(b64));
+            }
         }
-        if body.return_base64 {
-            let b64 = base64::engine::general_purpose::STANDARD.encode(&img_bytes);
-            result.insert("image_base64".into(), json!(b64));
-        }
+        result.insert("images".into(), Value::Array(all_images_json));
         Ok(Value::Object(result))
     }
 }
@@ -797,6 +1301,11 @@ enum WsClientMessage {
         id: Option<String>,
         filename: String,
     },
+    DeleteBatch {
+        #[serde(default)]
+        id: Option<String>,
+        filenames: Vec<String>,
+    },
     LoadRecipe {
         #[serde(default)]
         id: Option<String>,
@@ -815,6 +1324,10 @@ enum WsClientMessage {
         save_name: Option<String>,
         #[serde(default)]
         return_base64: bool,
+        #[serde(default = "default_one_u32")]
+        batch_count: u32,
+        #[serde(default = "default_one_u32")]
+        batch_size: u32,
     },
     Cancel {
         #[serde(default)]
@@ -1015,6 +1528,16 @@ fn handle_ws_text_message(
                 let _ = tx.send(ws_response_err(id, msg));
             }
         },
+        WsClientMessage::DeleteBatch { id, filenames } => {
+            match st.delete_outputs_batch(&filenames) {
+                Ok(val) => {
+                    let _ = tx.send(ws_response_ok(id, val));
+                }
+                Err((_, msg)) => {
+                    let _ = tx.send(ws_response_err(id, msg));
+                }
+            }
+        }
         WsClientMessage::LoadRecipe { id, payload } => {
             let st_c = Arc::clone(st);
             let tx_c = tx.clone();
@@ -1054,12 +1577,16 @@ fn handle_ws_text_message(
             params,
             save_name,
             return_base64,
+            batch_count,
+            batch_size,
         } => {
             let body = GenerateApiBody {
                 recipe,
                 params,
                 return_base64,
                 save_name: save_name.or_else(|| Some("auto".to_string())),
+                batch_count,
+                batch_size,
             };
             if let Err(msg) = body.validate_envelope() {
                 let _ = tx.send(ws_generate_event(
@@ -1228,21 +1755,138 @@ async fn handle_get_output(
     State(st): State<Arc<ServerState>>,
     AxumPath(filename): AxumPath<String>,
     Query(query): Query<HashMap<String, String>>,
+    req_headers: HeaderMap,
 ) -> Response {
-    match st.read_output(&filename) {
-        Ok((bytes, mime, safe_name)) => {
-            let mut headers = HeaderMap::new();
-            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
-            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-            if query.get("download").map(|v| v.as_str()) == Some("1") {
-                if let Ok(val) =
-                    HeaderValue::from_str(&format!("attachment; filename=\"{safe_name}\""))
-                {
-                    headers.insert(header::CONTENT_DISPOSITION, val);
+    let meta = match st.resolve_output_file(&filename) {
+        Ok(m) => m,
+        Err((status, msg)) => return json_error(status, msg),
+    };
+
+    let is_download = query.get("download").map(|v| v.as_str()) == Some("1");
+    let thumb_size = if is_download {
+        None
+    } else {
+        query
+            .get("thumb")
+            .and_then(|v| v.parse::<u32>().ok())
+            .map(|px| px.clamp(MIN_THUMB_SIZE, MAX_THUMB_SIZE))
+    };
+
+    let etag = match thumb_size {
+        Some(px) => format!("\"t-{}-{}-{}\"", meta.size_bytes, meta.mtime_ms, px),
+        None => format!("\"{}-{}\"", meta.size_bytes, meta.mtime_ms),
+    };
+    let cache_ctrl = match thumb_size {
+        Some(_) if query.contains_key("v") => "private, max-age=86400, immutable",
+        Some(_) => "private, max-age=60, must-revalidate",
+        None => "no-cache",
+    };
+
+    if etag_matches(req_headers.get(header::IF_NONE_MATCH), &etag) {
+        let mut headers = HeaderMap::new();
+        if let Ok(val) = HeaderValue::from_str(&etag) {
+            headers.insert(header::ETAG, val);
+        }
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_ctrl));
+        return (StatusCode::NOT_MODIFIED, headers).into_response();
+    }
+
+    if let Some(size) = thumb_size {
+        let cache_key = ThumbCacheKey {
+            filename: meta.safe_name.clone(),
+            mtime_ms: meta.mtime_ms,
+            size_bytes: meta.size_bytes,
+            size,
+        };
+        let bytes = if let Some(hit) = st.get_cached_thumb(&cache_key) {
+            hit
+        } else {
+            let Ok(_permit) = st.thumb_sem.acquire().await else {
+                return json_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Thumbnail generator unavailable.",
+                );
+            };
+            // Re-check cache in case a peer request finished while we waited on the semaphore.
+            if let Some(hit) = st.get_cached_thumb(&cache_key) {
+                hit
+            } else {
+                let path = meta.path.clone();
+                let encoded = tokio::task::spawn_blocking(move || {
+                    let img = image::open(&path)?;
+                    encode_square_thumbnail_from_dynamic(&img, size)
+                })
+                .await;
+                match encoded {
+                    Ok(Ok(vec)) => {
+                        let b = Bytes::from(vec);
+                        st.put_cached_thumb(cache_key, b.clone());
+                        b
+                    }
+                    Ok(Err(e)) => {
+                        return json_error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("Failed to generate thumbnail: {e}"),
+                        );
+                    }
+                    Err(e) => {
+                        return json_error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("Thumbnail task failed: {e}"),
+                        );
+                    }
                 }
             }
-            (StatusCode::OK, headers, bytes).into_response()
+        };
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_ctrl));
+        if let Ok(val) = HeaderValue::from_str(&etag) {
+            headers.insert(header::ETAG, val);
         }
+        return (StatusCode::OK, headers, bytes).into_response();
+    }
+
+    let path = meta.path.clone();
+    let read_res = tokio::task::spawn_blocking(move || fs::read(&path)).await;
+    let bytes = match read_res {
+        Ok(Ok(b)) => Bytes::from(b),
+        Ok(Err(e)) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(meta.mime));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_ctrl));
+    if let Ok(val) = HeaderValue::from_str(&etag) {
+        headers.insert(header::ETAG, val);
+    }
+    if is_download {
+        if let Ok(val) =
+            HeaderValue::from_str(&format!("attachment; filename=\"{}\"", meta.safe_name))
+        {
+            headers.insert(header::CONTENT_DISPOSITION, val);
+        }
+    }
+    (StatusCode::OK, headers, bytes).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct DeleteBatchBody {
+    filenames: Vec<String>,
+}
+
+async fn handle_delete_batch(
+    State(st): State<Arc<ServerState>>,
+    body: std::result::Result<Json<DeleteBatchBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Json(req) = match body {
+        Ok(b) => b,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, e.body_text()),
+    };
+    match st.delete_outputs_batch(&req.filenames) {
+        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
         Err((status, msg)) => json_error(status, msg),
     }
 }
@@ -1411,6 +2055,7 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         .route("/v1/generate/{request_id}/cancel", post(handle_cancel_job))
         .route("/v1/cancel_all", post(handle_cancel_all))
         .route("/v1/outputs", get(handle_list_outputs))
+        .route("/v1/outputs/delete_batch", post(handle_delete_batch))
         .route(
             "/v1/outputs/{filename}",
             get(handle_get_output).delete(handle_delete_output),
@@ -1606,13 +2251,13 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
-        // 6. Write PNG with embedded metadata and verify /v1/outputs + ?download=1 + DELETE
-        let rgb = vec![64u8; 16 * 16 * 3];
+        // 6. Write PNG with embedded metadata and verify /v1/outputs + ?thumb + ETag/304 + ?download=1 + DELETE
+        let rgb = vec![64u8; 320 * 200 * 3];
         let meta = json!({
             "recipe": "krea2/t2i",
             "params": { "prompt": "测试提示词", "seed": 7 }
         });
-        let (png_bytes, _) = encode_image_bytes(&rgb, 16, 16, "png", 1, 95, Some(&meta)).unwrap();
+        let (png_bytes, _) = encode_image_bytes(&rgb, 320, 200, "png", 1, 95, Some(&meta)).unwrap();
         let out_file = state.output_dir.as_ref().unwrap().join("sample.png");
         fs::write(&out_file, &png_bytes).unwrap();
 
@@ -1625,20 +2270,57 @@ mod tests {
         let outs: Value = serde_json::from_slice(&body).unwrap();
         let item = &outs["items"][0];
         assert_eq!(item["filename"], "sample.png");
-        assert_eq!(item["width"], 16);
+        assert_eq!(item["width"], 320);
+        assert_eq!(item["height"], 200);
         assert_eq!(item["meta"]["params"]["prompt"], "测试提示词");
+        let thumb_url = item["thumb_url"].as_str().unwrap();
+        assert!(thumb_url.starts_with("/v1/outputs/sample.png?thumb=160&v="));
 
+        // Thumbnail endpoint returns square JPEG <= requested size with immutable cache + ETag
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri(thumb_url).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()[header::CONTENT_TYPE], "image/jpeg");
+        assert!(resp.headers()[header::CACHE_CONTROL]
+            .to_str()
+            .unwrap()
+            .contains("immutable"));
+        let thumb_etag = resp.headers()[header::ETAG].to_str().unwrap().to_string();
+        let thumb_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let thumb_img = image::load_from_memory(&thumb_bytes).unwrap();
+        assert_eq!(thumb_img.width(), 160);
+        assert_eq!(thumb_img.height(), 160);
+
+        // Conditional GET with matching ETag returns 304 Not Modified
         let resp = app
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/v1/outputs/sample.png?download=1")
+                    .uri(thumb_url)
+                    .header(header::IF_NONE_MATCH, thumb_etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
+
+        // ?download=1 ignores ?thumb and returns full-resolution PNG attachment
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/outputs/sample.png?download=1&thumb=160")
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()[header::CONTENT_TYPE], "image/png");
         assert!(resp.headers()[header::CONTENT_DISPOSITION]
             .to_str()
             .unwrap()
@@ -1657,6 +2339,62 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         assert!(!out_file.exists());
+        assert!(state.thumb_cache.lock().unwrap().entries.is_empty());
+
+        // 6b. Batch delete endpoint deletes multiple files and blocks traversal
+        let f1 = state.output_dir.as_ref().unwrap().join("b0.png");
+        let f2 = state.output_dir.as_ref().unwrap().join("b1.png");
+        fs::write(&f1, &png_bytes).unwrap();
+        fs::write(&f2, &png_bytes).unwrap();
+
+        let bad_batch_del = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/outputs/delete_batch")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({"filenames": ["../Cargo.toml"]}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_batch_del.status(), StatusCode::BAD_REQUEST);
+
+        let ok_batch_del = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/outputs/delete_batch")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({"filenames": ["b0.png", "b1.png"]}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_batch_del.status(), StatusCode::OK);
+        let del_body = ok_batch_del.into_body().collect().await.unwrap().to_bytes();
+        let del_val: Value = serde_json::from_slice(&del_body).unwrap();
+        assert_eq!(del_val["deleted_count"], 2);
+        assert!(!f1.exists() && !f2.exists());
+
+        // 6c. Envelope validation rejects out-of-range batch_count / batch_size
+        let bad_gen = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/generate")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"recipe": "krea2/t2i", "params": {"prompt": "hi"}, "batch_size": 0}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_gen.status(), StatusCode::BAD_REQUEST);
 
         // 7. Cancel endpoints respond cleanly
         let resp = app

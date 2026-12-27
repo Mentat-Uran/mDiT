@@ -94,6 +94,12 @@ export const zhCN: Messages = {
     resPresets: "画幅与分辨率",
     resizeHandle: "拖拽调节宽度 · 双击恢复默认",
     generationErrorTitle: "生成失败",
+    batchCount: "Batch 总数",
+    batchSize: "单次数量",
+    batchSummary: "共 {total} 张 · 每次请求随机种子",
+    generateBatch: "批量生成 ({total} 张)",
+    batchProgressPrefix: "第 {batch}/{batches} 批",
+    batchImageProgressPrefix: "第 {img}/{size} 张",
   },
 
   stage: {
@@ -110,6 +116,12 @@ export const zhCN: Messages = {
     galleryEmpty: "暂无生成记录",
     toggleGallery: "展开或收起底部胶片栏",
     promptLabel: "提示词",
+    batchBadgeTooltip: "Batch（{count} 张）",
+    batchPreviewTitle: "当前 Batch 预览",
+    prevInBatch: "上一张 (↑)",
+    nextInBatch: "下一张 (↓)",
+    deleteBatch: "删除整个 Batch ({count} 张)",
+    confirmDeleteBatch: "确认删除 {count} 张?",
   },
 
   configModal: {
@@ -182,6 +194,7 @@ export const zhCN: Messages = {
     unloadedRecipe: "已卸载当前 Recipe 并释放显存",
     unloadFailed: "卸载失败",
     generationDone: "生成完成 {width}×{height} · {sec}s",
+    generationDoneBatch: "批量生成完成，共 {count} 张 ({width}×{height})",
     generationCancelled: "已安全停止当前生成任务",
     generationAborted: "已取消当前生成请求",
     generationFailed: "生成失败",
@@ -199,6 +212,7 @@ export const zhCN: Messages = {
     savedImage: "已保存 {filename}",
     saveFailed: "保存失败",
     deletedImage: "已删除 {filename}",
+    deletedBatch: "已删除整个 Batch（{count} 张）",
     deleteFailed: "删除失败",
     reusedParams: "已复用 {filename} 的参数",
     copiedItem: "已复制{label}",

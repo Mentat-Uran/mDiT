@@ -9,11 +9,14 @@ pub struct ProgressEvent {
     pub step_ms: f64,
     pub elapsed_ms: f64,
     pub progress: f64,
+    pub image_index: i32,
+    pub batch_size: i32,
 }
 
 pub struct ProgressSink {
     cb: Box<dyn FnMut(ProgressEvent) + Send>,
     cancel: Arc<AtomicBool>,
+    images: Vec<(i32, u64, Vec<u8>)>,
 }
 
 impl ProgressSink {
@@ -24,7 +27,12 @@ impl ProgressSink {
         Self {
             cb: Box::new(f),
             cancel,
+            images: Vec::new(),
         }
+    }
+
+    pub fn take_images(&mut self) -> Vec<(i32, u64, Vec<u8>)> {
+        std::mem::take(&mut self.images)
     }
 }
 
@@ -36,6 +44,8 @@ fn emit_progress(
     step_ms: f64,
     elapsed_ms: f64,
     progress: f64,
+    image_index: i32,
+    batch_size: i32,
 ) {
     (sink.cb)(ProgressEvent {
         stage: stage.to_string(),
@@ -44,7 +54,13 @@ fn emit_progress(
         step_ms,
         elapsed_ms,
         progress,
+        image_index,
+        batch_size,
     });
+}
+
+fn emit_image(sink: &mut ProgressSink, image_index: i32, seed: u64, rgb_u8: &[u8]) {
+    sink.images.push((image_index, seed, rgb_u8.to_vec()));
 }
 
 fn is_cancelled(sink: &ProgressSink) -> bool {
@@ -80,6 +96,7 @@ pub mod ffi {
         pub cfg_scale: f32,
         pub shift: f32,
         pub seed: u64,
+        pub seeds: Vec<u64>,
         pub vae_tile_size: i32,
         pub vae_tile_overlap: i32,
         pub use_cuda_graph: bool,
@@ -121,6 +138,7 @@ pub mod ffi {
         pub cfg_scale: f32,
         pub shift: f32,
         pub seed: u64,
+        pub seeds: Vec<u64>,
         pub vae_tile_size: i32,
         pub vae_tile_overlap: i32,
         pub use_cuda_graph: bool,
@@ -158,7 +176,11 @@ pub mod ffi {
             step_ms: f64,
             elapsed_ms: f64,
             progress: f64,
+            image_index: i32,
+            batch_size: i32,
         );
+
+        fn emit_image(sink: &mut ProgressSink, image_index: i32, seed: u64, rgb_u8: &[u8]);
 
         fn is_cancelled(sink: &ProgressSink) -> bool;
 

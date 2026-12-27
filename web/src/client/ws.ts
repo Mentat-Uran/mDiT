@@ -1,6 +1,7 @@
 import { MditApiError } from "./errors";
 import type {
   ConnectionSnapshot,
+  GenerateBatchCompletedEvent,
   GenerateProgressEvent,
   GenerateRequest,
   GenerateResult,
@@ -300,6 +301,8 @@ export class MditWsTransport {
             params: request.params,
             save_name: request.save_name ?? "auto",
             return_base64: request.return_base64 ?? false,
+            batch_count: request.batch_count ?? 1,
+            batch_size: request.batch_size ?? 1,
           }),
         );
       } catch (err) {
@@ -550,6 +553,10 @@ export class MditWsTransport {
         stream.callbacks.onStarted?.(data);
       } else if (evName === "progress") {
         stream.callbacks.onProgress?.(data as unknown as GenerateProgressEvent);
+      } else if (evName === "batch_completed") {
+        stream.callbacks.onBatchCompleted?.(
+          data as unknown as GenerateBatchCompletedEvent,
+        );
       } else if (evName === "result") {
         this.activeStreams.delete(msg.id);
         stream.cleanupAbort?.();

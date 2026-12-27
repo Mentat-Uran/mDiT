@@ -43,6 +43,8 @@ struct I2IRequest {
   float cfg_scale = 1.0F;
   float shift = 1.15F;
   std::uint64_t seed = 42ULL;
+  // Optional batch seeds; when empty, falls back to `{seed}`.
+  std::vector<std::uint64_t> seeds;
 
   int vae_tile_size = 64;
   int vae_tile_overlap = 8;
@@ -83,7 +85,8 @@ public:
 
   I2IResult generate(const I2IRequest &req,
                      const ProgressCallback &on_progress = nullptr,
-                     const CancelCheck &is_cancelled = nullptr);
+                     const CancelCheck &is_cancelled = nullptr,
+                     const ImageCallback &on_image = nullptr);
 
   const T2IRecipeConfig &config() const { return cfg_; }
   double startup_load_ms() const { return startup_load_ms_; }
@@ -97,6 +100,7 @@ private:
   std::unique_ptr<models::Qwen3VLEncoder> qwen_;
   std::unique_ptr<models::Krea2DiT> dit_;
   std::unique_ptr<models::Wan21VAE> vae_;
+  models::HostPromptCache prompt_cache_;
   double startup_load_ms_ = 0.0;
 };
 

@@ -1,11 +1,14 @@
 @use "../styles/tokens" as *;
 
+$tray-height: 76px;
+
 .strip {
   border-top: 1px solid $border-hairline;
   background: $bg-surface;
   display: flex;
   flex-direction: column;
   flex-shrink: 0;
+  contain: layout style;
 }
 
 .bar {
@@ -50,21 +53,73 @@
   transform: rotate(180deg);
 }
 
-.trackScroll {
-  width: 100%;
+// Fixed-height animated container: avoids CSS Grid intrinsic-size recalculation
+// and keeps the inner ScrollArea at constant 76px height so ResizeObserver never
+// fires during collapse/expand transitions.
+.tray {
+  height: $tray-height;
+  overflow: hidden;
+  contain: layout style paint;
+  transition: height 190ms $ease-out;
+
+  &[data-state="closed"] {
+    height: 0;
+    pointer-events: none;
+  }
 }
 
-.track {
+.trayInner {
+  height: $tray-height;
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+  visibility: visible;
+  will-change: transform, opacity;
+  transition:
+    opacity 170ms $ease-out,
+    transform 190ms $ease-out,
+    visibility 0s linear 0s;
+}
+
+.tray[data-state="closed"] .trayInner {
+  opacity: 0;
+  transform: translate3d(0, 6px, 0);
+  visibility: hidden;
+  transition:
+    opacity 140ms $ease-out,
+    transform 170ms $ease-out,
+    visibility 0s linear 190ms;
+}
+
+.trackScroll {
+  width: 100%;
+  height: $tray-height;
+}
+
+.trackContent {
+  height: $tray-height;
+}
+
+.trackSpacer {
+  position: relative;
+  height: $tray-height;
+  flex-shrink: 0;
+}
+
+.trackWindow {
+  position: absolute;
+  top: 4px;
+  left: 0;
+  height: 60px;
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 4px 14px 12px;
+  will-change: transform;
 }
 
 .empty {
   font-size: $text-xs;
   color: $text-tertiary;
-  padding: 10px 2px;
+  padding: 14px 16px;
 }
 
 .thumb {
@@ -78,6 +133,7 @@
   overflow: hidden;
   cursor: pointer;
   flex-shrink: 0;
+  contain: layout style paint;
   transition:
     border-color $dur-fast $ease-out,
     transform $dur-fast $ease-out,
@@ -101,4 +157,34 @@
     border-color: $accent;
     box-shadow: 0 0 0 2px $accent-soft;
   }
+}
+
+.batchThumb {
+  box-shadow: 0 -2px 0 -0.5px $border-strong;
+
+  &.active {
+    box-shadow:
+      0 -2px 0 -0.5px $accent,
+      0 0 0 2px $accent-soft;
+  }
+}
+
+.batchBadge {
+  position: absolute;
+  right: 3px;
+  bottom: 3px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 5px;
+  background: rgba(10, 10, 14, 0.78);
+  backdrop-filter: blur(6px);
+  color: #f4f4f6;
+  font-family: $font-mono;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  pointer-events: none;
 }

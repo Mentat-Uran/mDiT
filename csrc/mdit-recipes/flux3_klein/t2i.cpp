@@ -26,12 +26,14 @@ struct NvtxScope {
 
 void emit_progress(const ProgressCallback &cb, const std::string &stage,
                    int step, int total_steps, double step_ms,
-                   Clock::time_point t_start, double progress) {
+                   Clock::time_point t_start, double progress,
+                   int image_index = 0, int batch_size = 1) {
   if (!cb) {
     return;
   }
   cb(ProgressEvent{stage, step, total_steps, step_ms,
-                   elapsed_ms(t_start, Clock::now()), progress});
+                   elapsed_ms(t_start, Clock::now()), progress, image_index,
+                   batch_size});
 }
 
 void check_cancel(gpu::Stream &stream, const CancelCheck &is_cancelled,
@@ -103,10 +105,15 @@ T2IRecipe::T2IRecipe(DeviceId dev, T2IRecipeConfig config)
 
 T2IResult T2IRecipe::generate(const T2IRequest &req,
                               const ProgressCallback &on_progress,
-                              const CancelCheck &is_cancelled) {
+                              const CancelCheck &is_cancelled,
+                              const ImageCallback &on_image) {
   NvtxScope total_nvtx("mdit::flux3_klein::T2IRecipe::generate");
   const auto t_total0 = Clock::now();
   check_cancel(stream_, is_cancelled, "before start");
+
+  const std::vector<std::uint64_t> active_seeds =
+      req.seeds.empty() ? std::vector<std::uint64_t>{req.seed} : req.seeds;
+  const int batch_size = static_cast<int>(active_seeds.size());
 
   if (req.width <= 0 || req.height <= 0 || (req.width % 16) != 0 ||
       (req.height % 16) != 0) {
@@ -135,33 +142,45 @@ T2IResult T2IRecipe::generate(const T2IRequest &req,
   // ==========================================================================
   // Stage 1: Qwen3-VL-4B text encoding (8 layer taps -> [txt_len, 20480] BF16)
   // ==========================================================================
-  emit_progress(on_progress, "text_encode", 0, req.steps, 0.0, t_total0, 0.02);
+  emit_progress(on_progress, "text_encode", 0, req.steps, 0.0, t_total0, 0.02, 0,
+                batch_size);
   gpu::DeviceBuffer<__nv_bfloat16> qwen_taps;
   {
     NvtxScope nvtx("stage1_qwen3vl");
-    std::unique_ptr<models::Qwen3VLEncoder> local_qwen;
-    models::Qwen3VLEncoder *qwen_ptr = qwen_.get();
-    if (qwen_ptr == nullptr) {
-      const auto t0 = Clock::now();
-      local_qwen = std::make_unique<models::Qwen3VLEncoder>(
-          dev_, stream_.get(), cfg_.qwen3vl_path, flux3_qwen3vl_config());
-      timings.load_text_ms = elapsed_ms(t0, Clock::now());
-      qwen_ptr = local_qwen.get();
+    const auto t_cache0 = Clock::now();
+    const models::PromptCacheKey key{req.token_ids, 0, valid_len};
+    if (prompt_cache_.try_fetch(key, dev_, stream_.get(), qwen_taps)) {
+      timings.encode_text_ms = elapsed_ms(t_cache0, Clock::now());
+    } else {
+      std::unique_ptr<models::Qwen3VLEncoder> local_qwen;
+      models::Qwen3VLEncoder *qwen_ptr = qwen_.get();
+      if (qwen_ptr == nullptr) {
+        const auto t0 = Clock::now();
+        local_qwen = std::make_unique<models::Qwen3VLEncoder>(
+            dev_, stream_.get(), cfg_.qwen3vl_path, flux3_qwen3vl_config());
+        timings.load_text_ms = elapsed_ms(t0, Clock::now());
+        qwen_ptr = local_qwen.get();
+      }
+      check_cancel(stream_, is_cancelled, "after Qwen3-VL load");
+      const auto t_enc0 = Clock::now();
+      qwen_taps = qwen_ptr->encode(stream_.get(), req.token_ids,
+                                   /*strip_prefix=*/0, valid_len);
+      prompt_cache_.store(key, stream_.get(), qwen_taps);
+      timings.encode_text_ms = elapsed_ms(t_enc0, Clock::now());
     }
-    check_cancel(stream_, is_cancelled, "after Qwen3-VL load");
-    const auto t_enc0 = Clock::now();
-    qwen_taps = qwen_ptr->encode(stream_.get(), req.token_ids,
-                                 /*strip_prefix=*/0, valid_len);
-    timings.encode_text_ms = elapsed_ms(t_enc0, Clock::now());
   }
   check_cancel(stream_, is_cancelled, "after text encode");
   emit_progress(on_progress, "prepare_cond", 0, req.steps,
-                timings.encode_text_ms, t_total0, 0.08);
+                timings.encode_text_ms, t_total0, 0.08, 0, batch_size);
 
   // ==========================================================================
   // Stage 2: Flux3DiT conditioning + distilled 16-step Euler denoising
   // ==========================================================================
   gpu::DeviceBuffer<float> latent(dev_, latent_elems);
+  std::vector<std::vector<float>> finished_latents;
+  if (batch_size > 1) {
+    finished_latents.resize(static_cast<std::size_t>(batch_size));
+  }
   {
     NvtxScope nvtx("stage2_flux3_dit");
     std::unique_ptr<models::Flux3DiT> local_dit;
@@ -183,20 +202,13 @@ T2IResult T2IRecipe::generate(const T2IRequest &req,
     gpu::DeviceBuffer<float> velocity(dev_, latent_elems);
     gpu::DeviceBuffer<float> d_step_params(dev_, 4);
     gpu::PinnedBuffer<float> h_step_params(4);
-
-    // Initial Gaussian noise N(0, 1)
-    gpu::fill_seeded_normal(stream_.get(), latent.data(), latent_elems,
-                                req.seed);
     stream_.synchronize();
     timings.prepare_cond_ms = elapsed_ms(t_prep0, Clock::now());
 
     const std::vector<float> sigmas = compute_flux3_sigmas(req.steps, req.alpha);
 
-    // On devices with a kernel-execution watchdog (e.g. Windows WDDM 2s TDR),
-    // bypass monolithic CUDA Graph capture if eager step 0 already exceeds the
-    // safe single-graph budget.
     const bool has_kernel_timeout = gpu::device_has_kernel_timeout(dev_);
-    bool use_graph = req.use_cuda_graph && (req.steps >= 2);
+    bool use_graph = req.use_cuda_graph && (req.steps >= 2 || batch_size >= 2);
 
     auto upload_step_params = [&](int step_idx) {
       const float sigma = sigmas[static_cast<std::size_t>(step_idx)];
@@ -236,57 +248,75 @@ T2IResult T2IRecipe::generate(const T2IRequest &req,
       }
     } graph_guard{graph, graph_exec};
 
+    const int total_denoise_steps = batch_size * req.steps;
     const auto t_den0 = Clock::now();
-    for (int s = 0; s < req.steps; ++s) {
-      check_cancel(stream_, is_cancelled, "during denoise");
-      const auto ts0 = Clock::now();
-      upload_step_params(s);
+    for (int bi = 0; bi < batch_size; ++bi) {
+      check_cancel(stream_, is_cancelled, "before batch item denoise");
+      gpu::fill_seeded_normal(stream_.get(), latent.data(), latent_elems,
+                              active_seeds[static_cast<std::size_t>(bi)]);
+      stream_.synchronize();
 
-      if (s == 0 || !use_graph) {
-        // Step 0 warms up cuBLAS/workspace eagerly; also used when graph is disabled.
-        run_step_ops();
-        stream_.synchronize();
-      } else {
-        if (graph_exec == nullptr) {
-          const auto tc0 = Clock::now();
-          gpu::check_cuda(
-              cudaStreamBeginCapture(stream_.get(),
-                                     cudaStreamCaptureModeThreadLocal),
-              "Begin FLUX.3 CUDA Graph capture");
+      for (int s = 0; s < req.steps; ++s) {
+        check_cancel(stream_, is_cancelled, "during denoise");
+        const auto ts0 = Clock::now();
+        upload_step_params(s);
+
+        const bool warmup_step = (bi == 0 && s == 0);
+        if (warmup_step || !use_graph) {
           run_step_ops();
-          gpu::check_cuda(cudaStreamEndCapture(stream_.get(), &graph),
-                          "End FLUX.3 CUDA Graph capture");
-          gpu::check_cuda(
-              cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0),
-              "Instantiate FLUX.3 CUDA Graph");
-          timings.graph_capture_ms = elapsed_ms(tc0, Clock::now());
+          stream_.synchronize();
+        } else {
+          if (graph_exec == nullptr) {
+            const auto tc0 = Clock::now();
+            gpu::check_cuda(
+                cudaStreamBeginCapture(stream_.get(),
+                                       cudaStreamCaptureModeThreadLocal),
+                "Begin FLUX.3 CUDA Graph capture");
+            run_step_ops();
+            gpu::check_cuda(cudaStreamEndCapture(stream_.get(), &graph),
+                            "End FLUX.3 CUDA Graph capture");
+            gpu::check_cuda(
+                cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0),
+                "Instantiate FLUX.3 CUDA Graph");
+            timings.graph_capture_ms = elapsed_ms(tc0, Clock::now());
+          }
+          gpu::check_cuda(cudaGraphLaunch(graph_exec, stream_.get()),
+                          "Launch FLUX.3 CUDA Graph");
+          stream_.synchronize();
         }
-        gpu::check_cuda(cudaGraphLaunch(graph_exec, stream_.get()),
-                        "Launch FLUX.3 CUDA Graph");
-        stream_.synchronize();
+
+        const double step_ms = elapsed_ms(ts0, Clock::now());
+        if (warmup_step && use_graph && has_kernel_timeout &&
+            step_ms >= gpu::KERNEL_TIMEOUT_CUDA_GRAPH_MAX_MS) {
+          use_graph = false;
+        }
+        const int done_steps = bi * req.steps + s + 1;
+        const double prog =
+            0.10 + 0.80 * (static_cast<double>(done_steps) /
+                           static_cast<double>(total_denoise_steps));
+        emit_progress(on_progress, "denoise", s + 1, req.steps, step_ms,
+                      t_total0, prog, bi, batch_size);
       }
 
-      const double step_ms = elapsed_ms(ts0, Clock::now());
-      if (s == 0 && use_graph && has_kernel_timeout &&
-          step_ms >= gpu::KERNEL_TIMEOUT_CUDA_GRAPH_MAX_MS) {
-        use_graph = false;
+      if (batch_size > 1) {
+        auto &dst = finished_latents[static_cast<std::size_t>(bi)];
+        dst.resize(latent_elems);
+        gpu::check_cuda(
+            cudaMemcpyAsync(dst.data(), latent.data(), latent.bytes(),
+                            cudaMemcpyDeviceToHost, stream_.get()),
+            "Copy finished FLUX.3 latent to host");
+        stream_.synchronize();
       }
-      const double prog =
-          0.10 + 0.80 * (static_cast<double>(s + 1) / static_cast<double>(req.steps));
-      emit_progress(on_progress, "denoise", s + 1, req.steps, step_ms, t_total0,
-                    prog);
     }
     timings.denoise_ms = elapsed_ms(t_den0, Clock::now());
   }
 
   check_cancel(stream_, is_cancelled, "after denoise");
-  emit_progress(on_progress, "vae_decode", req.steps, req.steps, 0.0, t_total0,
-                0.92);
 
   // ==========================================================================
   // Stage 3: FLUX.2 VAE tiled decode -> [H, W, 3] RGB8
   // ==========================================================================
-  std::vector<std::uint8_t> rgb;
+  std::vector<std::uint8_t> first_rgb;
   {
     NvtxScope nvtx("stage3_flux2_vae");
     std::unique_ptr<models::Flux2VAE> local_vae;
@@ -300,20 +330,43 @@ T2IResult T2IRecipe::generate(const T2IRequest &req,
     }
     check_cancel(stream_, is_cancelled, "after Flux2VAE load");
     const auto t_dec0 = Clock::now();
-    rgb = vae_ptr->decode_tiled_to_rgb_u8(
-        blas_.get(), stream_.get(), latent.data(), lat_h, lat_w,
-        req.vae_tile_size, req.vae_tile_overlap, is_cancelled);
+    for (int bi = 0; bi < batch_size; ++bi) {
+      check_cancel(stream_, is_cancelled, "before Flux2VAE item decode");
+      const double frac =
+          0.92 + 0.07 * (static_cast<double>(bi) /
+                         static_cast<double>(batch_size));
+      emit_progress(on_progress, "vae_decode", bi + 1, batch_size, 0.0,
+                    t_total0, frac, bi, batch_size);
+      if (batch_size > 1) {
+        const auto &src = finished_latents[static_cast<std::size_t>(bi)];
+        gpu::check_cuda(
+            cudaMemcpyAsync(latent.data(), src.data(), latent.bytes(),
+                            cudaMemcpyHostToDevice, stream_.get()),
+            "Upload FLUX.3 latent for VAE decode");
+        stream_.synchronize();
+      }
+      auto rgb = vae_ptr->decode_tiled_to_rgb_u8(
+          blas_.get(), stream_.get(), latent.data(), lat_h, lat_w,
+          req.vae_tile_size, req.vae_tile_overlap, is_cancelled);
+      if (on_image) {
+        on_image(bi, active_seeds[static_cast<std::size_t>(bi)], req.width,
+                 req.height, std::move(rgb));
+      } else if (bi == 0) {
+        first_rgb = std::move(rgb);
+      }
+    }
     timings.vae_decode_ms = elapsed_ms(t_dec0, Clock::now());
   }
 
   timings.total_ms = elapsed_ms(t_total0, Clock::now());
-  emit_progress(on_progress, "vae_decode", req.steps, req.steps,
-                timings.vae_decode_ms, t_total0, 1.0);
+  emit_progress(on_progress, "vae_decode", batch_size, batch_size,
+                timings.vae_decode_ms, t_total0, 1.0, batch_size - 1,
+                batch_size);
 
   T2IResult result;
   result.width = req.width;
   result.height = req.height;
-  result.rgb_u8 = std::move(rgb);
+  result.rgb_u8 = std::move(first_rgb);
   result.timings = timings;
   return result;
 }

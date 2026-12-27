@@ -1,5 +1,10 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import {
+  findGroupForFilename,
+  flattenBatchNavOrder,
+  groupOutputsIntoBatches,
+} from "../batchGroups";
 import type { OutputItem } from "../client";
 import { resolveApiUrl } from "../client";
 import { useI18n } from "../i18n";
@@ -78,10 +83,21 @@ export function Lightbox({
     if (isOpen) setAnimateSwitch(false);
   }, [isOpen]);
 
+  const groups = useMemo(() => groupOutputsIntoBatches(items), [items]);
+  const navItems = useMemo(() => flattenBatchNavOrder(groups), [groups]);
+
   const activeFilename = activeItem?.filename ?? "";
-  const currentIdx = items.findIndex((it) => it.filename === activeFilename);
+  const currentIdx = navItems.findIndex((it) => it.filename === activeFilename);
   const hasPrev = currentIdx > 0;
-  const hasNext = currentIdx >= 0 && currentIdx < items.length - 1;
+  const hasNext = currentIdx >= 0 && currentIdx < navItems.length - 1;
+  const currentGroup = useMemo(
+    () => findGroupForFilename(groups, activeFilename),
+    [groups, activeFilename],
+  );
+  const inBatchIdx =
+    currentGroup?.isBatch
+      ? currentGroup.items.findIndex((it) => it.filename === activeFilename)
+      : -1;
 
   const navigateTo = (item: OutputItem) => {
     zoom.resetInstant();
@@ -93,8 +109,8 @@ export function Lightbox({
     if (!isOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
-      else if (e.key === "ArrowLeft" && hasPrev) navigateTo(items[currentIdx - 1]);
-      else if (e.key === "ArrowRight" && hasNext) navigateTo(items[currentIdx + 1]);
+      else if (e.key === "ArrowLeft" && hasPrev) navigateTo(navItems[currentIdx - 1]);
+      else if (e.key === "ArrowRight" && hasNext) navigateTo(navItems[currentIdx + 1]);
       else if (e.key === "+" || e.key === "=") {
         e.preventDefault();
         zoom.zoomBy(1.25);
@@ -208,7 +224,7 @@ export function Lightbox({
                 onDoubleClick={(e) => e.stopPropagation()}
                 onClick={(e) => {
                   e.stopPropagation();
-                  navigateTo(items[currentIdx - 1]);
+                  navigateTo(navItems[currentIdx - 1]);
                 }}
                 aria-label={messages.lightbox.prevImage}
               >
@@ -225,7 +241,7 @@ export function Lightbox({
                 onDoubleClick={(e) => e.stopPropagation()}
                 onClick={(e) => {
                   e.stopPropagation();
-                  navigateTo(items[currentIdx + 1]);
+                  navigateTo(navItems[currentIdx + 1]);
                 }}
                 aria-label={messages.lightbox.nextImage}
               >
@@ -248,7 +264,11 @@ export function Lightbox({
       <div className={styles.footer} data-state={state}>
         <span>{messages.lightbox.shortcutsHint}</span>
         <span className={styles.counter}>
-          {currentIdx >= 0 ? `${currentIdx + 1} / ${items.length}` : ""}
+          {currentIdx >= 0
+            ? currentGroup?.isBatch && inBatchIdx >= 0
+              ? `Batch ${inBatchIdx + 1}/${currentGroup.items.length} · ${currentIdx + 1} / ${navItems.length}`
+              : `${currentIdx + 1} / ${navItems.length}`
+            : ""}
         </span>
       </div>
     </div>,

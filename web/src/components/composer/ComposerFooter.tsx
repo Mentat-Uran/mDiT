@@ -1,6 +1,6 @@
 import type { GenerateProgressEvent } from "../../client";
 import { useI18n } from "../../i18n";
-import { Alert, Button, IconSpark, IconStop } from "../../ui";
+import { Alert, Button, IconSpark, IconStop, NumberField } from "../../ui";
 import styles from "../ComposerPanel.module.scss";
 
 export interface ComposerFooterProps {
@@ -10,6 +10,10 @@ export interface ComposerFooterProps {
   isCancelling: boolean;
   canGenerate: boolean;
   hasRequiredFilled: boolean;
+  batchCount?: number;
+  batchSize?: number;
+  onChangeBatchCount?: (next: number) => void;
+  onChangeBatchSize?: (next: number) => void;
   progress: GenerateProgressEvent | null;
   activeStage: string | null;
   elapsedSec: number;
@@ -26,6 +30,10 @@ export function ComposerFooter({
   isCancelling,
   canGenerate,
   hasRequiredFilled,
+  batchCount = 1,
+  batchSize = 1,
+  onChangeBatchCount,
+  onChangeBatchSize,
   progress,
   activeStage,
   elapsedSec,
@@ -36,15 +44,40 @@ export function ComposerFooter({
 }: ComposerFooterProps) {
   const { messages, fmt, stageLabel } = useI18n();
 
+  const totalImages = Math.max(1, batchCount) * Math.max(1, batchSize);
   const pct = Math.max(
     0,
     Math.min(100, Math.round((progress?.progress ?? (isGenerating ? 0.05 : 0)) * 100)),
   );
-  const currentStageText = isCancelling
+  const baseStageText = isCancelling
     ? messages.composer.interrupting
     : activeStage
       ? stageLabel(activeStage)
       : messages.common.loading;
+
+  const progressPrefixes: string[] = [];
+  if (!isCancelling && progress) {
+    if ((progress.batch_count ?? 1) > 1) {
+      progressPrefixes.push(
+        fmt(messages.composer.batchProgressPrefix, {
+          batch: (progress.batch_index ?? 0) + 1,
+          batches: progress.batch_count ?? 1,
+        }),
+      );
+    }
+    if ((progress.batch_size ?? 1) > 1 && (progress.stage === "denoise" || progress.stage === "vae_decode")) {
+      progressPrefixes.push(
+        fmt(messages.composer.batchImageProgressPrefix, {
+          img: (progress.image_index ?? 0) + 1,
+          size: progress.batch_size ?? 1,
+        }),
+      );
+    }
+  }
+  const currentStageText =
+    progressPrefixes.length > 0
+      ? `${progressPrefixes.join(" · ")} · ${baseStageText}`
+      : baseStageText;
 
   return (
     <div className={styles.footer}>
@@ -58,6 +91,50 @@ export function ComposerFooter({
         >
           <p className={styles.errorText}>{generationError}</p>
         </Alert>
+      )}
+
+      {!isGenerating && onChangeBatchCount && onChangeBatchSize && (
+        <div className={styles.batchBar}>
+          <div className={styles.batchGrid}>
+            <div className={styles.batchField}>
+              <label htmlFor="mdit-batch-count" className={styles.batchLabel}>
+                {messages.composer.batchCount}
+              </label>
+              <NumberField
+                id="mdit-batch-count"
+                ariaLabel={messages.composer.batchCount}
+                value={batchCount}
+                defaultValue={1}
+                min={1}
+                max={64}
+                step={1}
+                integer
+                onChange={onChangeBatchCount}
+              />
+            </div>
+            <div className={styles.batchField}>
+              <label htmlFor="mdit-batch-size" className={styles.batchLabel}>
+                {messages.composer.batchSize}
+              </label>
+              <NumberField
+                id="mdit-batch-size"
+                ariaLabel={messages.composer.batchSize}
+                value={batchSize}
+                defaultValue={1}
+                min={1}
+                max={16}
+                step={1}
+                integer
+                onChange={onChangeBatchSize}
+              />
+            </div>
+          </div>
+          {totalImages > 1 && (
+            <div className={styles.batchHint}>
+              {fmt(messages.composer.batchSummary, { total: totalImages })}
+            </div>
+          )}
+        </div>
       )}
 
       {isGenerating && (
@@ -98,7 +175,13 @@ export function ComposerFooter({
           onClick={onGenerate}
         >
           <IconSpark size={15} />
-          <span>{!isLoaded ? messages.composer.loadFirst : messages.composer.generate}</span>
+          <span>
+            {!isLoaded
+              ? messages.composer.loadFirst
+              : totalImages > 1
+                ? fmt(messages.composer.generateBatch, { total: totalImages })
+                : messages.composer.generate}
+          </span>
           {isLoaded && <kbd className={styles.kbd}>Ctrl↵</kbd>}
         </Button>
       )}
