@@ -1,8 +1,7 @@
 #include "mdit-recipes/flux3_klein/i2i.hpp"
 
-#include "cuda/arch_dispatch.hpp"
-#include "cuda/dit_ops.hpp"
 #include "cuda/runtime.hpp"
+#include "cuda/sampler.hpp"
 
 #include <nvtx3/nvToolsExt.h>
 
@@ -291,10 +290,10 @@ I2IResult I2IRecipe::generate(const I2IRequest &req,
     const std::vector<float> sigmas =
         compute_flux3_sigmas_denoise(req.steps, req.alpha, req.denoise);
 
-    gpu::fill_seeded_normal_f32(stream_.get(), latent.data(), latent_elems,
+    gpu::fill_seeded_normal(stream_.get(), latent.data(), latent_elems,
                                 req.seed);
     if (need_sdedit) {
-      gpu::flow_init_sdedit_f32(stream_.get(), init_latent.data(),
+      gpu::flow_init_sdedit(stream_.get(), init_latent.data(),
                                 latent.data(), latent_elems, sigmas[0]);
       latent = std::move(init_latent);
     } else {
@@ -303,15 +302,8 @@ I2IResult I2IRecipe::generate(const I2IRequest &req,
     stream_.synchronize();
     timings.prepare_cond_ms = elapsed_ms(t_prep0, Clock::now());
 
-#ifdef _WIN32
-    const int graph_max_tokens =
-        (gpu::query_device_arch(dev_) == gpu::GpuArch::SM86) ? 6144 : 12288;
-    const bool use_graph = req.use_cuda_graph && (req.steps >= 2) &&
-                           ((lat_h * lat_w + cond.ref_tokens) <=
-                            graph_max_tokens);
-#else
-    const bool use_graph = req.use_cuda_graph && (req.steps >= 2);
-#endif
+    const bool has_kernel_timeout = gpu::device_has_kernel_timeout(dev_);
+    bool use_graph = req.use_cuda_graph && (req.steps >= 2);
 
     auto upload_step_params = [&](int step_idx) {
       const float sigma = sigmas[static_cast<std::size_t>(step_idx)];
@@ -331,7 +323,7 @@ I2IResult I2IRecipe::generate(const I2IRequest &req,
       dit_ptr->forward_step_ptr(blas_.get(), stream_.get(), latent.data(),
                                 d_step_params.data(), cond, ws,
                                 velocity.data());
-      gpu::flow_euler_step_ptr_f32(stream_.get(), latent.data(),
+      gpu::flow_euler_step_ptr(stream_.get(), latent.data(),
                                    velocity.data(), latent_elems,
                                    d_step_params.data() + 3);
     };
@@ -377,6 +369,10 @@ I2IResult I2IRecipe::generate(const I2IRequest &req,
       }
 
       const double step_ms = elapsed_ms(ts0, Clock::now());
+      if (s == 0 && use_graph && has_kernel_timeout &&
+          step_ms >= gpu::KERNEL_TIMEOUT_CUDA_GRAPH_MAX_MS) {
+        use_graph = false;
+      }
       const double prog =
           0.12 + 0.80 * (static_cast<double>(s + 1) /
                          static_cast<double>(req.steps));

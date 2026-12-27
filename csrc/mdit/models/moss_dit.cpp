@@ -1,9 +1,9 @@
 #include "models/moss_dit.hpp"
 
 #include "cuda/arch_dispatch.hpp"
-#include "cuda/dit_ops.hpp"
-#include "cuda/half_traits.hpp"
-#include "cuda/int8_convrot.hpp"
+#include "cuda/dit/moss.hpp"
+#include "cuda/dit/common.hpp"
+#include "cuda/quant/int8_convrot.hpp"
 #include "cuda/runtime.hpp"
 
 #include <algorithm>
@@ -322,12 +322,12 @@ void read_tensor_to_f32(const SafeTensorsFile &st, const std::string &key,
   } else if (tm.dtype == TensorDType::BF16) {
     const auto *src = reinterpret_cast<const std::uint16_t *>(bytes.data());
     for (std::size_t i = 0; i < elems; ++i) {
-      dst[i] = gpu::bf16_bits_to_float(src[i]);
+      dst[i] = bf16_bits_to_float(src[i]);
     }
   } else if (tm.dtype == TensorDType::F16) {
     const auto *src = reinterpret_cast<const std::uint16_t *>(bytes.data());
     for (std::size_t i = 0; i < elems; ++i) {
-      dst[i] = gpu::f16_bits_to_float(src[i]);
+      dst[i] = f16_bits_to_float(src[i]);
     }
   } else {
     throw std::runtime_error("Unsupported MOSS-Image LoRA dtype for " + key);
@@ -411,7 +411,7 @@ MossImageDiT::MossImageDiT(DeviceId dev, cudaStream_t stream,
       if (merge_scratch.w_f32.size() < w_elems) {
         merge_scratch.w_f32 = gpu::DeviceBuffer<float>(dev_, w_elems);
       }
-      gpu::dequant_i8_rowwise_to_f32(stream, w.weight.data(), w.scale.data(),
+      gpu::dequant_i8_rowwise(stream, w.weight.data(), w.scale.data(),
                                      merge_scratch.w_f32.data(), w.n, w.k);
       gpu::check_cublas(cublasSetStream(blas_handle, stream),
                         "Set cuBLAS stream for MOSS LoRA merge");
@@ -465,7 +465,7 @@ MossImageDiT::MossImageDiT(DeviceId dev, cudaStream_t stream,
             "cuBLAS SGEMM MOSS ConvRot LoRA merge");
         ++merged_lora_patches_;
       }
-      gpu::quant_f32_rowwise_to_i8(stream, merge_scratch.w_f32.data(),
+      gpu::quant_rowwise_to_i8(stream, merge_scratch.w_f32.data(),
                                    w.weight.data(), w.scale.data(), w.n, w.k);
     }
 
@@ -689,34 +689,34 @@ MossConditioning MossImageDiT::prepare_conditioning(
 
   for (int b = 0; b < 2; ++b) {
     const auto &tb = text_blocks_[b];
-    gpu::rms_norm_bf16(stream, cond.txt_emb.data(), tb.norm1.data(), h.data(),
+    gpu::rms_norm(stream, cond.txt_emb.data(), tb.norm1.data(), h.data(),
                        txt_len, D, cfg_.norm_eps);
     gpu::bf16_linear(blas, stream, h.data(), tb.qkv_w.data(), tb.qkv_b.data(),
                      qkv.data(), txt_len, D, 3 * D);
-    gpu::split_qkv_rmsnorm_rope_128_bf16(
+    gpu::split_qkv_rmsnorm_rope_128(
         stream, qkv.data(), tb.q_norm.data(), tb.k_norm.data(), txt_cos,
         txt_sin, q.data(), k.data(), v.data(), txt_len, cfg_.num_heads,
         cfg_.norm_eps);
-    gpu::flash_attention_d128_bf16(
+    gpu::flash_attention_d128(
         q.data(), k.data(), v.data(), nullptr, a_out.data(), attn_ws, 1,
         txt_len, txt_len, cfg_.num_heads, cfg_.num_heads, gpu::GateMode::NONE,
         /*causal=*/false, /*prequantized_kv=*/false, stream);
     gpu::bf16_linear(blas, stream, a_out.data(), tb.proj_w.data(),
                      tb.proj_b.data(), h.data(), txt_len, D, D);
-    gpu::residual_add_bf16(stream, cond.txt_emb.data(), h.data(),
+    gpu::residual_add(stream, cond.txt_emb.data(), h.data(),
                            static_cast<std::size_t>(txt_len) * D);
 
-    gpu::rms_norm_bf16(stream, cond.txt_emb.data(), tb.norm2.data(), h.data(),
+    gpu::rms_norm(stream, cond.txt_emb.data(), tb.norm2.data(), h.data(),
                        txt_len, D, cfg_.norm_eps);
     gpu::bf16_linear(blas, stream, h.data(), tb.ffn_up_w.data(),
                      tb.ffn_up_b.data(), ffn_up.data(), txt_len, D, F);
     gpu::bf16_linear(blas, stream, h.data(), tb.ffn_gate_w.data(),
                      tb.ffn_gate_b.data(), ffn_gate.data(), txt_len, D, F);
-    gpu::situ_split_bf16(stream, ffn_up.data(), ffn_gate.data(), ffn_up.data(),
+    gpu::situ_split(stream, ffn_up.data(), ffn_gate.data(), ffn_up.data(),
                          txt_len, F);
     gpu::bf16_linear(blas, stream, ffn_up.data(), tb.ffn_down_w.data(),
                      tb.ffn_down_b.data(), h.data(), txt_len, F, D);
-    gpu::residual_add_bf16(stream, cond.txt_emb.data(), h.data(),
+    gpu::residual_add(stream, cond.txt_emb.data(), h.data(),
                            static_cast<std::size_t>(txt_len) * D);
   }
 
@@ -771,7 +771,7 @@ MossRefKV MossImageDiT::preprocess_refs(
   for (std::size_t r_idx = 0; r_idx < refs.size(); ++r_idx) {
     const auto &r = refs[r_idx];
     const int n = r.lat_h * r.lat_w;
-    gpu::nchw_f32_to_nhwc_bf16(stream, r.data_nchw_f32, ws.lat_io.data(),
+    gpu::nchw_to_nhwc(stream, r.data_nchw_f32, ws.lat_io.data(),
                                cfg_.latent_channels, r.lat_h, r.lat_w);
     gpu::bf16_linear(blas, stream, ws.lat_io.data(), video_embedder_w_.data(),
                      video_embedder_b_.data(),
@@ -788,11 +788,11 @@ MossRefKV MossImageDiT::preprocess_refs(
   gpu::DeviceBuffer<float> d_zero(dev_, 1);
   gpu::check_cuda(cudaMemsetAsync(d_zero.data(), 0, sizeof(float), stream),
                   "Zero timestep for MOSS preprocess_refs");
-  gpu::flux_timestep_embed_ptr_bf16(stream, d_zero.data(), ws.t_emb.data(),
+  gpu::sinusoidal_timestep_embed_ptr(stream, d_zero.data(), ws.t_emb.data(),
                                     256);
   gpu::bf16_linear(blas, stream, ws.t_emb.data(), time_emb_w0_.data(),
                    time_emb_b0_.data(), ws.t_hidden.data(), 1, 256, D);
-  gpu::silu_bf16_inplace(stream, ws.t_hidden.data(), D);
+  gpu::silu_inplace(stream, ws.t_hidden.data(), D);
   gpu::bf16_linear(blas, stream, ws.t_hidden.data(), time_emb_w2_.data(),
                    time_emb_b2_.data(), ws.vec.data(), 1, D, D);
   gpu::bf16_linear(blas, stream, ws.vec.data(), shared_mod_w_.data(),
@@ -813,14 +813,14 @@ MossRefKV MossImageDiT::preprocess_refs(
   for (int i = 0; i < cfg_.num_layers; ++i) {
     const auto &blk = layers_[static_cast<std::size_t>(i)];
 
-    gpu::fused_rmsnorm_adaln_convrot256_quant_i8(
+    gpu::fused_rmsnorm_adaln_convrot256_quant(
         stream, ws.joint.data(), blk.norm1.data(), scale1, shift1,
         ws.act_i8.data(), ws.act_scales.data(), ref_tokens, D, cfg_.norm_eps,
         padded_tokens);
-    gpu::int8_gemm_bf16(stream, ws.act_i8.data(), ws.act_scales.data(),
+    gpu::int8_gemm(stream, ws.act_i8.data(), ws.act_scales.data(),
                         blk.qkv.weight.data(), blk.qkv.scale.data(), nullptr,
                         nullptr, nullptr, ws.qkv_buf, ref_tokens, 3 * D, D);
-    gpu::split_qkv_rmsnorm_rope_128_bf16(
+    gpu::split_qkv_rmsnorm_rope_128(
         stream, ws.qkv_buf, blk.q_norm.data(), blk.k_norm.data(),
         rope_cos.data(), rope_sin.data(), ws.q_buf, ws.k_buf, ws.v_buf,
         ref_tokens, cfg_.num_heads, cfg_.norm_eps);
@@ -835,32 +835,32 @@ MossRefKV MossImageDiT::preprocess_refs(
                     "Store MOSS ref_kv V");
 
     if (i + 1 < cfg_.num_layers) {
-      gpu::flash_attention_d128_bf16(
+      gpu::flash_attention_d128(
           ws.q_buf, ws.k_buf, ws.v_buf, nullptr, ws.attn_out.data(), attn_ws, 1,
           ref_tokens, ref_tokens, cfg_.num_heads, cfg_.num_heads,
           gpu::GateMode::NONE, /*causal=*/false, /*prequantized_kv=*/false,
           stream);
-      gpu::convrot256_quant_rows_i8(stream, ws.attn_out.data(),
+      gpu::convrot256_quant_rows(stream, ws.attn_out.data(),
                                     ws.act_i8.data(), ws.act_scales.data(),
                                     ref_tokens, D, padded_tokens);
-      gpu::int8_gemm_bf16(stream, ws.act_i8.data(), ws.act_scales.data(),
+      gpu::int8_gemm(stream, ws.act_i8.data(), ws.act_scales.data(),
                           blk.o.weight.data(), blk.o.scale.data(), nullptr,
                           ws.joint.data(), gate1, ws.joint.data(), ref_tokens,
                           D, D);
 
-      gpu::fused_rmsnorm_adaln_convrot256_quant_i8(
+      gpu::fused_rmsnorm_adaln_convrot256_quant(
           stream, ws.joint.data(), blk.norm2.data(), scale2, shift2,
           ws.act_i8.data(), ws.act_scales.data(), ref_tokens, D, cfg_.norm_eps,
           padded_tokens);
-      gpu::int8_gemm_bf16(stream, ws.act_i8.data(), ws.act_scales.data(),
+      gpu::int8_gemm(stream, ws.act_i8.data(), ws.act_scales.data(),
                           blk.ffn_up_gate.weight.data(),
                           blk.ffn_up_gate.scale.data(), nullptr, nullptr,
                           nullptr, ws.up_gate_buf, ref_tokens, 2 * F, D);
-      gpu::fused_situ_convrot256_quant_i8(stream, ws.up_gate_buf,
+      gpu::fused_situ_convrot256_quant(stream, ws.up_gate_buf,
                                           ws.act_i8.data(),
                                           ws.act_scales.data(), ref_tokens, F,
                                           padded_tokens);
-      gpu::int8_gemm_bf16(stream, ws.act_i8.data(), ws.act_scales.data(),
+      gpu::int8_gemm(stream, ws.act_i8.data(), ws.act_scales.data(),
                           blk.ffn_down.weight.data(), blk.ffn_down.scale.data(),
                           nullptr, ws.joint.data(), gate2, ws.joint.data(),
                           ref_tokens, D, F);
@@ -898,11 +898,11 @@ void MossImageDiT::forward_step_ptr(cublasHandle_t blas, cudaStream_t stream,
   }
 
   // 1. Timestep embedding & shared block/head modulations (NO SiLU after time_embedding).
-  gpu::flux_timestep_embed_ptr_bf16(stream, d_timestep_x1000, ws.t_emb.data(),
+  gpu::sinusoidal_timestep_embed_ptr(stream, d_timestep_x1000, ws.t_emb.data(),
                                     256);
   gpu::bf16_linear(blas, stream, ws.t_emb.data(), time_emb_w0_.data(),
                    time_emb_b0_.data(), ws.t_hidden.data(), 1, 256, D);
-  gpu::silu_bf16_inplace(stream, ws.t_hidden.data(), D);
+  gpu::silu_inplace(stream, ws.t_hidden.data(), D);
   gpu::bf16_linear(blas, stream, ws.t_hidden.data(), time_emb_w2_.data(),
                    time_emb_b2_.data(), ws.vec.data(), 1, D, D);
 
@@ -921,7 +921,7 @@ void MossImageDiT::forward_step_ptr(cublasHandle_t blas, cudaStream_t stream,
   const __nv_bfloat16 *head_scale = ws.head_mod.data() + 1 * D;
 
   // 2. Embed noisy latent [128, H, W] -> [H*W, 3072] and concat precomputed text tokens.
-  gpu::nchw_f32_to_nhwc_bf16(stream, latent_in_f32, ws.lat_io.data(),
+  gpu::nchw_to_nhwc(stream, latent_in_f32, ws.lat_io.data(),
                              cfg_.latent_channels, cond.lat_h, cond.lat_w);
   gpu::bf16_linear(blas, stream, ws.lat_io.data(), video_embedder_w_.data(),
                    video_embedder_b_.data(), ws.joint.data(), img_tokens,
@@ -945,14 +945,14 @@ void MossImageDiT::forward_step_ptr(cublasHandle_t blas, cudaStream_t stream,
     const auto &blk = layers_[static_cast<std::size_t>(i)];
 
     // Attention sub-block
-    gpu::fused_rmsnorm_adaln_convrot256_quant_i8(
+    gpu::fused_rmsnorm_adaln_convrot256_quant(
         stream, ws.joint.data(), blk.norm1.data(), scale1, shift1,
         ws.act_i8.data(), ws.act_scales.data(), total_tokens, D, cfg_.norm_eps,
         padded_tokens);
-    gpu::int8_gemm_bf16(stream, ws.act_i8.data(), ws.act_scales.data(),
+    gpu::int8_gemm(stream, ws.act_i8.data(), ws.act_scales.data(),
                         blk.qkv.weight.data(), blk.qkv.scale.data(), nullptr,
                         nullptr, nullptr, ws.qkv_buf, total_tokens, 3 * D, D);
-    gpu::split_qkv_rmsnorm_rope_128_bf16(
+    gpu::split_qkv_rmsnorm_rope_128(
         stream, ws.qkv_buf, blk.q_norm.data(), blk.k_norm.data(),
         cond.rope_cos.data(), cond.rope_sin.data(), ws.q_buf, ws.k_buf,
         ws.v_buf, total_tokens, cfg_.num_heads, cfg_.norm_eps);
@@ -968,45 +968,45 @@ void MossImageDiT::forward_step_ptr(cublasHandle_t blas, cudaStream_t stream,
                           cudaMemcpyDeviceToDevice, stream),
           "Append MOSS ref_kv V");
     }
-    gpu::flash_attention_d128_bf16(
+    gpu::flash_attention_d128(
         ws.q_buf, ws.k_buf, ws.v_buf, nullptr, ws.attn_out.data(), attn_ws, 1,
         total_tokens, kv_tokens, cfg_.num_heads, cfg_.num_heads,
         gpu::GateMode::NONE, /*causal=*/false, /*prequantized_kv=*/false,
         stream);
-    gpu::convrot256_quant_rows_i8(stream, ws.attn_out.data(), ws.act_i8.data(),
+    gpu::convrot256_quant_rows(stream, ws.attn_out.data(), ws.act_i8.data(),
                                   ws.act_scales.data(), total_tokens, D,
                                   padded_tokens);
-    gpu::int8_gemm_bf16(stream, ws.act_i8.data(), ws.act_scales.data(),
+    gpu::int8_gemm(stream, ws.act_i8.data(), ws.act_scales.data(),
                         blk.o.weight.data(), blk.o.scale.data(), nullptr,
                         ws.joint.data(), gate1, ws.joint.data(), total_tokens,
                         D, D);
 
     // SiTU FFN sub-block
-    gpu::fused_rmsnorm_adaln_convrot256_quant_i8(
+    gpu::fused_rmsnorm_adaln_convrot256_quant(
         stream, ws.joint.data(), blk.norm2.data(), scale2, shift2,
         ws.act_i8.data(), ws.act_scales.data(), total_tokens, D, cfg_.norm_eps,
         padded_tokens);
-    gpu::int8_gemm_bf16(stream, ws.act_i8.data(), ws.act_scales.data(),
+    gpu::int8_gemm(stream, ws.act_i8.data(), ws.act_scales.data(),
                         blk.ffn_up_gate.weight.data(),
                         blk.ffn_up_gate.scale.data(), nullptr, nullptr, nullptr,
                         ws.up_gate_buf, total_tokens, 2 * F, D);
-    gpu::fused_situ_convrot256_quant_i8(stream, ws.up_gate_buf,
+    gpu::fused_situ_convrot256_quant(stream, ws.up_gate_buf,
                                         ws.act_i8.data(), ws.act_scales.data(),
                                         total_tokens, F, padded_tokens);
-    gpu::int8_gemm_bf16(stream, ws.act_i8.data(), ws.act_scales.data(),
+    gpu::int8_gemm(stream, ws.act_i8.data(), ws.act_scales.data(),
                         blk.ffn_down.weight.data(), blk.ffn_down.scale.data(),
                         nullptr, ws.joint.data(), gate2, ws.joint.data(),
                         total_tokens, D, F);
   }
 
   // 4. Final video head (image tokens 0..img_tokens-1 only).
-  gpu::rmsnorm_modulate_bf16(stream, ws.joint.data(), final_norm_w_.data(),
+  gpu::rmsnorm_modulate(stream, ws.joint.data(), final_norm_w_.data(),
                              head_scale, head_shift, ws.attn_out.data(),
                              img_tokens, D, cfg_.norm_eps);
   gpu::bf16_linear(blas, stream, ws.attn_out.data(), final_linear_w_.data(),
                    nullptr, ws.lat_io.data(), img_tokens, D,
                    cfg_.latent_channels);
-  gpu::nhwc_bf16_to_nchw_f32(stream, ws.lat_io.data(), velocity_out_f32,
+  gpu::nhwc_to_nchw(stream, ws.lat_io.data(), velocity_out_f32,
                              cfg_.latent_channels, cond.lat_h, cond.lat_w);
 }
 

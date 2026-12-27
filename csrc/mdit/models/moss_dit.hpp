@@ -1,7 +1,6 @@
 #pragma once
 
 #include "cuda/attention.hpp"
-#include "cuda/buffer.hpp"
 #include "models/weights_io.hpp"
 #include "types.hpp"
 

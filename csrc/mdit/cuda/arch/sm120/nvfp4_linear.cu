@@ -1,6 +1,6 @@
 #include "cuda/arch/sm120/mma.cuh"
-#include "cuda/nvfp4.hpp"
-#include "cuda/nvfp4_linear.hpp"
+#include "cuda/quant/nvfp4.hpp"
+#include "cuda/quant/nvfp4_linear.hpp"
 #include "cuda/runtime.hpp"
 
 #include <cuda_fp16.h>
@@ -14,7 +14,7 @@
 #include <utility>
 
 namespace mdit::gpu {
-namespace {
+namespace sm120 {
 
 __device__ __forceinline__ int swizzle_64b_chunk(int row, int chunk) {
   // 4 x 16B chunks per row (64 B = 16 banks): XOR by (row >> 1) & 3 makes
@@ -22,7 +22,7 @@ __device__ __forceinline__ int swizzle_64b_chunk(int row, int chunk) {
   return chunk ^ ((row >> 1) & 3);
 }
 
-template <auto KernelFn> void ensure_sm120_max_smem_carveout() {
+template <auto KernelFn> void ensure_max_smem_carveout() {
   static std::atomic<int> configured_mask{0};
   int device = 0;
   check_cuda(cudaGetDevice(&device), "Query CUDA device for SM120 SMEM");
@@ -65,7 +65,7 @@ __device__ __forceinline__ uint4 permute_w4a8_lanes_u4(uint4 raw) {
 
 // One-time load-phase tiling + lane-interleaving for W4A8 when N % 64 == 0 and
 // K % 64 == 0 (identical byte footprint, zero extra VRAM).
-__global__ void repack_nvfp4_w4a8_sm120_kernel(
+__global__ void repack_nvfp4_w4a8_kernel(
     const std::uint8_t *__restrict__ src_packed,
     const std::uint8_t *__restrict__ src_scales, uint4 *__restrict__ dst_packed,
     std::uint32_t *__restrict__ dst_scales, int in_features, int out_features) {
@@ -101,7 +101,7 @@ __global__ void repack_nvfp4_w4a8_sm120_kernel(
 // General W4A8 fallback kernel (unaligned K/N tails or K > 16384) with
 // periodic FP16->FP32 promotion every K=1024.
 template <bool HAS_BIAS, bool FULL_K64_N64, bool ACCUMULATE = false>
-__global__ __launch_bounds__(W4A8_THREADS, 3) void nvfp4_w4a8_sm120_kernel(
+__global__ __launch_bounds__(W4A8_THREADS, 3) void nvfp4_w4a8_kernel(
     const std::uint8_t *__restrict__ x_fp8, const float *__restrict__ x_scales,
     const std::uint8_t *__restrict__ w_packed,
     const std::uint8_t *__restrict__ w_scales, float scale_2_x256,
@@ -474,7 +474,7 @@ __global__ __launch_bounds__(W4A8_THREADS, 3) void nvfp4_w4a8_sm120_kernel(
 // 4 CTAs/SM (16 warps/SM) and eliminates all K-loop HADD2.F32 + FADD overhead.
 template <bool HAS_BIAS, bool ACCUMULATE = false>
 __global__
-__launch_bounds__(W4A8_THREADS, 4) void nvfp4_w4a8_fp16acc_sm120_kernel(
+__launch_bounds__(W4A8_THREADS, 4) void nvfp4_w4a8_fp16acc_kernel(
     const std::uint8_t *__restrict__ x_fp8,
     const float *__restrict__ x_row_scales,
     const std::uint8_t *__restrict__ w_packed,
@@ -764,7 +764,7 @@ constexpr int W4A8_128_WARP_M_TILES = W4A8_128_BM / 16; // 8 (128 rows)
 constexpr int W4A8_128_WARP_N_TILES = 2;                // 2 (16 cols/warp)
 constexpr int W4A8_128_CTA_GROUP_M = 8;
 
-__global__ void repack_nvfp4_w4a8_bk128_sm120_kernel(
+__global__ void repack_nvfp4_w4a8_bk128_kernel(
     const std::uint8_t *__restrict__ src_packed,
     const std::uint8_t *__restrict__ src_scales,
     uint4 *__restrict__ dst_packed_w, uint2 *__restrict__ dst_scales_u2,
@@ -831,7 +831,7 @@ __global__ void repack_nvfp4_w4a8_bk128_sm120_kernel(
 
 template <bool HAS_BIAS, bool ACCUMULATE, bool FULL_M, bool FULL_K128>
 __global__
-__launch_bounds__(W4A8_128_THREADS, 2) void nvfp4_w4a8_bk128_sm120_kernel(
+__launch_bounds__(W4A8_128_THREADS, 2) void nvfp4_w4a8_bk128_kernel(
     const std::uint8_t *__restrict__ x_fp8,
     const float *__restrict__ x_row_scales,
     const uint4 *__restrict__ w_repacked,
@@ -1185,7 +1185,7 @@ __launch_bounds__(W4A8_128_THREADS, 2) void nvfp4_w4a8_bk128_sm120_kernel(
 
 template <bool FULL_M>
 __global__
-__launch_bounds__(W4A8_128_THREADS, 2) void nvfp4_w4a8_bk128_lora_sm120_kernel(
+__launch_bounds__(W4A8_128_THREADS, 2) void nvfp4_w4a8_bk128_lora_kernel(
     const std::uint8_t *__restrict__ x_fp8,
     const float *__restrict__ x_row_scales,
     const uint4 *__restrict__ w_repacked,
@@ -1581,7 +1581,7 @@ __launch_bounds__(W4A8_128_THREADS, 2) void nvfp4_w4a8_bk128_lora_sm120_kernel(
 //     then accumulates the Base K-loop directly on top and writes Y once.
 // ============================================================================
 __global__
-__launch_bounds__(W4A8_THREADS, 4) void nvfp4_w4a8_fp16acc_lora_sm120_kernel(
+__launch_bounds__(W4A8_THREADS, 4) void nvfp4_w4a8_fp16acc_lora_kernel(
     const std::uint8_t *__restrict__ x_fp8,
     const float *__restrict__ x_row_scales,
     const std::uint8_t *__restrict__ w_packed,
@@ -1883,7 +1883,7 @@ constexpr int W4A4_CTA_GROUP_M = 8;
 // Converts [N, K/2] packed weights and [N, K/16] UE4M3 scales into contiguous
 // 128x128 tile blocks matching GEMM cp.async.cg.16 thread layout (0 extra
 // VRAM).
-__global__ void repack_nvfp4_w4a4_sm120_kernel(
+__global__ void repack_nvfp4_w4a4_kernel(
     const std::uint8_t *__restrict__ src_packed,
     const std::uint8_t *__restrict__ src_scales, uint4 *__restrict__ dst_packed,
     uint2 *__restrict__ dst_scales, int in_features, int out_features) {
@@ -1919,7 +1919,7 @@ __global__ void repack_nvfp4_w4a4_sm120_kernel(
 }
 
 template <bool HAS_BIAS, bool FULL_K128_N128>
-__global__ __launch_bounds__(W4A4_THREADS, 2) void nvfp4_w4a4_sm120_kernel(
+__global__ __launch_bounds__(W4A4_THREADS, 2) void nvfp4_w4a4_kernel(
     const std::uint8_t *__restrict__ x_packed,
     const std::uint8_t *__restrict__ x_scales,
     const float *__restrict__ x_row_scales,
@@ -2334,7 +2334,7 @@ __global__ __launch_bounds__(W4A4_THREADS, 2) void nvfp4_w4a4_sm120_kernel(
 //     (zero HBM read-modify-write of Y!). Both in_features, lora_rank, and
 //     out_features are multiples of 128 (all Krea2 DiT dims & padded LoRA ranks).
 // ============================================================================
-__global__ __launch_bounds__(W4A4_THREADS, 2) void nvfp4_w4a4_lora_sm120_kernel(
+__global__ __launch_bounds__(W4A4_THREADS, 2) void nvfp4_w4a4_lora_kernel(
     const std::uint8_t *__restrict__ x_packed,
     const std::uint8_t *__restrict__ x_scales,
     const float *__restrict__ x_row_scales,
@@ -2645,19 +2645,19 @@ __global__ __launch_bounds__(W4A4_THREADS, 2) void nvfp4_w4a4_lora_sm120_kernel(
 
 // ============================================================================
 // 3c. Fused W4A4 Gate+Up GEMM + SwiGLU Epilogue (SM 120a)
-//     Reuses the exact `repack_nvfp4_w4a4_sm120_kernel` 128x128 tile layout
+//     Reuses the exact `repack_nvfp4_w4a4_kernel` 128x128 tile layout
 //     (zero extra VRAM / zero repack changes!): each CTA computes 128 rows x
 //     64 mlp_cols of Gate (s_b[0..63], warps wn=0,1) and Up (s_b[64..127],
 //     warps wn=2,3) sharing s_a[2][128][4], exchanges 32-row halves via dead
 //     SMEM in FP32, computes silu(gate)*up -> BF16, and accumulates per-row
 //     FP8 scales via atomicMax for `quantize_rows_fp8_prescaled`.
 // ============================================================================
-__device__ __forceinline__ float silu_f32_sm120(float x) {
+__device__ __forceinline__ float silu_f32(float x) {
   return x * __frcp_rn(1.0F + __expf(-x));
 }
 
 template <bool FULL_M>
-__global__ __launch_bounds__(W4A4_THREADS, 2) void nvfp4_w4a4_swiglu_sm120_kernel(
+__global__ __launch_bounds__(W4A4_THREADS, 2) void nvfp4_w4a4_swiglu_kernel(
     const std::uint8_t *__restrict__ x_packed,
     const std::uint8_t *__restrict__ x_scales,
     const float *__restrict__ x_row_scales,
@@ -3008,16 +3008,16 @@ __global__ __launch_bounds__(W4A4_THREADS, 2) void nvfp4_w4a4_swiglu_sm120_kerne
                       &smem.epi.s_xchg[1][slot_r1][col_local])
                 : make_float2(acc[2 + m_loc][nt][2], acc[2 + m_loc][nt][3]);
         if (FULL_M || g_row0 < rows) {
-          const float v0 = silu_f32_sm120(g0.x * rs0_g) * (u0.x * rs0_u);
-          const float v1 = silu_f32_sm120(g0.y * rs0_g) * (u0.y * rs0_u);
+          const float v0 = silu_f32(g0.x * rs0_g) * (u0.x * rs0_u);
+          const float v1 = silu_f32(g0.y * rs0_g) * (u0.y * rs0_u);
           max0 = fmaxf(max0, fmaxf(fabsf(v0), fabsf(v1)));
           *reinterpret_cast<__nv_bfloat162 *>(
               y_swiglu + static_cast<std::size_t>(g_row0) * mlp_dim + col) =
               __floats2bfloat162_rn(v0, v1);
         }
         if (FULL_M || g_row1 < rows) {
-          const float v2 = silu_f32_sm120(g1.x * rs1_g) * (u1.x * rs1_u);
-          const float v3 = silu_f32_sm120(g1.y * rs1_g) * (u1.y * rs1_u);
+          const float v2 = silu_f32(g1.x * rs1_g) * (u1.x * rs1_u);
+          const float v3 = silu_f32(g1.y * rs1_g) * (u1.y * rs1_u);
           max1 = fmaxf(max1, fmaxf(fabsf(v2), fabsf(v3)));
           *reinterpret_cast<__nv_bfloat162 *>(
               y_swiglu + static_cast<std::size_t>(g_row1) * mlp_dim + col) =
@@ -3065,7 +3065,7 @@ constexpr int W8A8_BN = 64;
 constexpr int W8A8_BK = 64;
 constexpr int W8A8_THREADS = 128; // 4 warps: 2 M x 2 N
 
-__global__ __launch_bounds__(W8A8_THREADS, 4) void fp8_w8a8_sm120_kernel(
+__global__ __launch_bounds__(W8A8_THREADS, 4) void fp8_w8a8_kernel(
     const std::uint8_t *__restrict__ x_fp8,
     const float *__restrict__ x_row_scales,
     const std::uint8_t *__restrict__ w_fp8, float w_scale,
@@ -3237,29 +3237,31 @@ struct Sm120Nvfp4Weight {
   }
 };
 
-} // namespace
+} // namespace sm120
+
+using namespace sm120;
 
 template <>
-ActFormat Nvfp4ArchOps<GpuArch::SM120>::act_format(Nvfp4ActMode mode) {
+ActFormat Nvfp4ArchOps<GpuArch::SM120>::act_format(Nvfp4LinearMode mode) {
   switch (mode) {
-  case Nvfp4ActMode::W4A8:
+  case Nvfp4LinearMode::W4A8:
     return ActFormat::FP8;
-  case Nvfp4ActMode::W4A4:
+  case Nvfp4LinearMode::W4A4:
     return ActFormat::NVFP4;
   }
-  throw std::invalid_argument("Unsupported Nvfp4ActMode on SM 120.");
+  throw std::invalid_argument("Unsupported Nvfp4LinearMode on SM 120.");
 }
 
 template <>
 Nvfp4PreparedWeight Nvfp4ArchOps<GpuArch::SM120>::prepare_weight(
-    DeviceId device, cudaStream_t stream, Nvfp4ActMode mode,
+    DeviceId device, cudaStream_t stream, Nvfp4LinearMode mode,
     DeviceBuffer<std::uint8_t> &packed, DeviceBuffer<std::uint8_t> &scales_e4m3,
     float scale_2, int in_features, int out_features) {
   (void)act_format(mode);
   auto weight = std::make_unique<Sm120Nvfp4Weight>();
   weight->scale_2 = scale_2;
 
-  if (mode == Nvfp4ActMode::W4A8 && (out_features % W4A8_128_BN) == 0 &&
+  if (mode == Nvfp4LinearMode::W4A8 && (out_features % W4A8_128_BN) == 0 &&
       (in_features % W4A8_BK) == 0 && in_features <= 16384) {
     const std::size_t n_tiles = static_cast<std::size_t>(out_features / 8);
     const std::size_t num_k128 =
@@ -3274,19 +3276,19 @@ Nvfp4PreparedWeight Nvfp4ArchOps<GpuArch::SM120>::prepare_weight(
 
     const unsigned int rep_blocks =
         static_cast<unsigned int>((total_warps * 32U + 255U) / 256U);
-    repack_nvfp4_w4a8_bk128_sm120_kernel<<<rep_blocks, 256, 0, stream>>>(
+    repack_nvfp4_w4a8_bk128_kernel<<<rep_blocks, 256, 0, stream>>>(
         packed.data(), scales_e4m3.data(),
         reinterpret_cast<uint4 *>(weight->packed.data()),
         reinterpret_cast<uint2 *>(weight->scales_e4m3.data()), in_features,
         out_features);
     check_cuda(cudaPeekAtLastError(),
-               "Launch repack_nvfp4_w4a8_bk128_sm120_kernel");
+               "Launch repack_nvfp4_w4a8_bk128_kernel");
     check_cuda(cudaStreamSynchronize(stream),
-               "Sync repack_nvfp4_w4a8_bk128_sm120_kernel");
+               "Sync repack_nvfp4_w4a8_bk128_kernel");
 
     packed.reset();
     scales_e4m3.reset();
-  } else if (mode == Nvfp4ActMode::W4A8 && (in_features % W4A8_BK) == 0 &&
+  } else if (mode == Nvfp4LinearMode::W4A8 && (in_features % W4A8_BK) == 0 &&
              (out_features % W4A8_BN) == 0) {
     const std::size_t tiles_n =
         static_cast<std::size_t>(out_features / W4A8_BN);
@@ -3298,19 +3300,19 @@ Nvfp4PreparedWeight Nvfp4ArchOps<GpuArch::SM120>::prepare_weight(
         DeviceBuffer<std::uint8_t>(device, scales_e4m3.size());
     weight->tiled_w4a8 = true;
 
-    repack_nvfp4_w4a8_sm120_kernel<<<static_cast<unsigned int>(total_tiles),
+    repack_nvfp4_w4a8_kernel<<<static_cast<unsigned int>(total_tiles),
                                      W4A8_THREADS, 0, stream>>>(
         packed.data(), scales_e4m3.data(),
         reinterpret_cast<uint4 *>(weight->packed.data()),
         reinterpret_cast<std::uint32_t *>(weight->scales_e4m3.data()),
         in_features, out_features);
-    check_cuda(cudaPeekAtLastError(), "Launch repack_nvfp4_w4a8_sm120_kernel");
+    check_cuda(cudaPeekAtLastError(), "Launch repack_nvfp4_w4a8_kernel");
     check_cuda(cudaStreamSynchronize(stream),
-               "Sync repack_nvfp4_w4a8_sm120_kernel");
+               "Sync repack_nvfp4_w4a8_kernel");
 
     packed.reset();
     scales_e4m3.reset();
-  } else if (mode == Nvfp4ActMode::W4A4 && (in_features % W4A4_BK) == 0 &&
+  } else if (mode == Nvfp4LinearMode::W4A4 && (in_features % W4A4_BK) == 0 &&
              (out_features % W4A4_BN) == 0) {
     const std::size_t tiles_n =
         static_cast<std::size_t>(out_features / W4A4_BN);
@@ -3323,15 +3325,15 @@ Nvfp4PreparedWeight Nvfp4ArchOps<GpuArch::SM120>::prepare_weight(
         DeviceBuffer<std::uint8_t>(device, scales_e4m3.size());
     weight->tiled_w4a4 = true;
 
-    repack_nvfp4_w4a4_sm120_kernel<<<static_cast<unsigned int>(total_tiles),
+    repack_nvfp4_w4a4_kernel<<<static_cast<unsigned int>(total_tiles),
                                      W4A4_THREADS, 0, stream>>>(
         packed.data(), scales_e4m3.data(),
         reinterpret_cast<uint4 *>(weight->packed.data()),
         reinterpret_cast<uint2 *>(weight->scales_e4m3.data()), in_features,
         out_features);
-    check_cuda(cudaPeekAtLastError(), "Launch repack_nvfp4_w4a4_sm120_kernel");
+    check_cuda(cudaPeekAtLastError(), "Launch repack_nvfp4_w4a4_kernel");
     check_cuda(cudaStreamSynchronize(stream),
-               "Sync repack_nvfp4_w4a4_sm120_kernel");
+               "Sync repack_nvfp4_w4a4_kernel");
 
     // Release raw checkpoint buffers immediately so load VRAM stays flat.
     packed.reset();
@@ -3347,13 +3349,13 @@ Nvfp4PreparedWeight Nvfp4ArchOps<GpuArch::SM120>::prepare_weight(
 
 template <>
 void Nvfp4ArchOps<GpuArch::SM120>::linear_prequantized(
-    cudaStream_t stream, Nvfp4ActMode mode, QuantizedActView x_act,
+    cudaStream_t stream, Nvfp4LinearMode mode, QuantizedActView x_act,
     const Nvfp4PreparedWeight &weights, const __nv_bfloat16 *bias,
     __nv_bfloat16 *output, int rows, int in_features, int out_features) {
   const auto &w = *static_cast<const Sm120Nvfp4Weight *>(weights.payload());
   const bool has_bias = bias != nullptr;
 
-  if (mode == Nvfp4ActMode::W4A8) {
+  if (mode == Nvfp4LinearMode::W4A8) {
     const auto *x_fp8 = static_cast<const std::uint8_t *>(x_act.data);
     const int tiles_m = (rows + W4A8_BM - 1) / W4A8_BM;
     const int tiles_n = (out_features + W4A8_BN - 1) / W4A8_BN;
@@ -3371,45 +3373,45 @@ void Nvfp4ArchOps<GpuArch::SM120>::linear_prequantized(
       const bool full_m = (rows & (W4A8_128_BM - 1)) == 0;
       if (full_k128) {
         if (has_bias) {
-          ensure_sm120_max_smem_carveout<
-              nvfp4_w4a8_bk128_sm120_kernel<true, false, false, true>>();
-          nvfp4_w4a8_bk128_sm120_kernel<true, false, false, true>
+          ensure_max_smem_carveout<
+              nvfp4_w4a8_bk128_kernel<true, false, false, true>>();
+          nvfp4_w4a8_bk128_kernel<true, false, false, true>
               <<<grid128, block128, 0, stream>>>(
                   x_fp8, x_act.row_scales, w_u4, sc_u2, scale_2_x256, bias,
                   output, rows, in_features, out_features);
         } else if (full_m) {
-          ensure_sm120_max_smem_carveout<
-              nvfp4_w4a8_bk128_sm120_kernel<false, false, true, true>>();
-          nvfp4_w4a8_bk128_sm120_kernel<false, false, true, true>
+          ensure_max_smem_carveout<
+              nvfp4_w4a8_bk128_kernel<false, false, true, true>>();
+          nvfp4_w4a8_bk128_kernel<false, false, true, true>
               <<<grid128, block128, 0, stream>>>(
                   x_fp8, x_act.row_scales, w_u4, sc_u2, scale_2_x256, nullptr,
                   output, rows, in_features, out_features);
         } else {
-          ensure_sm120_max_smem_carveout<
-              nvfp4_w4a8_bk128_sm120_kernel<false, false, false, true>>();
-          nvfp4_w4a8_bk128_sm120_kernel<false, false, false, true>
+          ensure_max_smem_carveout<
+              nvfp4_w4a8_bk128_kernel<false, false, false, true>>();
+          nvfp4_w4a8_bk128_kernel<false, false, false, true>
               <<<grid128, block128, 0, stream>>>(
                   x_fp8, x_act.row_scales, w_u4, sc_u2, scale_2_x256, nullptr,
                   output, rows, in_features, out_features);
         }
       } else if (has_bias) {
-        ensure_sm120_max_smem_carveout<
-            nvfp4_w4a8_bk128_sm120_kernel<true, false, false, false>>();
-        nvfp4_w4a8_bk128_sm120_kernel<true, false, false, false>
+        ensure_max_smem_carveout<
+            nvfp4_w4a8_bk128_kernel<true, false, false, false>>();
+        nvfp4_w4a8_bk128_kernel<true, false, false, false>
             <<<grid128, block128, 0, stream>>>(x_fp8, x_act.row_scales, w_u4,
                                                sc_u2, scale_2_x256, bias,
                                                output, rows, in_features,
                                                out_features);
       } else {
-        ensure_sm120_max_smem_carveout<
-            nvfp4_w4a8_bk128_sm120_kernel<false, false, false, false>>();
-        nvfp4_w4a8_bk128_sm120_kernel<false, false, false, false>
+        ensure_max_smem_carveout<
+            nvfp4_w4a8_bk128_kernel<false, false, false, false>>();
+        nvfp4_w4a8_bk128_kernel<false, false, false, false>
             <<<grid128, block128, 0, stream>>>(x_fp8, x_act.row_scales, w_u4,
                                                sc_u2, scale_2_x256, nullptr,
                                                output, rows, in_features,
                                                out_features);
       }
-      check_cuda(cudaPeekAtLastError(), "Launch nvfp4_w4a8_bk128_sm120_kernel");
+      check_cuda(cudaPeekAtLastError(), "Launch nvfp4_w4a8_bk128_kernel");
       return;
     }
 
@@ -3417,43 +3419,43 @@ void Nvfp4ArchOps<GpuArch::SM120>::linear_prequantized(
                               ((out_features % W4A8_BN) == 0);
 
     if (has_bias && full_k64_n64 && in_features <= 16384) {
-      ensure_sm120_max_smem_carveout<
-          nvfp4_w4a8_fp16acc_sm120_kernel<true, false>>();
-      nvfp4_w4a8_fp16acc_sm120_kernel<true, false><<<grid, block, 0, stream>>>(
+      ensure_max_smem_carveout<
+          nvfp4_w4a8_fp16acc_kernel<true, false>>();
+      nvfp4_w4a8_fp16acc_kernel<true, false><<<grid, block, 0, stream>>>(
           x_fp8, x_act.row_scales, w.packed.data(), w.scales_e4m3.data(),
           scale_2_x256, bias, output, rows, in_features, out_features);
     } else if (!has_bias && full_k64_n64 && in_features <= 16384) {
-      ensure_sm120_max_smem_carveout<
-          nvfp4_w4a8_fp16acc_sm120_kernel<false, false>>();
-      nvfp4_w4a8_fp16acc_sm120_kernel<false, false><<<grid, block, 0, stream>>>(
+      ensure_max_smem_carveout<
+          nvfp4_w4a8_fp16acc_kernel<false, false>>();
+      nvfp4_w4a8_fp16acc_kernel<false, false><<<grid, block, 0, stream>>>(
           x_fp8, x_act.row_scales, w.packed.data(), w.scales_e4m3.data(),
           scale_2_x256, nullptr, output, rows, in_features, out_features);
     } else if (has_bias && full_k64_n64) {
-      ensure_sm120_max_smem_carveout<nvfp4_w4a8_sm120_kernel<true, true>>();
-      nvfp4_w4a8_sm120_kernel<true, true><<<grid, block, 0, stream>>>(
+      ensure_max_smem_carveout<nvfp4_w4a8_kernel<true, true>>();
+      nvfp4_w4a8_kernel<true, true><<<grid, block, 0, stream>>>(
           x_fp8, x_act.row_scales, w.packed.data(), w.scales_e4m3.data(),
           scale_2_x256, bias, output, rows, in_features, out_features);
     } else if (!has_bias && full_k64_n64) {
-      ensure_sm120_max_smem_carveout<nvfp4_w4a8_sm120_kernel<false, true>>();
-      nvfp4_w4a8_sm120_kernel<false, true><<<grid, block, 0, stream>>>(
+      ensure_max_smem_carveout<nvfp4_w4a8_kernel<false, true>>();
+      nvfp4_w4a8_kernel<false, true><<<grid, block, 0, stream>>>(
           x_fp8, x_act.row_scales, w.packed.data(), w.scales_e4m3.data(),
           scale_2_x256, nullptr, output, rows, in_features, out_features);
     } else if (has_bias) {
-      ensure_sm120_max_smem_carveout<nvfp4_w4a8_sm120_kernel<true, false>>();
-      nvfp4_w4a8_sm120_kernel<true, false><<<grid, block, 0, stream>>>(
+      ensure_max_smem_carveout<nvfp4_w4a8_kernel<true, false>>();
+      nvfp4_w4a8_kernel<true, false><<<grid, block, 0, stream>>>(
           x_fp8, x_act.row_scales, w.packed.data(), w.scales_e4m3.data(),
           scale_2_x256, bias, output, rows, in_features, out_features);
     } else {
-      ensure_sm120_max_smem_carveout<nvfp4_w4a8_sm120_kernel<false, false>>();
-      nvfp4_w4a8_sm120_kernel<false, false><<<grid, block, 0, stream>>>(
+      ensure_max_smem_carveout<nvfp4_w4a8_kernel<false, false>>();
+      nvfp4_w4a8_kernel<false, false><<<grid, block, 0, stream>>>(
           x_fp8, x_act.row_scales, w.packed.data(), w.scales_e4m3.data(),
           scale_2_x256, nullptr, output, rows, in_features, out_features);
     }
-    check_cuda(cudaPeekAtLastError(), "Launch nvfp4_w4a8_sm120_kernel");
+    check_cuda(cudaPeekAtLastError(), "Launch nvfp4_w4a8_kernel");
     return;
   }
 
-  if (mode == Nvfp4ActMode::W4A4) {
+  if (mode == Nvfp4LinearMode::W4A4) {
     const auto *x_packed = static_cast<const std::uint8_t *>(x_act.data);
     const auto *x_scales =
         static_cast<const std::uint8_t *>(x_act.block_scales);
@@ -3466,43 +3468,43 @@ void Nvfp4ArchOps<GpuArch::SM120>::linear_prequantized(
                                 ((out_features % W4A4_BN) == 0);
 
     if (has_bias && full_k128_n128) {
-      ensure_sm120_max_smem_carveout<nvfp4_w4a4_sm120_kernel<true, true>>();
-      nvfp4_w4a4_sm120_kernel<true, true><<<grid, block, 0, stream>>>(
+      ensure_max_smem_carveout<nvfp4_w4a4_kernel<true, true>>();
+      nvfp4_w4a4_kernel<true, true><<<grid, block, 0, stream>>>(
           x_packed, x_scales, x_act.row_scales, w.packed.data(),
           w.scales_e4m3.data(), w.scale_2, bias, output, rows, in_features,
           out_features);
     } else if (!has_bias && full_k128_n128) {
-      ensure_sm120_max_smem_carveout<nvfp4_w4a4_sm120_kernel<false, true>>();
-      nvfp4_w4a4_sm120_kernel<false, true><<<grid, block, 0, stream>>>(
+      ensure_max_smem_carveout<nvfp4_w4a4_kernel<false, true>>();
+      nvfp4_w4a4_kernel<false, true><<<grid, block, 0, stream>>>(
           x_packed, x_scales, x_act.row_scales, w.packed.data(),
           w.scales_e4m3.data(), w.scale_2, nullptr, output, rows, in_features,
           out_features);
     } else if (has_bias) {
-      ensure_sm120_max_smem_carveout<nvfp4_w4a4_sm120_kernel<true, false>>();
-      nvfp4_w4a4_sm120_kernel<true, false><<<grid, block, 0, stream>>>(
+      ensure_max_smem_carveout<nvfp4_w4a4_kernel<true, false>>();
+      nvfp4_w4a4_kernel<true, false><<<grid, block, 0, stream>>>(
           x_packed, x_scales, x_act.row_scales, w.packed.data(),
           w.scales_e4m3.data(), w.scale_2, bias, output, rows, in_features,
           out_features);
     } else {
-      ensure_sm120_max_smem_carveout<nvfp4_w4a4_sm120_kernel<false, false>>();
-      nvfp4_w4a4_sm120_kernel<false, false><<<grid, block, 0, stream>>>(
+      ensure_max_smem_carveout<nvfp4_w4a4_kernel<false, false>>();
+      nvfp4_w4a4_kernel<false, false><<<grid, block, 0, stream>>>(
           x_packed, x_scales, x_act.row_scales, w.packed.data(),
           w.scales_e4m3.data(), w.scale_2, nullptr, output, rows, in_features,
           out_features);
     }
-    check_cuda(cudaPeekAtLastError(), "Launch nvfp4_w4a4_sm120_kernel");
+    check_cuda(cudaPeekAtLastError(), "Launch nvfp4_w4a4_kernel");
     return;
   }
 
-  throw std::invalid_argument("Unsupported Nvfp4ActMode on SM 120.");
+  throw std::invalid_argument("Unsupported Nvfp4LinearMode on SM 120.");
 }
 
 template <>
 void Nvfp4ArchOps<GpuArch::SM120>::linear_prequantized_add(
-    cudaStream_t stream, Nvfp4ActMode mode, QuantizedActView x_act,
+    cudaStream_t stream, Nvfp4LinearMode mode, QuantizedActView x_act,
     const Nvfp4PreparedWeight &weights, __nv_bfloat16 *output, int rows,
     int in_features, int out_features) {
-  if (mode != Nvfp4ActMode::W4A8) {
+  if (mode != Nvfp4LinearMode::W4A8) {
     throw std::invalid_argument(
         "SM 120 linear_prequantized_add currently supports W4A8 only.");
   }
@@ -3521,24 +3523,24 @@ void Nvfp4ArchOps<GpuArch::SM120>::linear_prequantized_add(
     const auto *w_u4 = reinterpret_cast<const uint4 *>(w.packed.data());
     const auto *sc_u2 = reinterpret_cast<const uint2 *>(w.scales_e4m3.data());
     if ((in_features & (W4A8_128_BK - 1)) == 0) {
-      ensure_sm120_max_smem_carveout<
-          nvfp4_w4a8_bk128_sm120_kernel<false, true, false, true>>();
-      nvfp4_w4a8_bk128_sm120_kernel<false, true, false, true>
+      ensure_max_smem_carveout<
+          nvfp4_w4a8_bk128_kernel<false, true, false, true>>();
+      nvfp4_w4a8_bk128_kernel<false, true, false, true>
           <<<grid128, block128, 0, stream>>>(x_fp8, x_act.row_scales, w_u4,
                                              sc_u2, scale_2_x256, nullptr,
                                              output, rows, in_features,
                                              out_features);
     } else {
-      ensure_sm120_max_smem_carveout<
-          nvfp4_w4a8_bk128_sm120_kernel<false, true, false, false>>();
-      nvfp4_w4a8_bk128_sm120_kernel<false, true, false, false>
+      ensure_max_smem_carveout<
+          nvfp4_w4a8_bk128_kernel<false, true, false, false>>();
+      nvfp4_w4a8_bk128_kernel<false, true, false, false>
           <<<grid128, block128, 0, stream>>>(x_fp8, x_act.row_scales, w_u4,
                                              sc_u2, scale_2_x256, nullptr,
                                              output, rows, in_features,
                                              out_features);
     }
     check_cuda(cudaPeekAtLastError(),
-               "Launch nvfp4_w4a8_bk128_sm120_kernel (add)");
+               "Launch nvfp4_w4a8_bk128_kernel (add)");
     return;
   }
 
@@ -3546,37 +3548,37 @@ void Nvfp4ArchOps<GpuArch::SM120>::linear_prequantized_add(
                             ((out_features % W4A8_BN) == 0);
 
   if (full_k64_n64 && in_features <= 16384) {
-    ensure_sm120_max_smem_carveout<
-        nvfp4_w4a8_fp16acc_sm120_kernel<false, true>>();
-    nvfp4_w4a8_fp16acc_sm120_kernel<false, true><<<grid, block, 0, stream>>>(
+    ensure_max_smem_carveout<
+        nvfp4_w4a8_fp16acc_kernel<false, true>>();
+    nvfp4_w4a8_fp16acc_kernel<false, true><<<grid, block, 0, stream>>>(
         x_fp8, x_act.row_scales, w.packed.data(), w.scales_e4m3.data(),
         scale_2_x256, nullptr, output, rows, in_features, out_features);
   } else if (full_k64_n64) {
-    ensure_sm120_max_smem_carveout<
-        nvfp4_w4a8_sm120_kernel<false, true, true>>();
-    nvfp4_w4a8_sm120_kernel<false, true, true><<<grid, block, 0, stream>>>(
+    ensure_max_smem_carveout<
+        nvfp4_w4a8_kernel<false, true, true>>();
+    nvfp4_w4a8_kernel<false, true, true><<<grid, block, 0, stream>>>(
         x_fp8, x_act.row_scales, w.packed.data(), w.scales_e4m3.data(),
         scale_2_x256, nullptr, output, rows, in_features, out_features);
   } else {
-    ensure_sm120_max_smem_carveout<
-        nvfp4_w4a8_sm120_kernel<false, false, true>>();
-    nvfp4_w4a8_sm120_kernel<false, false, true><<<grid, block, 0, stream>>>(
+    ensure_max_smem_carveout<
+        nvfp4_w4a8_kernel<false, false, true>>();
+    nvfp4_w4a8_kernel<false, false, true><<<grid, block, 0, stream>>>(
         x_fp8, x_act.row_scales, w.packed.data(), w.scales_e4m3.data(),
         scale_2_x256, nullptr, output, rows, in_features, out_features);
   }
-  check_cuda(cudaPeekAtLastError(), "Launch nvfp4_w4a8_sm120_kernel (add)");
+  check_cuda(cudaPeekAtLastError(), "Launch nvfp4_w4a8_kernel (add)");
 }
 
 template <>
 void Nvfp4ArchOps<GpuArch::SM120>::linear_prequantized_with_lora(
-    cudaStream_t stream, Nvfp4ActMode mode, QuantizedActView x_act,
+    cudaStream_t stream, Nvfp4LinearMode mode, QuantizedActView x_act,
     const Nvfp4PreparedWeight &weights, QuantizedActView h_act,
     const Nvfp4PreparedWeight &lora_b, int lora_rank, __nv_bfloat16 *output,
     int rows, int in_features, int out_features) {
   const auto &w = *static_cast<const Sm120Nvfp4Weight *>(weights.payload());
   const auto &b = *static_cast<const Sm120Nvfp4Weight *>(lora_b.payload());
 
-  if (mode == Nvfp4ActMode::W4A8) {
+  if (mode == Nvfp4LinearMode::W4A8) {
     if (w.tiled_bk128 && b.tiled_bk128 && (in_features % W4A8_128_BK) == 0 &&
         (lora_rank % W4A8_BK) == 0 && (out_features % W4A8_128_BN) == 0 &&
         in_features <= 16384 && lora_rank <= 16384) {
@@ -3589,17 +3591,17 @@ void Nvfp4ArchOps<GpuArch::SM120>::linear_prequantized_with_lora(
       const auto *b_u4 = reinterpret_cast<const uint4 *>(b.packed.data());
       const auto *b_sc = reinterpret_cast<const uint2 *>(b.scales_e4m3.data());
       if ((rows & (W4A8_128_BM - 1)) == 0) {
-        ensure_sm120_max_smem_carveout<nvfp4_w4a8_bk128_lora_sm120_kernel<true>>();
-        nvfp4_w4a8_bk128_lora_sm120_kernel<true><<<grid, block, 0, stream>>>(
+        ensure_max_smem_carveout<nvfp4_w4a8_bk128_lora_kernel<true>>();
+        nvfp4_w4a8_bk128_lora_kernel<true><<<grid, block, 0, stream>>>(
             static_cast<const std::uint8_t *>(x_act.data), x_act.row_scales,
             w_u4, w_sc, w.scale_2 * 256.0F,
             static_cast<const std::uint8_t *>(h_act.data), h_act.row_scales,
             b_u4, b_sc, b.scale_2 * 256.0F, output, rows, in_features,
             lora_rank, out_features);
       } else {
-        ensure_sm120_max_smem_carveout<
-            nvfp4_w4a8_bk128_lora_sm120_kernel<false>>();
-        nvfp4_w4a8_bk128_lora_sm120_kernel<false><<<grid, block, 0, stream>>>(
+        ensure_max_smem_carveout<
+            nvfp4_w4a8_bk128_lora_kernel<false>>();
+        nvfp4_w4a8_bk128_lora_kernel<false><<<grid, block, 0, stream>>>(
             static_cast<const std::uint8_t *>(x_act.data), x_act.row_scales,
             w_u4, w_sc, w.scale_2 * 256.0F,
             static_cast<const std::uint8_t *>(h_act.data), h_act.row_scales,
@@ -3607,7 +3609,7 @@ void Nvfp4ArchOps<GpuArch::SM120>::linear_prequantized_with_lora(
             lora_rank, out_features);
       }
       check_cuda(cudaPeekAtLastError(),
-                 "Launch nvfp4_w4a8_bk128_lora_sm120_kernel");
+                 "Launch nvfp4_w4a8_bk128_lora_kernel");
       return;
     }
 
@@ -3624,19 +3626,19 @@ void Nvfp4ArchOps<GpuArch::SM120>::linear_prequantized_with_lora(
     const int tiles_n = out_features / W4A8_BN;
     const dim3 grid(static_cast<unsigned int>(tiles_m * tiles_n));
     const dim3 block(W4A8_THREADS);
-    ensure_sm120_max_smem_carveout<nvfp4_w4a8_fp16acc_lora_sm120_kernel>();
-    nvfp4_w4a8_fp16acc_lora_sm120_kernel<<<grid, block, 0, stream>>>(
+    ensure_max_smem_carveout<nvfp4_w4a8_fp16acc_lora_kernel>();
+    nvfp4_w4a8_fp16acc_lora_kernel<<<grid, block, 0, stream>>>(
         static_cast<const std::uint8_t *>(x_act.data), x_act.row_scales,
         w.packed.data(), w.scales_e4m3.data(), w.scale_2 * 256.0F,
         static_cast<const std::uint8_t *>(h_act.data), h_act.row_scales,
         b.packed.data(), b.scales_e4m3.data(), b.scale_2 * 256.0F, output, rows,
         in_features, lora_rank, out_features);
     check_cuda(cudaPeekAtLastError(),
-               "Launch nvfp4_w4a8_fp16acc_lora_sm120_kernel");
+               "Launch nvfp4_w4a8_fp16acc_lora_kernel");
     return;
   }
 
-  if (mode == Nvfp4ActMode::W4A4) {
+  if (mode == Nvfp4LinearMode::W4A4) {
     if (!w.tiled_w4a4 || !b.tiled_w4a4 || (in_features % W4A4_BK) != 0 ||
         (lora_rank % W4A4_BK) != 0 || (out_features % W4A4_BN) != 0) {
       throw std::invalid_argument(
@@ -3646,8 +3648,8 @@ void Nvfp4ArchOps<GpuArch::SM120>::linear_prequantized_with_lora(
     const int tiles_n = out_features / W4A4_BN;
     const dim3 grid(static_cast<unsigned int>(tiles_m * tiles_n));
     const dim3 block(W4A4_THREADS);
-    ensure_sm120_max_smem_carveout<nvfp4_w4a4_lora_sm120_kernel>();
-    nvfp4_w4a4_lora_sm120_kernel<<<grid, block, 0, stream>>>(
+    ensure_max_smem_carveout<nvfp4_w4a4_lora_kernel>();
+    nvfp4_w4a4_lora_kernel<<<grid, block, 0, stream>>>(
         static_cast<const std::uint8_t *>(x_act.data),
         static_cast<const std::uint8_t *>(x_act.block_scales), x_act.row_scales,
         w.packed.data(), w.scales_e4m3.data(), w.scale_2,
@@ -3655,7 +3657,7 @@ void Nvfp4ArchOps<GpuArch::SM120>::linear_prequantized_with_lora(
         static_cast<const std::uint8_t *>(h_act.block_scales), h_act.row_scales,
         b.packed.data(), b.scales_e4m3.data(), b.scale_2, output, rows,
         in_features, lora_rank, out_features);
-    check_cuda(cudaPeekAtLastError(), "Launch nvfp4_w4a4_lora_sm120_kernel");
+    check_cuda(cudaPeekAtLastError(), "Launch nvfp4_w4a4_lora_kernel");
     return;
   }
 
@@ -3664,10 +3666,10 @@ void Nvfp4ArchOps<GpuArch::SM120>::linear_prequantized_with_lora(
 
 template <>
 bool Nvfp4ArchOps<GpuArch::SM120>::linear_prequantized_swiglu(
-    cudaStream_t stream, Nvfp4ActMode mode, QuantizedActView x_act,
+    cudaStream_t stream, Nvfp4LinearMode mode, QuantizedActView x_act,
     const Nvfp4PreparedWeight &weights, __nv_bfloat16 *mlp_act_bf16,
     float *out_row_scales, int rows, int in_features, int mlp_dim) {
-  if (mode != Nvfp4ActMode::W4A4) {
+  if (mode != Nvfp4LinearMode::W4A4) {
     return false;
   }
   const auto &w = *static_cast<const Sm120Nvfp4Weight *>(weights.payload());
@@ -3691,8 +3693,8 @@ bool Nvfp4ArchOps<GpuArch::SM120>::linear_prequantized_swiglu(
   const dim3 grid(static_cast<unsigned int>(tiles_m * tiles_n));
   const dim3 block(W4A4_THREADS);
   if ((rows & (W4A4_BM - 1)) == 0) {
-    ensure_sm120_max_smem_carveout<nvfp4_w4a4_swiglu_sm120_kernel<true>>();
-    nvfp4_w4a4_swiglu_sm120_kernel<true><<<grid, block, 0, stream>>>(
+    ensure_max_smem_carveout<nvfp4_w4a4_swiglu_kernel<true>>();
+    nvfp4_w4a4_swiglu_kernel<true><<<grid, block, 0, stream>>>(
         static_cast<const std::uint8_t *>(x_act.data),
         static_cast<const std::uint8_t *>(x_act.block_scales), x_act.row_scales,
         w.packed.data(), w.scales_e4m3.data(), w.scale_2,
@@ -3700,8 +3702,8 @@ bool Nvfp4ArchOps<GpuArch::SM120>::linear_prequantized_swiglu(
         w.scales_e4m3.data() + half_scales_bytes, w.scale_2, mlp_act_bf16,
         out_row_scales, rows, in_features, mlp_dim);
   } else {
-    ensure_sm120_max_smem_carveout<nvfp4_w4a4_swiglu_sm120_kernel<false>>();
-    nvfp4_w4a4_swiglu_sm120_kernel<false><<<grid, block, 0, stream>>>(
+    ensure_max_smem_carveout<nvfp4_w4a4_swiglu_kernel<false>>();
+    nvfp4_w4a4_swiglu_kernel<false><<<grid, block, 0, stream>>>(
         static_cast<const std::uint8_t *>(x_act.data),
         static_cast<const std::uint8_t *>(x_act.block_scales), x_act.row_scales,
         w.packed.data(), w.scales_e4m3.data(), w.scale_2,
@@ -3709,17 +3711,17 @@ bool Nvfp4ArchOps<GpuArch::SM120>::linear_prequantized_swiglu(
         w.scales_e4m3.data() + half_scales_bytes, w.scale_2, mlp_act_bf16,
         out_row_scales, rows, in_features, mlp_dim);
   }
-  check_cuda(cudaPeekAtLastError(), "Launch nvfp4_w4a4_swiglu_sm120_kernel");
+  check_cuda(cudaPeekAtLastError(), "Launch nvfp4_w4a4_swiglu_kernel");
   return true;
 }
 
 template <>
 bool Nvfp4ArchOps<GpuArch::SM120>::linear_prequantized_swiglu_split(
-    cudaStream_t stream, Nvfp4ActMode mode, QuantizedActView x_act,
+    cudaStream_t stream, Nvfp4LinearMode mode, QuantizedActView x_act,
     const Nvfp4PreparedWeight &w_gate, const Nvfp4PreparedWeight &w_up,
     __nv_bfloat16 *mlp_act_bf16, float *out_row_scales, int rows,
     int in_features, int mlp_dim) {
-  if (mode != Nvfp4ActMode::W4A4) {
+  if (mode != Nvfp4LinearMode::W4A4) {
     return false;
   }
   const auto &wg = *static_cast<const Sm120Nvfp4Weight *>(w_gate.payload());
@@ -3737,16 +3739,16 @@ bool Nvfp4ArchOps<GpuArch::SM120>::linear_prequantized_swiglu_split(
   const dim3 grid(static_cast<unsigned int>(tiles_m * tiles_n));
   const dim3 block(W4A4_THREADS);
   if ((rows & (W4A4_BM - 1)) == 0) {
-    ensure_sm120_max_smem_carveout<nvfp4_w4a4_swiglu_sm120_kernel<true>>();
-    nvfp4_w4a4_swiglu_sm120_kernel<true><<<grid, block, 0, stream>>>(
+    ensure_max_smem_carveout<nvfp4_w4a4_swiglu_kernel<true>>();
+    nvfp4_w4a4_swiglu_kernel<true><<<grid, block, 0, stream>>>(
         static_cast<const std::uint8_t *>(x_act.data),
         static_cast<const std::uint8_t *>(x_act.block_scales), x_act.row_scales,
         wg.packed.data(), wg.scales_e4m3.data(), wg.scale_2, wu.packed.data(),
         wu.scales_e4m3.data(), wu.scale_2, mlp_act_bf16, out_row_scales, rows,
         in_features, mlp_dim);
   } else {
-    ensure_sm120_max_smem_carveout<nvfp4_w4a4_swiglu_sm120_kernel<false>>();
-    nvfp4_w4a4_swiglu_sm120_kernel<false><<<grid, block, 0, stream>>>(
+    ensure_max_smem_carveout<nvfp4_w4a4_swiglu_kernel<false>>();
+    nvfp4_w4a4_swiglu_kernel<false><<<grid, block, 0, stream>>>(
         static_cast<const std::uint8_t *>(x_act.data),
         static_cast<const std::uint8_t *>(x_act.block_scales), x_act.row_scales,
         wg.packed.data(), wg.scales_e4m3.data(), wg.scale_2, wu.packed.data(),
@@ -3754,7 +3756,7 @@ bool Nvfp4ArchOps<GpuArch::SM120>::linear_prequantized_swiglu_split(
         in_features, mlp_dim);
   }
   check_cuda(cudaPeekAtLastError(),
-             "Launch nvfp4_w4a4_swiglu_sm120_kernel (split)");
+             "Launch nvfp4_w4a4_swiglu_kernel (split)");
   return true;
 }
 
@@ -3771,10 +3773,10 @@ void Nvfp4ArchOps<GpuArch::SM120>::linear_fp8_w8a8(
   const int tiles_n = out_features / W8A8_BN;
   const dim3 grid(static_cast<unsigned int>(tiles_m * tiles_n));
   const dim3 block(W8A8_THREADS);
-  fp8_w8a8_sm120_kernel<<<grid, block, 0, stream>>>(
+  fp8_w8a8_kernel<<<grid, block, 0, stream>>>(
       x_fp8, x_row_scales, w_fp8, w_scale, output, rows, in_features,
       out_features);
-  check_cuda(cudaPeekAtLastError(), "Launch fp8_w8a8_sm120_kernel");
+  check_cuda(cudaPeekAtLastError(), "Launch fp8_w8a8_kernel");
 }
 
 template <>

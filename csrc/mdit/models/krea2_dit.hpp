@@ -1,9 +1,8 @@
 #pragma once
 
 #include "cuda/attention.hpp"
-#include "cuda/buffer.hpp"
-#include "cuda/dit_ops.hpp"
-#include "cuda/nvfp4_linear.hpp"
+#include "cuda/dit/common.hpp"
+#include "cuda/quant/nvfp4_linear.hpp"
 #include "models/weights_io.hpp"
 #include "types.hpp"
 

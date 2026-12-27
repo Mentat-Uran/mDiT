@@ -6,7 +6,7 @@
 namespace mdit::gpu {
 
 // Qwen3.5-9B zero-centered RMSNorm: out = rmsnorm(x, eps) * (1 + weight).
-void qwen35_rmsnorm_add1_bf16(cudaStream_t stream, const __nv_bfloat16 *x,
+void qwen35_rmsnorm_add1(cudaStream_t stream, const __nv_bfloat16 *x,
                               const __nv_bfloat16 *weight, __nv_bfloat16 *out,
                               int rows, int cols, float eps);
 
@@ -14,7 +14,7 @@ void qwen35_rmsnorm_add1_bf16(cudaStream_t stream, const __nv_bfloat16 *x,
 // `in_qkv`:  [seq_len, conv_dim] BF16
 // `weight`:  [conv_dim, 4] BF16 (PyTorch Conv1d [conv_dim, 1, 4], w[0] is t-3, w[3] is t)
 // `out_qkv`: [seq_len, conv_dim] BF16
-void qwen35_causal_conv1d_silu_bf16(cudaStream_t stream,
+void qwen35_causal_conv1d_silu(cudaStream_t stream,
                                     const __nv_bfloat16 *in_qkv,
                                     const __nv_bfloat16 *weight,
                                     __nv_bfloat16 *out_qkv, int seq_len,
@@ -28,7 +28,7 @@ void qwen35_causal_conv1d_silu_bf16(cudaStream_t stream,
 //   norm_w: [D] FP32 (standard RMSNorm weight, NOT +1)
 //   out: [seq_len, num_v_heads * D] BF16
 // Supports num_k_heads=16, num_v_heads=32, D=128.
-void qwen35_gated_delta_rule_bf16(
+void qwen35_gated_delta_rule(
     cudaStream_t stream, const __nv_bfloat16 *qkv_conv,
     const __nv_bfloat16 *a_in, const __nv_bfloat16 *b_in, const float *a_log,
     const __nv_bfloat16 *dt_bias, const __nv_bfloat16 *z_gate,
@@ -44,7 +44,7 @@ void qwen35_gated_delta_rule_bf16(
 //   q_norm, k_norm: [head_dim] BF16 (zero-centered -> 1 + w)
 //   rope_cos, rope_sin: [seq_len, rotary_dim/2] FP32
 //   out: [seq_len, num_heads * head_dim] BF16
-void qwen35_gated_attention_d256_bf16(
+void qwen35_gated_attention_d256(
     cudaStream_t stream, __nv_bfloat16 *qg, __nv_bfloat16 *k,
     const __nv_bfloat16 *v, const __nv_bfloat16 *q_norm,
     const __nv_bfloat16 *k_norm, const float *rope_cos, const float *rope_sin,

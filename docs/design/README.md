@@ -40,7 +40,7 @@ flowchart TD
     subgraph CPP["csrc/ — 静态 C++20 / CUDA 推理引擎"]
         REC["Layer 3: Workflow 特化静态 Recipes\ncsrc/mdit-recipes/{krea2,flux3_klein,moss_image}/"]
         MOD["Layer 2: 可复用单模型组件\ncsrc/mdit/models/{weights_io,qwen3vl,qwen35,krea2_dit,flux3_dit,moss_dit,wan_vae,flux2_vae}"]
-        OPS["Layer 1: 编译期架构分派 CUDA 算子库\ncsrc/mdit/cuda/{arch/sm120,arch/sm89,arch/sm86,dit_ops,vae_ops,attention,nvfp4_linear,int8_convrot,qwen35_ops}"]
+        OPS["Layer 1: 编译期架构分派 CUDA 算子库\ncsrc/mdit/cuda/{arch/sm*,quant/*,dit/*,text/*,vae/*,attention,sampler}"]
     end
 
     SPA <-->|"/v1/ws WebSocket + /v1/outputs"| SRV
@@ -101,23 +101,22 @@ mdit/
 ├── csrc/
 │   ├── CMakeLists.txt                 # 静态库 mdit_core 与全部 mdit_recipe_*（按架构门控 CUDA 内核）
 │   ├── mdit/
-│   │   ├── types.hpp                  # DeviceId / WeightDType / CancelledError 等基础类型
+│   │   ├── types.hpp                  # DeviceId / TensorDType / CancelledError 与纯 C++ IEEE BF16/FP16 位转换
 │   │   ├── bridge_core.hpp / .cpp     # cxx 公共桥接（GPU 架构查询、NVFP4 量化导出、GEMM benchmark）
 │   │   ├── cuda/
 │   │   │   ├── arch_dispatch.hpp      # GpuArch、ArchTraits<ARCH>、dispatch_gpu_arch
-│   │   │   ├── buffer.hpp / runtime.hpp
-│   │   │   ├── mma_sm80.cuh           # 通用 cp.async / ldmatrix / swizzle 工具
-│   │   │   ├── nvfp4.hpp / .cu        # ComfyUI 128x4 scale 与 nibble 编解码、LoRA 辅助
-│   │   │   ├── nvfp4_linear.hpp / .cpp# Nvfp4PreparedWeight 与 Nvfp4ArchOps<ARCH>
-│   │   │   ├── attention.hpp / .cpp   # FP8 FA2 / INT8 SageAttention / BF16 FA2 统一接口与 KV 工作区
-│   │   │   ├── dit_ops.hpp / .cu      # RMSNorm/LayerNorm+AdaLN+Quant、RoPE、SwiGLU+Quant、Euler/CFG/ER-SDE、Philox
-│   │   │   ├── int8_convrot.hpp / .cu # ConvRot256 (H_256) 融合量化、asym_w4a8 解包、W8A8-INT8 TC GEMM
-│   │   │   ├── qwen35_ops.hpp / .cu   # Qwen3.5 零中心 RMSNorm、因果 Conv1d、确定性 GatedDeltaNet、D=256 GatedAttn
-│   │   │   ├── vae_ops.hpp / .cu      # 2D NHWC Implicit-GEMM Conv、GroupNorm32、Wan RMSNorm、Unpatchify、Tile 羽化
+│   │   │   ├── dtype_dispatch.hpp     # HalfDType、HalfTraits<HalfT>、ActFormat、dispatch_half_dtype/dispatch_act_format
+│   │   │   ├── runtime.hpp / mma_sm80.cuh
+│   │   │   ├── attention.hpp / .cpp   # FP8 FA2 / INT8 SageAttention / BF16 FA2 与融合 QK-RoPE 统一分发接口
+│   │   │   ├── sampler.hpp / .cu      # Philox4x32-10 RNG、SDEdit、Euler/CFG、ER-SDE-3 采样算子
+│   │   │   ├── quant/                 # 量化/反量化与量化线性算子（device.cuh / act / nvfp4 / nvfp4_linear / int8_convrot）
+│   │   │   ├── dit/                   # DiT 通用与模型专属算子（common / krea2 / flux3 / moss）
+│   │   │   ├── text/                  # 模型专属文本编码器算子（qwen35）
+│   │   │   ├── vae/                   # 2D NHWC VAE 通用与模型专属算子（common / wan / flux2）
 │   │   │   └── arch/
-│   │   │       ├── sm120/             # Blackwell SM120a (W4A4/W4A8-FP8/W8A8 GEMM + FP8 FA2)
-│   │   │       ├── sm89/              # Ada Lovelace SM89 (W4A8-FP8/W8A8 GEMM + FP8 FA2)
-│   │   │       └── sm86/              # Ampere SM86 (W4A8-INT8/W8A16 GEMM + INT8 SageAttn / BF16 FA2)
+│   │   │       ├── sm120/             # mdit::gpu::sm120 (W4A4/W4A8-FP8/W8A8 GEMM + FP8 FA2)
+│   │   │       ├── sm89/              # mdit::gpu::sm89 (W4A8-FP8/W8A8 GEMM + FP8 FA2)
+│   │   │       └── sm86/              # mdit::gpu::sm86 (W4A8-INT8/W8A16 GEMM + INT8 SageAttn / BF16 FA2)
 │   │   └── models/
 │   │       ├── weights_io.hpp / .cpp  # SafeTensors mmap、Pinned DMA 上传、LoRA 倒排索引
 │   │       ├── qwen3vl.hpp / .cpp     # Qwen3-VL-4B 文本编码器（可配置 tap 层与右填充掩码）

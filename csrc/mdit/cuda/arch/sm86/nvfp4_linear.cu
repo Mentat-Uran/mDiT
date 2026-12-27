@@ -1,6 +1,6 @@
 #include "cuda/arch/sm86/mma.cuh"
-#include "cuda/nvfp4.hpp"
-#include "cuda/nvfp4_linear.hpp"
+#include "cuda/quant/nvfp4.hpp"
+#include "cuda/quant/nvfp4_linear.hpp"
 #include "cuda/runtime.hpp"
 
 #include <cuda_fp16.h>
@@ -13,7 +13,7 @@
 #include <utility>
 
 namespace mdit::gpu {
-namespace {
+namespace sm86 {
 
 // ============================================================================
 // 1. SM86 Zero-SMEM-B NVFP4 W4A8-INT8 Tensor Core GEMM & Fused LoRA-B
@@ -22,16 +22,16 @@ namespace {
 //    8x M-tile reuse per unpacked B fragment, k=256 FP32 promotion, 0 spills)
 // ============================================================================
 
-__device__ __forceinline__ float decode_e4m3_x2m8_sm86(std::uint32_t e4m3_byte) {
+__device__ __forceinline__ float decode_e4m3_x2m8(std::uint32_t e4m3_byte) {
   const std::uint16_t raw = static_cast<std::uint16_t>(e4m3_byte << 7);
   return __half2float(__ushort_as_half(raw));
 }
 
-__device__ __forceinline__ int swizzle_i8_chunk_sm86(int row, int chunk) {
+__device__ __forceinline__ int swizzle_i8_chunk(int row, int chunk) {
   return chunk ^ ((row >> 1) & 3);
 }
 
-template <auto KernelFn> void ensure_sm86_max_smem_carveout() {
+template <auto KernelFn> void ensure_max_smem_carveout() {
   static std::atomic<int> configured_mask{0};
   int device = 0;
   check_cuda(cudaGetDevice(&device), "Query CUDA device for SM86 SMEM");
@@ -49,7 +49,7 @@ template <auto KernelFn> void ensure_sm86_max_smem_carveout() {
 // Direct 4-nibble E2M1 -> signed INT8 register unpack using precomputed
 // integer multiplier `m_u8` in [0..20]. Zero FP32, zero LUT build, zero SMEM.
 // Uses PRMT(RZ, (nib4>>1)&0x4444, 0xFF) for sign_mask (0 UR->R IMAD.U32).
-__device__ __forceinline__ std::uint32_t make_c_mag_lo_reg_sm86() {
+__device__ __forceinline__ std::uint32_t make_c_mag_lo_reg() {
   std::uint32_t c_mag_lo;
   const std::uint32_t tid_u = static_cast<std::uint32_t>(threadIdx.x);
   // 0xEA = (A & B) | C = (tid & 0) | 0x03020100; non-uniform R-reg prevents
@@ -61,7 +61,7 @@ __device__ __forceinline__ std::uint32_t make_c_mag_lo_reg_sm86() {
 }
 
 template <int BYTE_IDX>
-__device__ __forceinline__ std::uint32_t extract_m_u8_sm86(std::uint32_t x) {
+__device__ __forceinline__ std::uint32_t extract_m_u8(std::uint32_t x) {
   if constexpr (BYTE_IDX == 0) {
     return x & 0xFFU;
   } else if constexpr (BYTE_IDX == 1) {
@@ -98,7 +98,7 @@ __device__ __forceinline__ std::uint16_t strip_neg_zero_u16(std::uint16_t v) {
   return out;
 }
 
-__global__ void repack_nvfp4_w4a8_sm86_kernel(
+__global__ void repack_nvfp4_w4a8_kernel(
     const std::uint8_t *__restrict__ w_packed,
     const std::uint8_t *__restrict__ w_scales, float scale_2,
     uint4 *__restrict__ out_packed_w, uint2 *__restrict__ out_mult_u8,
@@ -143,7 +143,7 @@ __global__ void repack_nvfp4_w4a8_sm86_kernel(
     for (int j = 0; j < 16; ++j) {
       const int sb_idx = g2 * 16 + j;
       const float sv = (sb_idx < static_cast<int>(k_scale_stride))
-                           ? (decode_e4m3_x2m8_sm86(s_row[sb_idx]) * 256.0F)
+                           ? (decode_e4m3_x2m8(s_row[sb_idx]) * 256.0F)
                            : 0.0F;
       s_max = fmaxf(s_max, sv);
       if (j >= g_half_offset && j < g_half_offset + 8) {
@@ -200,7 +200,7 @@ __global__ void repack_nvfp4_w4a8_sm86_kernel(
       make_uint4(words[0], words[1], words[2], words[3]);
 }
 
-__device__ __forceinline__ int swizzle_i8_chunk_bk128_sm86(int row, int chunk) {
+__device__ __forceinline__ int swizzle_i8_chunk_bk128(int row, int chunk) {
   return chunk ^ (row & 7);
 }
 
@@ -236,7 +236,7 @@ compute_cta_tile_bn128(int linear_cta, int rows, int out_features, int &block_m,
 //     M-tile at k=128 (eliminating the 64-reg INT32 accumulator array).
 // ============================================================================
 template <bool HAS_BIAS, bool ACCUMULATE, bool FULL_M>
-__global__ __launch_bounds__(256, 2) void nvfp4_w4a8_bk128_sm86_kernel(
+__global__ __launch_bounds__(256, 2) void nvfp4_w4a8_bk128_kernel(
     const std::int8_t *__restrict__ x_i8,
     const float *__restrict__ x_row_scales,
     const uint4 *__restrict__ repacked_w, const uint2 *__restrict__ repacked_m,
@@ -262,7 +262,7 @@ __global__ __launch_bounds__(256, 2) void nvfp4_w4a8_bk128_sm86_kernel(
   const int ld_a_r = static_cast<int>(threadIdx.x) & 15;
   const int ld_a_c = (static_cast<int>(threadIdx.x) & 31) >> 4;
   const std::uint32_t s_a_ldm_base =
-      smem_addr_u32(&s_a[0][ld_a_r][swizzle_i8_chunk_bk128_sm86(ld_a_r, ld_a_c)]);
+      smem_addr_u32(&s_a[0][ld_a_r][swizzle_i8_chunk_bk128(ld_a_r, ld_a_c)]);
 
   auto issue_a = [&](std::uint32_t stage_bytes, int k_off) {
     const int t = static_cast<int>(threadIdx.x);
@@ -270,7 +270,7 @@ __global__ __launch_bounds__(256, 2) void nvfp4_w4a8_bk128_sm86_kernel(
     const int a_row_base = t >> 3;
     const std::uint32_t load_base =
         smem_addr_u32(
-            &s_a[0][a_row_base][swizzle_i8_chunk_bk128_sm86(a_row_base,
+            &s_a[0][a_row_base][swizzle_i8_chunk_bk128(a_row_base,
                                                             a_col_chunk)]) +
         stage_bytes;
     const std::size_t row_stride = static_cast<std::size_t>(in_features);
@@ -371,42 +371,42 @@ __global__ __launch_bounds__(256, 2) void nvfp4_w4a8_bk128_sm86_kernel(
       // Keep non-uniform R-reg c_mag_lo on !ACCUMULATE (0 spills); on
       // ACCUMULATE use uniform 0x03020100 so epilogue RMW keeps 0 spills.
       const std::uint32_t c_mag_lo =
-          (!ACCUMULATE) ? make_c_mag_lo_reg_sm86() : 0x03020100U;
+          (!ACCUMULATE) ? make_c_mag_lo_reg() : 0x03020100U;
       b[0][0][0] = unpack_4_e2m1_scaled_reg(
-          w_cur0.x, extract_m_u8_sm86<0>(m_cur0.x), c_mag_lo);
+          w_cur0.x, extract_m_u8<0>(m_cur0.x), c_mag_lo);
       b[0][0][1] = unpack_4_e2m1_scaled_reg(
-          w_cur0.x >> 16, extract_m_u8_sm86<1>(m_cur0.x), c_mag_lo);
+          w_cur0.x >> 16, extract_m_u8<1>(m_cur0.x), c_mag_lo);
       b[0][1][0] = unpack_4_e2m1_scaled_reg(
-          w_cur1.x, extract_m_u8_sm86<0>(m_cur1.x), c_mag_lo);
+          w_cur1.x, extract_m_u8<0>(m_cur1.x), c_mag_lo);
       b[0][1][1] = unpack_4_e2m1_scaled_reg(
-          w_cur1.x >> 16, extract_m_u8_sm86<1>(m_cur1.x), c_mag_lo);
+          w_cur1.x >> 16, extract_m_u8<1>(m_cur1.x), c_mag_lo);
 
       b[1][0][0] = unpack_4_e2m1_scaled_reg(
-          w_cur0.y, extract_m_u8_sm86<2>(m_cur0.x), c_mag_lo);
+          w_cur0.y, extract_m_u8<2>(m_cur0.x), c_mag_lo);
       b[1][0][1] = unpack_4_e2m1_scaled_reg(
-          w_cur0.y >> 16, extract_m_u8_sm86<3>(m_cur0.x), c_mag_lo);
+          w_cur0.y >> 16, extract_m_u8<3>(m_cur0.x), c_mag_lo);
       b[1][1][0] = unpack_4_e2m1_scaled_reg(
-          w_cur1.y, extract_m_u8_sm86<2>(m_cur1.x), c_mag_lo);
+          w_cur1.y, extract_m_u8<2>(m_cur1.x), c_mag_lo);
       b[1][1][1] = unpack_4_e2m1_scaled_reg(
-          w_cur1.y >> 16, extract_m_u8_sm86<3>(m_cur1.x), c_mag_lo);
+          w_cur1.y >> 16, extract_m_u8<3>(m_cur1.x), c_mag_lo);
 
       b[2][0][0] = unpack_4_e2m1_scaled_reg(
-          w_cur0.z, extract_m_u8_sm86<0>(m_cur0.y), c_mag_lo);
+          w_cur0.z, extract_m_u8<0>(m_cur0.y), c_mag_lo);
       b[2][0][1] = unpack_4_e2m1_scaled_reg(
-          w_cur0.z >> 16, extract_m_u8_sm86<1>(m_cur0.y), c_mag_lo);
+          w_cur0.z >> 16, extract_m_u8<1>(m_cur0.y), c_mag_lo);
       b[2][1][0] = unpack_4_e2m1_scaled_reg(
-          w_cur1.z, extract_m_u8_sm86<0>(m_cur1.y), c_mag_lo);
+          w_cur1.z, extract_m_u8<0>(m_cur1.y), c_mag_lo);
       b[2][1][1] = unpack_4_e2m1_scaled_reg(
-          w_cur1.z >> 16, extract_m_u8_sm86<1>(m_cur1.y), c_mag_lo);
+          w_cur1.z >> 16, extract_m_u8<1>(m_cur1.y), c_mag_lo);
 
       b[3][0][0] = unpack_4_e2m1_scaled_reg(
-          w_cur0.w, extract_m_u8_sm86<2>(m_cur0.y), c_mag_lo);
+          w_cur0.w, extract_m_u8<2>(m_cur0.y), c_mag_lo);
       b[3][0][1] = unpack_4_e2m1_scaled_reg(
-          w_cur0.w >> 16, extract_m_u8_sm86<3>(m_cur0.y), c_mag_lo);
+          w_cur0.w >> 16, extract_m_u8<3>(m_cur0.y), c_mag_lo);
       b[3][1][0] = unpack_4_e2m1_scaled_reg(
-          w_cur1.w, extract_m_u8_sm86<2>(m_cur1.y), c_mag_lo);
+          w_cur1.w, extract_m_u8<2>(m_cur1.y), c_mag_lo);
       b[3][1][1] = unpack_4_e2m1_scaled_reg(
-          w_cur1.w >> 16, extract_m_u8_sm86<3>(m_cur1.y), c_mag_lo);
+          w_cur1.w >> 16, extract_m_u8<3>(m_cur1.y), c_mag_lo);
     }
 
     const std::uint32_t num_k256 =
@@ -623,7 +623,7 @@ __global__ __launch_bounds__(256, 2) void nvfp4_w4a8_bk128_sm86_kernel(
 //     Single BF16 write to HBM (zero RMW), full FP32 LoRA rescaling.
 // ============================================================================
 template <bool FULL_M>
-__global__ __launch_bounds__(256, 2) void nvfp4_w4a8_bk128_lora_sm86_kernel(
+__global__ __launch_bounds__(256, 2) void nvfp4_w4a8_bk128_lora_kernel(
     const std::int8_t *__restrict__ x_i8,
     const float *__restrict__ x_row_scales,
     const uint4 *__restrict__ w_packed, const uint2 *__restrict__ w_mult,
@@ -661,7 +661,7 @@ __global__ __launch_bounds__(256, 2) void nvfp4_w4a8_bk128_lora_sm86_kernel(
   const int ld_a_r = static_cast<int>(threadIdx.x) & 15;
   const int ld_a_c = (static_cast<int>(threadIdx.x) & 31) >> 4;
   const std::uint32_t s_a_ldm_base = smem_addr_u32(
-      &s_a[0][ld_a_r][swizzle_i8_chunk_bk128_sm86(ld_a_r, ld_a_c)]);
+      &s_a[0][ld_a_r][swizzle_i8_chunk_bk128(ld_a_r, ld_a_c)]);
 
   // Two-phase non-unrolled loop with anti-hoist `phase` barriers keeps all
   // weight/activation pointers in c[0x0] (strictly <= 128 regs, 0 spills):
@@ -682,7 +682,7 @@ __global__ __launch_bounds__(256, 2) void nvfp4_w4a8_bk128_lora_sm86_kernel(
       const int a_row_base = t >> 3;
       const std::uint32_t load_base =
           smem_addr_u32(
-              &s_a[0][a_row_base][swizzle_i8_chunk_bk128_sm86(a_row_base,
+              &s_a[0][a_row_base][swizzle_i8_chunk_bk128(a_row_base,
                                                               a_col_chunk)]) +
           stage_bytes;
       const std::size_t row_stride = static_cast<std::size_t>(kd);
@@ -762,42 +762,42 @@ __global__ __launch_bounds__(256, 2) void nvfp4_w4a8_bk128_lora_sm86_kernel(
       std::uint32_t b[4][2][2];
       {
         const std::uint32_t c_mag_lo =
-            FULL_M ? make_c_mag_lo_reg_sm86() : 0x03020100U;
+            FULL_M ? make_c_mag_lo_reg() : 0x03020100U;
         b[0][0][0] = unpack_4_e2m1_scaled_reg(
-            w_cur0.x, extract_m_u8_sm86<0>(m_cur0.x), c_mag_lo);
+            w_cur0.x, extract_m_u8<0>(m_cur0.x), c_mag_lo);
         b[0][0][1] = unpack_4_e2m1_scaled_reg(
-            w_cur0.x >> 16, extract_m_u8_sm86<1>(m_cur0.x), c_mag_lo);
+            w_cur0.x >> 16, extract_m_u8<1>(m_cur0.x), c_mag_lo);
         b[0][1][0] = unpack_4_e2m1_scaled_reg(
-            w_cur1.x, extract_m_u8_sm86<0>(m_cur1.x), c_mag_lo);
+            w_cur1.x, extract_m_u8<0>(m_cur1.x), c_mag_lo);
         b[0][1][1] = unpack_4_e2m1_scaled_reg(
-            w_cur1.x >> 16, extract_m_u8_sm86<1>(m_cur1.x), c_mag_lo);
+            w_cur1.x >> 16, extract_m_u8<1>(m_cur1.x), c_mag_lo);
 
         b[1][0][0] = unpack_4_e2m1_scaled_reg(
-            w_cur0.y, extract_m_u8_sm86<2>(m_cur0.x), c_mag_lo);
+            w_cur0.y, extract_m_u8<2>(m_cur0.x), c_mag_lo);
         b[1][0][1] = unpack_4_e2m1_scaled_reg(
-            w_cur0.y >> 16, extract_m_u8_sm86<3>(m_cur0.x), c_mag_lo);
+            w_cur0.y >> 16, extract_m_u8<3>(m_cur0.x), c_mag_lo);
         b[1][1][0] = unpack_4_e2m1_scaled_reg(
-            w_cur1.y, extract_m_u8_sm86<2>(m_cur1.x), c_mag_lo);
+            w_cur1.y, extract_m_u8<2>(m_cur1.x), c_mag_lo);
         b[1][1][1] = unpack_4_e2m1_scaled_reg(
-            w_cur1.y >> 16, extract_m_u8_sm86<3>(m_cur1.x), c_mag_lo);
+            w_cur1.y >> 16, extract_m_u8<3>(m_cur1.x), c_mag_lo);
 
         b[2][0][0] = unpack_4_e2m1_scaled_reg(
-            w_cur0.z, extract_m_u8_sm86<0>(m_cur0.y), c_mag_lo);
+            w_cur0.z, extract_m_u8<0>(m_cur0.y), c_mag_lo);
         b[2][0][1] = unpack_4_e2m1_scaled_reg(
-            w_cur0.z >> 16, extract_m_u8_sm86<1>(m_cur0.y), c_mag_lo);
+            w_cur0.z >> 16, extract_m_u8<1>(m_cur0.y), c_mag_lo);
         b[2][1][0] = unpack_4_e2m1_scaled_reg(
-            w_cur1.z, extract_m_u8_sm86<0>(m_cur1.y), c_mag_lo);
+            w_cur1.z, extract_m_u8<0>(m_cur1.y), c_mag_lo);
         b[2][1][1] = unpack_4_e2m1_scaled_reg(
-            w_cur1.z >> 16, extract_m_u8_sm86<1>(m_cur1.y), c_mag_lo);
+            w_cur1.z >> 16, extract_m_u8<1>(m_cur1.y), c_mag_lo);
 
         b[3][0][0] = unpack_4_e2m1_scaled_reg(
-            w_cur0.w, extract_m_u8_sm86<2>(m_cur0.y), c_mag_lo);
+            w_cur0.w, extract_m_u8<2>(m_cur0.y), c_mag_lo);
         b[3][0][1] = unpack_4_e2m1_scaled_reg(
-            w_cur0.w >> 16, extract_m_u8_sm86<3>(m_cur0.y), c_mag_lo);
+            w_cur0.w >> 16, extract_m_u8<3>(m_cur0.y), c_mag_lo);
         b[3][1][0] = unpack_4_e2m1_scaled_reg(
-            w_cur1.w, extract_m_u8_sm86<2>(m_cur1.y), c_mag_lo);
+            w_cur1.w, extract_m_u8<2>(m_cur1.y), c_mag_lo);
         b[3][1][1] = unpack_4_e2m1_scaled_reg(
-            w_cur1.w >> 16, extract_m_u8_sm86<3>(m_cur1.y), c_mag_lo);
+            w_cur1.w >> 16, extract_m_u8<3>(m_cur1.y), c_mag_lo);
       }
 
       int ph_sm = phase;
@@ -981,7 +981,7 @@ __global__ __launch_bounds__(256, 2) void nvfp4_w4a8_bk128_lora_sm86_kernel(
 // ============================================================================
 template <bool HAS_BIAS, bool FULL_K256_N, bool ACCUMULATE = false>
 __global__ __launch_bounds__(REP_THREADS, 2) void
-nvfp4_w4a8_repacked_gemm_sm86_kernel(
+nvfp4_w4a8_repacked_gemm_kernel(
     const std::int8_t *__restrict__ x_i8,
     const float *__restrict__ x_row_scales,
     const uint4 *__restrict__ repacked_w, const uint2 *__restrict__ repacked_m,
@@ -1022,7 +1022,7 @@ nvfp4_w4a8_repacked_gemm_sm86_kernel(
   const int ld_a_c = lane_id >> 4;
 
   const std::uint32_t s_a_ldm_addr_0 =
-      smem_addr_u32(&s_a[0][ld_a_r][swizzle_i8_chunk_sm86(ld_a_r, ld_a_c)]);
+      smem_addr_u32(&s_a[0][ld_a_r][swizzle_i8_chunk(ld_a_r, ld_a_c)]);
 
   const int a_col_chunk = tid & 3;
   const int a_row_base = tid >> 2;
@@ -1041,7 +1041,7 @@ nvfp4_w4a8_repacked_gemm_sm86_kernel(
                             a_col_chunk * 16)
                          : x_i8;
     s_a_load_addr[p] =
-        smem_addr_u32(&s_a[0][r][swizzle_i8_chunk_sm86(r, a_col_chunk)]);
+        smem_addr_u32(&s_a[0][r][swizzle_i8_chunk(r, a_col_chunk)]);
   }
 
   const int n_tiles_total = out_features / 8;
@@ -1378,7 +1378,7 @@ nvfp4_w4a8_repacked_gemm_sm86_kernel(
 }
 
 __global__ __launch_bounds__(REP_THREADS, 2) void
-nvfp4_w4a8_repacked_lora_sm86_kernel(
+nvfp4_w4a8_repacked_lora_kernel(
     const std::int8_t *__restrict__ x_i8,
     const float *__restrict__ x_row_scales,
     const uint4 *__restrict__ w_packed, const uint2 *__restrict__ w_mult,
@@ -1421,9 +1421,9 @@ nvfp4_w4a8_repacked_lora_sm86_kernel(
   const int ld_a_c = lane_id >> 4;
 
   const std::uint32_t s_a_ldm_addr_0 =
-      smem_addr_u32(&s_a[0][ld_a_r][swizzle_i8_chunk_sm86(ld_a_r, ld_a_c)]);
+      smem_addr_u32(&s_a[0][ld_a_r][swizzle_i8_chunk(ld_a_r, ld_a_c)]);
   const std::uint32_t s_a_ldm_addr_1 =
-      smem_addr_u32(&s_a[0][ld_a_r][swizzle_i8_chunk_sm86(ld_a_r, 2 + ld_a_c)]);
+      smem_addr_u32(&s_a[0][ld_a_r][swizzle_i8_chunk(ld_a_r, 2 + ld_a_c)]);
 
   const int a_col_chunk = tid & 3;
   const int a_row_base = tid >> 2;
@@ -1436,7 +1436,7 @@ nvfp4_w4a8_repacked_lora_sm86_kernel(
       a_row_valid_mask |= (1U << p);
     }
     s_a_load_addr[p] =
-        smem_addr_u32(&s_a[0][r][swizzle_i8_chunk_sm86(r, a_col_chunk)]);
+        smem_addr_u32(&s_a[0][r][swizzle_i8_chunk(r, a_col_chunk)]);
   }
 
   const int warp_nt_base = (block_n + warp_n_base) / 8;
@@ -1755,7 +1755,7 @@ constexpr int W8A16_WARP_M_TILES = (W8A16_BM / 2) / 16; // 2 (32 rows)
 constexpr int W8A16_WARP_N_TILES = (W8A16_BN / 4) / 8;  // 4 (32 cols)
 constexpr int W8A16_K_TILES = W8A16_BK / 16;            // 4
 
-__global__ __launch_bounds__(W8A16_THREADS, 2) void fp8_w8a16_sm86_kernel(
+__global__ __launch_bounds__(W8A16_THREADS, 2) void fp8_w8a16_kernel(
     const __nv_bfloat16 *__restrict__ x_bf16,
     const std::uint8_t *__restrict__ w_fp8, float w_scale_x256,
     __nv_bfloat16 *__restrict__ y, int rows, int in_features,
@@ -1809,7 +1809,7 @@ __global__ __launch_bounds__(W8A16_THREADS, 2) void fp8_w8a16_sm86_kernel(
       const int g_n = block_n + r;
       const bool valid = g_n < out_features;
       cp_async_cg_16_pred(
-          &s_b[stage][r][swizzle_i8_chunk_sm86(r, b_col_chunk)],
+          &s_b[stage][r][swizzle_i8_chunk(r, b_col_chunk)],
           valid ? (w_fp8 + static_cast<std::size_t>(g_n) * in_features +
                    k_tile + b_col_chunk * 16)
                 : w_fp8,
@@ -1857,13 +1857,13 @@ __global__ __launch_bounds__(W8A16_THREADS, 2) void fp8_w8a16_sm86_kernel(
 #pragma unroll
       for (int nt = 0; nt < W8A16_WARP_N_TILES; ++nt) {
         const int b_r = warp_n_base + nt * 8 + group_in_warp;
-        const int b_swiz = swizzle_i8_chunk_sm86(b_r, ks);
+        const int b_swiz = swizzle_i8_chunk(b_r, ks);
         const auto *b_u16 =
             reinterpret_cast<const std::uint16_t *>(&s_b[cur][b_r][b_swiz]);
         const std::uint32_t b0 =
-            decode_e4m3_pair_to_bf16x2_x2m8_sm86(b_u16[thread_in_group]);
+            decode_e4m3_pair_to_bf16x2_x2m8(b_u16[thread_in_group]);
         const std::uint32_t b1 =
-            decode_e4m3_pair_to_bf16x2_x2m8_sm86(b_u16[4 + thread_in_group]);
+            decode_e4m3_pair_to_bf16x2_x2m8(b_u16[4 + thread_in_group]);
 
 #pragma unroll
         for (int mt = 0; mt < W8A16_WARP_M_TILES; ++mt) {
@@ -1912,11 +1912,13 @@ struct Sm86RepackedW4A8 {
   }
 };
 
-} // namespace
+} // namespace sm86
+
+using namespace sm86;
 
 template <>
-ActFormat Nvfp4ArchOps<GpuArch::SM86>::act_format(Nvfp4ActMode mode) {
-  if (mode == Nvfp4ActMode::W4A8) {
+ActFormat Nvfp4ArchOps<GpuArch::SM86>::act_format(Nvfp4LinearMode mode) {
+  if (mode == Nvfp4LinearMode::W4A8) {
     return ActFormat::INT8;
   }
   throw std::invalid_argument(
@@ -1925,7 +1927,7 @@ ActFormat Nvfp4ArchOps<GpuArch::SM86>::act_format(Nvfp4ActMode mode) {
 
 template <>
 Nvfp4PreparedWeight Nvfp4ArchOps<GpuArch::SM86>::prepare_weight(
-    DeviceId device, cudaStream_t stream, Nvfp4ActMode mode,
+    DeviceId device, cudaStream_t stream, Nvfp4LinearMode mode,
     DeviceBuffer<std::uint8_t> &packed, DeviceBuffer<std::uint8_t> &scales_e4m3,
     float scale_2, int in_features, int out_features) {
   (void)act_format(mode);
@@ -1944,12 +1946,12 @@ Nvfp4PreparedWeight Nvfp4ArchOps<GpuArch::SM86>::prepare_weight(
       static_cast<int>(n_tiles) * static_cast<int>(k128_groups);
   constexpr int WARPS_PER_CTA = 8;
   const int grid = (total_warps + WARPS_PER_CTA - 1) / WARPS_PER_CTA;
-  repack_nvfp4_w4a8_sm86_kernel<<<grid, WARPS_PER_CTA * 32, 0, stream>>>(
+  repack_nvfp4_w4a8_kernel<<<grid, WARPS_PER_CTA * 32, 0, stream>>>(
       packed.data(), scales_e4m3.data(), scale_2, rep->packed_w.data(),
       rep->mult_u8.data(), rep->smax_f32.data(), in_features, out_features);
-  check_cuda(cudaPeekAtLastError(), "Launch repack_nvfp4_w4a8_sm86_kernel");
+  check_cuda(cudaPeekAtLastError(), "Launch repack_nvfp4_w4a8_kernel");
   check_cuda(cudaStreamSynchronize(stream),
-             "Sync repack_nvfp4_w4a8_sm86_kernel");
+             "Sync repack_nvfp4_w4a8_kernel");
 
   packed.reset();
   scales_e4m3.reset();
@@ -1960,7 +1962,7 @@ Nvfp4PreparedWeight Nvfp4ArchOps<GpuArch::SM86>::prepare_weight(
 
 template <>
 void Nvfp4ArchOps<GpuArch::SM86>::linear_prequantized(
-    cudaStream_t stream, Nvfp4ActMode mode, QuantizedActView x_act,
+    cudaStream_t stream, Nvfp4LinearMode mode, QuantizedActView x_act,
     const Nvfp4PreparedWeight &weights, const __nv_bfloat16 *bias,
     __nv_bfloat16 *output, int rows, int in_features, int out_features) {
   (void)act_format(mode);
@@ -1978,34 +1980,34 @@ void Nvfp4ArchOps<GpuArch::SM86>::linear_prequantized(
     const dim3 block(256);
     const bool full_m = ((rows & 127) == 0) || x_act.row_padded_128;
     if (has_bias && full_m) {
-      constexpr auto fn = nvfp4_w4a8_bk128_sm86_kernel<true, false, true>;
-      ensure_sm86_max_smem_carveout<fn>();
+      constexpr auto fn = nvfp4_w4a8_bk128_kernel<true, false, true>;
+      ensure_max_smem_carveout<fn>();
       fn<<<grid, block, 0, stream>>>(
           x_i8, x_act.row_scales, rep.packed_w.data(), rep.mult_u8.data(),
           rep.smax_f32.data(), bias, output, rows, in_features, out_features);
     } else if (!has_bias && full_m) {
-      constexpr auto fn = nvfp4_w4a8_bk128_sm86_kernel<false, false, true>;
-      ensure_sm86_max_smem_carveout<fn>();
+      constexpr auto fn = nvfp4_w4a8_bk128_kernel<false, false, true>;
+      ensure_max_smem_carveout<fn>();
       fn<<<grid, block, 0, stream>>>(
           x_i8, x_act.row_scales, rep.packed_w.data(), rep.mult_u8.data(),
           rep.smax_f32.data(), nullptr, output, rows, in_features,
           out_features);
     } else if (has_bias) {
-      constexpr auto fn = nvfp4_w4a8_bk128_sm86_kernel<true, false, false>;
-      ensure_sm86_max_smem_carveout<fn>();
+      constexpr auto fn = nvfp4_w4a8_bk128_kernel<true, false, false>;
+      ensure_max_smem_carveout<fn>();
       fn<<<grid, block, 0, stream>>>(
           x_i8, x_act.row_scales, rep.packed_w.data(), rep.mult_u8.data(),
           rep.smax_f32.data(), bias, output, rows, in_features, out_features);
     } else {
-      constexpr auto fn = nvfp4_w4a8_bk128_sm86_kernel<false, false, false>;
-      ensure_sm86_max_smem_carveout<fn>();
+      constexpr auto fn = nvfp4_w4a8_bk128_kernel<false, false, false>;
+      ensure_max_smem_carveout<fn>();
       fn<<<grid, block, 0, stream>>>(
           x_i8, x_act.row_scales, rep.packed_w.data(), rep.mult_u8.data(),
           rep.smax_f32.data(), nullptr, output, rows, in_features,
           out_features);
     }
     check_cuda(cudaPeekAtLastError(),
-               "Launch nvfp4_w4a8_bk128_sm86_kernel");
+               "Launch nvfp4_w4a8_bk128_kernel");
     return;
   }
 
@@ -2016,40 +2018,40 @@ void Nvfp4ArchOps<GpuArch::SM86>::linear_prequantized(
       ((in_features % 256) == 0) && ((out_features % REP_BN) == 0);
 
   if (has_bias && full_k256_n64) {
-    constexpr auto fn = nvfp4_w4a8_repacked_gemm_sm86_kernel<true, true, false>;
-    ensure_sm86_max_smem_carveout<fn>();
+    constexpr auto fn = nvfp4_w4a8_repacked_gemm_kernel<true, true, false>;
+    ensure_max_smem_carveout<fn>();
     fn<<<grid, block, 0, stream>>>(
         x_i8, x_act.row_scales, rep.packed_w.data(), rep.mult_u8.data(),
         rep.smax_f32.data(), bias, output, rows, in_features, out_features);
   } else if (!has_bias && full_k256_n64) {
     constexpr auto fn =
-        nvfp4_w4a8_repacked_gemm_sm86_kernel<false, true, false>;
-    ensure_sm86_max_smem_carveout<fn>();
+        nvfp4_w4a8_repacked_gemm_kernel<false, true, false>;
+    ensure_max_smem_carveout<fn>();
     fn<<<grid, block, 0, stream>>>(
         x_i8, x_act.row_scales, rep.packed_w.data(), rep.mult_u8.data(),
         rep.smax_f32.data(), nullptr, output, rows, in_features, out_features);
   } else if (has_bias) {
     constexpr auto fn =
-        nvfp4_w4a8_repacked_gemm_sm86_kernel<true, false, false>;
-    ensure_sm86_max_smem_carveout<fn>();
+        nvfp4_w4a8_repacked_gemm_kernel<true, false, false>;
+    ensure_max_smem_carveout<fn>();
     fn<<<grid, block, 0, stream>>>(
         x_i8, x_act.row_scales, rep.packed_w.data(), rep.mult_u8.data(),
         rep.smax_f32.data(), bias, output, rows, in_features, out_features);
   } else {
     constexpr auto fn =
-        nvfp4_w4a8_repacked_gemm_sm86_kernel<false, false, false>;
-    ensure_sm86_max_smem_carveout<fn>();
+        nvfp4_w4a8_repacked_gemm_kernel<false, false, false>;
+    ensure_max_smem_carveout<fn>();
     fn<<<grid, block, 0, stream>>>(
         x_i8, x_act.row_scales, rep.packed_w.data(), rep.mult_u8.data(),
         rep.smax_f32.data(), nullptr, output, rows, in_features, out_features);
   }
   check_cuda(cudaPeekAtLastError(),
-             "Launch nvfp4_w4a8_repacked_gemm_sm86_kernel");
+             "Launch nvfp4_w4a8_repacked_gemm_kernel");
 }
 
 template <>
 void Nvfp4ArchOps<GpuArch::SM86>::linear_prequantized_add(
-    cudaStream_t stream, Nvfp4ActMode mode, QuantizedActView x_act,
+    cudaStream_t stream, Nvfp4LinearMode mode, QuantizedActView x_act,
     const Nvfp4PreparedWeight &weights, __nv_bfloat16 *output, int rows,
     int in_features, int out_features) {
   (void)act_format(mode);
@@ -2066,22 +2068,22 @@ void Nvfp4ArchOps<GpuArch::SM86>::linear_prequantized_add(
     const dim3 block(256);
     const bool full_m = ((rows & 127) == 0) || x_act.row_padded_128;
     if (full_m) {
-      constexpr auto fn = nvfp4_w4a8_bk128_sm86_kernel<false, true, true>;
-      ensure_sm86_max_smem_carveout<fn>();
+      constexpr auto fn = nvfp4_w4a8_bk128_kernel<false, true, true>;
+      ensure_max_smem_carveout<fn>();
       fn<<<grid, block, 0, stream>>>(
           x_i8, x_act.row_scales, rep.packed_w.data(), rep.mult_u8.data(),
           rep.smax_f32.data(), nullptr, output, rows, in_features,
           out_features);
     } else {
-      constexpr auto fn = nvfp4_w4a8_bk128_sm86_kernel<false, true, false>;
-      ensure_sm86_max_smem_carveout<fn>();
+      constexpr auto fn = nvfp4_w4a8_bk128_kernel<false, true, false>;
+      ensure_max_smem_carveout<fn>();
       fn<<<grid, block, 0, stream>>>(
           x_i8, x_act.row_scales, rep.packed_w.data(), rep.mult_u8.data(),
           rep.smax_f32.data(), nullptr, output, rows, in_features,
           out_features);
     }
     check_cuda(cudaPeekAtLastError(),
-               "Launch nvfp4_w4a8_bk128_sm86_kernel (add)");
+               "Launch nvfp4_w4a8_bk128_kernel (add)");
     return;
   }
 
@@ -2092,26 +2094,26 @@ void Nvfp4ArchOps<GpuArch::SM86>::linear_prequantized_add(
       ((in_features % 256) == 0) && ((out_features % REP_BN) == 0);
 
   if (full_k256_n64) {
-    constexpr auto fn = nvfp4_w4a8_repacked_gemm_sm86_kernel<false, true, true>;
-    ensure_sm86_max_smem_carveout<fn>();
+    constexpr auto fn = nvfp4_w4a8_repacked_gemm_kernel<false, true, true>;
+    ensure_max_smem_carveout<fn>();
     fn<<<grid, block, 0, stream>>>(
         x_i8, x_act.row_scales, rep.packed_w.data(), rep.mult_u8.data(),
         rep.smax_f32.data(), nullptr, output, rows, in_features, out_features);
   } else {
     constexpr auto fn =
-        nvfp4_w4a8_repacked_gemm_sm86_kernel<false, false, true>;
-    ensure_sm86_max_smem_carveout<fn>();
+        nvfp4_w4a8_repacked_gemm_kernel<false, false, true>;
+    ensure_max_smem_carveout<fn>();
     fn<<<grid, block, 0, stream>>>(
         x_i8, x_act.row_scales, rep.packed_w.data(), rep.mult_u8.data(),
         rep.smax_f32.data(), nullptr, output, rows, in_features, out_features);
   }
   check_cuda(cudaPeekAtLastError(),
-             "Launch nvfp4_w4a8_repacked_gemm_sm86_kernel (add)");
+             "Launch nvfp4_w4a8_repacked_gemm_kernel (add)");
 }
 
 template <>
 void Nvfp4ArchOps<GpuArch::SM86>::linear_prequantized_with_lora(
-    cudaStream_t stream, Nvfp4ActMode mode, QuantizedActView x_act,
+    cudaStream_t stream, Nvfp4LinearMode mode, QuantizedActView x_act,
     const Nvfp4PreparedWeight &weights, QuantizedActView h_act,
     const Nvfp4PreparedWeight &lora_b, int lora_rank, __nv_bfloat16 *output,
     int rows, int in_features, int out_features) {
@@ -2138,8 +2140,8 @@ void Nvfp4ArchOps<GpuArch::SM86>::linear_prequantized_with_lora(
     const bool full_m =
         ((rows & 127) == 0) || (x_act.row_padded_128 && h_act.row_padded_128);
     if (full_m) {
-      constexpr auto fn = nvfp4_w4a8_bk128_lora_sm86_kernel<true>;
-      ensure_sm86_max_smem_carveout<fn>();
+      constexpr auto fn = nvfp4_w4a8_bk128_lora_kernel<true>;
+      ensure_max_smem_carveout<fn>();
       fn<<<grid, block, 0, stream>>>(
           static_cast<const std::int8_t *>(x_act.data), x_act.row_scales,
           w.packed_w.data(), w.mult_u8.data(), w.smax_f32.data(),
@@ -2147,8 +2149,8 @@ void Nvfp4ArchOps<GpuArch::SM86>::linear_prequantized_with_lora(
           b.packed_w.data(), b.mult_u8.data(), b.smax_f32.data(), output, rows,
           in_features, lora_rank, out_features);
     } else {
-      constexpr auto fn = nvfp4_w4a8_bk128_lora_sm86_kernel<false>;
-      ensure_sm86_max_smem_carveout<fn>();
+      constexpr auto fn = nvfp4_w4a8_bk128_lora_kernel<false>;
+      ensure_max_smem_carveout<fn>();
       fn<<<grid, block, 0, stream>>>(
           static_cast<const std::int8_t *>(x_act.data), x_act.row_scales,
           w.packed_w.data(), w.mult_u8.data(), w.smax_f32.data(),
@@ -2157,22 +2159,22 @@ void Nvfp4ArchOps<GpuArch::SM86>::linear_prequantized_with_lora(
           in_features, lora_rank, out_features);
     }
     check_cuda(cudaPeekAtLastError(),
-               "Launch nvfp4_w4a8_bk128_lora_sm86_kernel");
+               "Launch nvfp4_w4a8_bk128_lora_kernel");
     return;
   }
 
   const int tiles_n = out_features / REP_BN;
   const dim3 grid(static_cast<unsigned int>(tiles_m * tiles_n));
   const dim3 block(REP_THREADS);
-  ensure_sm86_max_smem_carveout<nvfp4_w4a8_repacked_lora_sm86_kernel>();
-  nvfp4_w4a8_repacked_lora_sm86_kernel<<<grid, block, 0, stream>>>(
+  ensure_max_smem_carveout<nvfp4_w4a8_repacked_lora_kernel>();
+  nvfp4_w4a8_repacked_lora_kernel<<<grid, block, 0, stream>>>(
       static_cast<const std::int8_t *>(x_act.data), x_act.row_scales,
       w.packed_w.data(), w.mult_u8.data(), w.smax_f32.data(),
       static_cast<const std::int8_t *>(h_act.data), h_act.row_scales,
       b.packed_w.data(), b.mult_u8.data(), b.smax_f32.data(), output, rows,
       in_features, lora_rank, out_features);
   check_cuda(cudaPeekAtLastError(),
-             "Launch nvfp4_w4a8_repacked_lora_sm86_kernel");
+             "Launch nvfp4_w4a8_repacked_lora_kernel");
 }
 
 template <>
@@ -2198,10 +2200,10 @@ void Nvfp4ArchOps<GpuArch::SM86>::linear_fp8_w8a16(
   const int tiles_n = (out_features + W8A16_BN - 1) / W8A16_BN;
   const dim3 grid(static_cast<unsigned int>(tiles_m * tiles_n));
   const dim3 block(W8A16_THREADS);
-  ensure_sm86_max_smem_carveout<fp8_w8a16_sm86_kernel>();
-  fp8_w8a16_sm86_kernel<<<grid, block, 0, stream>>>(
+  ensure_max_smem_carveout<fp8_w8a16_kernel>();
+  fp8_w8a16_kernel<<<grid, block, 0, stream>>>(
       x_bf16, w_fp8, w_scale * 256.0F, output, rows, in_features, out_features);
-  check_cuda(cudaPeekAtLastError(), "Launch fp8_w8a16_sm86_kernel");
+  check_cuda(cudaPeekAtLastError(), "Launch fp8_w8a16_kernel");
 }
 
 } // namespace mdit::gpu

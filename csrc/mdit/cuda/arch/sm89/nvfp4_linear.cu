@@ -1,6 +1,6 @@
 #include "cuda/arch/sm89/mma.cuh"
-#include "cuda/nvfp4.hpp"
-#include "cuda/nvfp4_linear.hpp"
+#include "cuda/quant/nvfp4.hpp"
+#include "cuda/quant/nvfp4_linear.hpp"
 #include "cuda/runtime.hpp"
 
 #include <cuda_fp16.h>
@@ -14,15 +14,15 @@
 #include <utility>
 
 namespace mdit::gpu {
-namespace {
+namespace sm89 {
 
-__device__ __forceinline__ int swizzle_64b_chunk_sm89(int row, int chunk) {
+__device__ __forceinline__ int swizzle_64b_chunk(int row, int chunk) {
   // 4 x 16B chunks per row (64 B = 16 banks): XOR by (row >> 1) & 3 makes
   // 8 consecutive rows cover all 32 banks with zero STS.128 / LDSM conflicts.
   return chunk ^ ((row >> 1) & 3);
 }
 
-template <auto KernelFn> void ensure_sm89_max_smem_carveout() {
+template <auto KernelFn> void ensure_max_smem_carveout() {
   static std::atomic<int> configured_mask{0};
   int device = 0;
   check_cuda(cudaGetDevice(&device), "Query CUDA device for SM89 SMEM");
@@ -55,17 +55,17 @@ constexpr int W4A8_WARP_M_TILES = W4A8_BM / 16;                 // 8 (128 rows)
 constexpr int W4A8_WARP_N_TILES = (W4A8_BN / W4A8_WARPS_N) / 8; // 2 (16 cols)
 constexpr int W4A8_CTA_GROUP_M = 4;
 
-__device__ __forceinline__ uint4 permute_w4a8_lanes_u4_sm89(uint4 raw) {
+__device__ __forceinline__ uint4 permute_w4a8_lanes_u4(uint4 raw) {
   return make_uint4(
-      repack_e2m1x8_for_sm89((raw.x & 0xFFFFU) | ((raw.z & 0xFFFFU) << 16)),
-      repack_e2m1x8_for_sm89((raw.x >> 16) | (raw.z & 0xFFFF0000U)),
-      repack_e2m1x8_for_sm89((raw.y & 0xFFFFU) | ((raw.w & 0xFFFFU) << 16)),
-      repack_e2m1x8_for_sm89((raw.y >> 16) | (raw.w & 0xFFFF0000U)));
+      repack_e2m1x8((raw.x & 0xFFFFU) | ((raw.z & 0xFFFFU) << 16)),
+      repack_e2m1x8((raw.x >> 16) | (raw.z & 0xFFFF0000U)),
+      repack_e2m1x8((raw.y & 0xFFFFU) | ((raw.w & 0xFFFFU) << 16)),
+      repack_e2m1x8((raw.y >> 16) | (raw.w & 0xFFFF0000U)));
 }
 
 // One-time load-phase tiling + SM89 nibble repack for W4A8 when N % 64 == 0
 // and K % 64 == 0 (identical byte footprint, zero extra VRAM).
-__global__ void repack_nvfp4_w4a8_sm89_kernel(
+__global__ void repack_nvfp4_w4a8_kernel(
     const std::uint8_t *__restrict__ src_packed,
     const std::uint8_t *__restrict__ src_scales, uint4 *__restrict__ dst_packed,
     std::uint32_t *__restrict__ dst_scales, int in_features, int out_features) {
@@ -87,7 +87,7 @@ __global__ void repack_nvfp4_w4a8_sm89_kernel(
       static_cast<std::size_t>(kt) * 32U +
       static_cast<std::size_t>(b_chunk) * 16U);
   dst_packed[static_cast<std::size_t>(tile_idx) * 128U + tid] =
-      permute_w4a8_lanes_u4_sm89(raw);
+      permute_w4a8_lanes_u4(raw);
 
   if (tid < W4A8_BN) {
     const int g_s = tn * W4A8_BN + tid;
@@ -101,7 +101,7 @@ __global__ void repack_nvfp4_w4a8_sm89_kernel(
 // General W4A8 fallback kernel (unaligned K/N tails or K > 16384) with
 // periodic FP16->FP32 promotion every K=1024.
 template <bool HAS_BIAS, bool FULL_K64_N64, bool ACCUMULATE = false>
-__global__ __launch_bounds__(W4A8_THREADS, 3) void nvfp4_w4a8_sm89_kernel(
+__global__ __launch_bounds__(W4A8_THREADS, 3) void nvfp4_w4a8_kernel(
     const std::uint8_t *__restrict__ x_fp8, const float *__restrict__ x_scales,
     const std::uint8_t *__restrict__ w_packed,
     const std::uint8_t *__restrict__ w_scales, float scale_2_x256,
@@ -144,9 +144,9 @@ __global__ __launch_bounds__(W4A8_THREADS, 3) void nvfp4_w4a8_sm89_kernel(
   const int ld_a_c = lane_id >> 4;
 
   const std::uint32_t s_a_ldm_0 =
-      smem_addr_u32(&s_a[0][ld_a_r][swizzle_64b_chunk_sm89(ld_a_r, ld_a_c)]);
+      smem_addr_u32(&s_a[0][ld_a_r][swizzle_64b_chunk(ld_a_r, ld_a_c)]);
   const std::uint32_t s_a_ldm_1 = smem_addr_u32(
-      &s_a[0][ld_a_r][swizzle_64b_chunk_sm89(ld_a_r, 2 + ld_a_c)]);
+      &s_a[0][ld_a_r][swizzle_64b_chunk(ld_a_r, 2 + ld_a_c)]);
 
   const int num_k_tiles = (in_features + W4A8_BK - 1) / W4A8_BK;
   const std::size_t k_packed_stride = static_cast<std::size_t>(in_features) / 2;
@@ -169,7 +169,7 @@ __global__ __launch_bounds__(W4A8_THREADS, 3) void nvfp4_w4a8_sm89_kernel(
                a_col_chunk * 16)
             : x_fp8;
     s_a_load_addr[p] =
-        smem_addr_u32(&s_a[0][r][swizzle_64b_chunk_sm89(r, a_col_chunk)]);
+        smem_addr_u32(&s_a[0][r][swizzle_64b_chunk(r, a_col_chunk)]);
   }
 
   const int b_row = tid >> 1;
@@ -238,7 +238,7 @@ __global__ __launch_bounds__(W4A8_THREADS, 3) void nvfp4_w4a8_sm89_kernel(
           val.w = hi.y;
         }
       }
-      s_b[stage][b_row][b_swizzled] = permute_w4a8_lanes_u4_sm89(val);
+      s_b[stage][b_row][b_swizzled] = permute_w4a8_lanes_u4(val);
 
       if (tid < W4A8_BN) {
         const int g_s_row = block_n + tid;
@@ -307,9 +307,9 @@ __global__ __launch_bounds__(W4A8_THREADS, 3) void nvfp4_w4a8_sm89_kernel(
         &s_b[cur][b_r1][b_swiz1_k0])[thread_in_group];
 
     std::uint32_t b0_0, b1_0, b0_1, b1_1;
-    decode_e2m1x8_lane_interleaved_to_fp8x4x2_sm89<0>(w0_k0, sc_word0, b0_0,
+    decode_e2m1x8_lane_interleaved_to_fp8x4x2<0>(w0_k0, sc_word0, b0_0,
                                                       b1_0);
-    decode_e2m1x8_lane_interleaved_to_fp8x4x2_sm89<0>(w1_k0, sc_word1, b0_1,
+    decode_e2m1x8_lane_interleaved_to_fp8x4x2<0>(w1_k0, sc_word1, b0_1,
                                                       b1_1);
 
     std::uint32_t nb0_0 = 0U, nb1_0 = 0U, nb0_1 = 0U, nb1_1 = 0U;
@@ -338,18 +338,18 @@ __global__ __launch_bounds__(W4A8_THREADS, 3) void nvfp4_w4a8_sm89_kernel(
       if (mt == 2) {
         const std::uint32_t w0_k1 = reinterpret_cast<const std::uint32_t *>(
             &s_b[cur][b_r0][b_swiz0_k1])[thread_in_group];
-        decode_e2m1x8_lane_interleaved_to_fp8x4x2_sm89<1>(w0_k1, sc_word0,
+        decode_e2m1x8_lane_interleaved_to_fp8x4x2<1>(w0_k1, sc_word0,
                                                           nb0_0, nb1_0);
       } else if (mt == 4) {
         const std::uint32_t w1_k1 = reinterpret_cast<const std::uint32_t *>(
             &s_b[cur][b_r1][b_swiz1_k1])[thread_in_group];
-        decode_e2m1x8_lane_interleaved_to_fp8x4x2_sm89<1>(w1_k1, sc_word1,
+        decode_e2m1x8_lane_interleaved_to_fp8x4x2<1>(w1_k1, sc_word1,
                                                           nb0_1, nb1_1);
       }
-      mma_m16n8k32_e4m3_f16_sm89(acc_h[mt][0][0], acc_h[mt][0][1], a_buf[c][0],
+      mma_m16n8k32_e4m3_f16(acc_h[mt][0][0], acc_h[mt][0][1], a_buf[c][0],
                                  a_buf[c][1], a_buf[c][2], a_buf[c][3], b0_0,
                                  b1_0);
-      mma_m16n8k32_e4m3_f16_sm89(acc_h[mt][1][0], acc_h[mt][1][1], a_buf[c][0],
+      mma_m16n8k32_e4m3_f16(acc_h[mt][1][0], acc_h[mt][1][1], a_buf[c][0],
                                  a_buf[c][1], a_buf[c][2], a_buf[c][3], b0_1,
                                  b1_1);
     }
@@ -363,10 +363,10 @@ __global__ __launch_bounds__(W4A8_THREADS, 3) void nvfp4_w4a8_sm89_kernel(
                          ldm_base1 +
                              static_cast<std::uint32_t>(mt + 1) * A_MT_BYTES);
       }
-      mma_m16n8k32_e4m3_f16_sm89(acc_h[mt][0][0], acc_h[mt][0][1], a_buf[c][0],
+      mma_m16n8k32_e4m3_f16(acc_h[mt][0][0], acc_h[mt][0][1], a_buf[c][0],
                                  a_buf[c][1], a_buf[c][2], a_buf[c][3], nb0_0,
                                  nb1_0);
-      mma_m16n8k32_e4m3_f16_sm89(acc_h[mt][1][0], acc_h[mt][1][1], a_buf[c][0],
+      mma_m16n8k32_e4m3_f16(acc_h[mt][1][0], acc_h[mt][1][1], a_buf[c][0],
                                  a_buf[c][1], a_buf[c][2], a_buf[c][3], nb0_1,
                                  nb1_1);
     }
@@ -467,7 +467,7 @@ __global__ __launch_bounds__(W4A8_THREADS, 3) void nvfp4_w4a8_sm89_kernel(
 // `acc_h` throughout the K-loop and promotes to FP32 once in the epilogue.
 template <bool HAS_BIAS, bool ACCUMULATE = false>
 __global__
-__launch_bounds__(W4A8_THREADS, 4) void nvfp4_w4a8_fp16acc_sm89_kernel(
+__launch_bounds__(W4A8_THREADS, 4) void nvfp4_w4a8_fp16acc_kernel(
     const std::uint8_t *__restrict__ x_fp8,
     const float *__restrict__ x_row_scales,
     const std::uint8_t *__restrict__ w_packed,
@@ -512,9 +512,9 @@ __launch_bounds__(W4A8_THREADS, 4) void nvfp4_w4a8_fp16acc_sm89_kernel(
   const int ld_a_c = lane_id >> 4;
 
   const std::uint32_t s_a_ldm_0 =
-      smem_addr_u32(&s_a[0][ld_a_r][swizzle_64b_chunk_sm89(ld_a_r, ld_a_c)]);
+      smem_addr_u32(&s_a[0][ld_a_r][swizzle_64b_chunk(ld_a_r, ld_a_c)]);
   const std::uint32_t s_a_ldm_1 = smem_addr_u32(
-      &s_a[0][ld_a_r][swizzle_64b_chunk_sm89(ld_a_r, 2 + ld_a_c)]);
+      &s_a[0][ld_a_r][swizzle_64b_chunk(ld_a_r, 2 + ld_a_c)]);
 
   const int num_k_tiles = in_features / W4A8_BK;
 
@@ -534,7 +534,7 @@ __launch_bounds__(W4A8_THREADS, 4) void nvfp4_w4a8_fp16acc_sm89_kernel(
                a_col_chunk * 16)
             : x_fp8;
     s_a_load_addr[p] =
-        smem_addr_u32(&s_a[0][r][swizzle_64b_chunk_sm89(r, a_col_chunk)]);
+        smem_addr_u32(&s_a[0][r][swizzle_64b_chunk(r, a_col_chunk)]);
   }
 
   const int b_row = tid >> 1;
@@ -613,9 +613,9 @@ __launch_bounds__(W4A8_THREADS, 4) void nvfp4_w4a8_fp16acc_sm89_kernel(
         &s_b[cur][b_r1][b_swiz1_k0])[thread_in_group];
 
     std::uint32_t b0_0, b1_0, b0_1, b1_1;
-    decode_e2m1x8_lane_interleaved_to_fp8x4x2_sm89<0>(w0_k0, sc_word0, b0_0,
+    decode_e2m1x8_lane_interleaved_to_fp8x4x2<0>(w0_k0, sc_word0, b0_0,
                                                       b1_0);
-    decode_e2m1x8_lane_interleaved_to_fp8x4x2_sm89<0>(w1_k0, sc_word1, b0_1,
+    decode_e2m1x8_lane_interleaved_to_fp8x4x2<0>(w1_k0, sc_word1, b0_1,
                                                       b1_1);
     std::uint32_t nb0_0 = 0U, nb1_0 = 0U, nb0_1 = 0U, nb1_1 = 0U;
 
@@ -643,18 +643,18 @@ __launch_bounds__(W4A8_THREADS, 4) void nvfp4_w4a8_fp16acc_sm89_kernel(
       if (mt == 2) {
         const std::uint32_t w0_k1 = reinterpret_cast<const std::uint32_t *>(
             &s_b[cur][b_r0][b_swiz0_k1])[thread_in_group];
-        decode_e2m1x8_lane_interleaved_to_fp8x4x2_sm89<1>(w0_k1, sc_word0,
+        decode_e2m1x8_lane_interleaved_to_fp8x4x2<1>(w0_k1, sc_word0,
                                                           nb0_0, nb1_0);
       } else if (mt == 4) {
         const std::uint32_t w1_k1 = reinterpret_cast<const std::uint32_t *>(
             &s_b[cur][b_r1][b_swiz1_k1])[thread_in_group];
-        decode_e2m1x8_lane_interleaved_to_fp8x4x2_sm89<1>(w1_k1, sc_word1,
+        decode_e2m1x8_lane_interleaved_to_fp8x4x2<1>(w1_k1, sc_word1,
                                                           nb0_1, nb1_1);
       }
-      mma_m16n8k32_e4m3_f16_sm89(acc_h[mt][0][0], acc_h[mt][0][1], a_buf[c][0],
+      mma_m16n8k32_e4m3_f16(acc_h[mt][0][0], acc_h[mt][0][1], a_buf[c][0],
                                  a_buf[c][1], a_buf[c][2], a_buf[c][3], b0_0,
                                  b1_0);
-      mma_m16n8k32_e4m3_f16_sm89(acc_h[mt][1][0], acc_h[mt][1][1], a_buf[c][0],
+      mma_m16n8k32_e4m3_f16(acc_h[mt][1][0], acc_h[mt][1][1], a_buf[c][0],
                                  a_buf[c][1], a_buf[c][2], a_buf[c][3], b0_1,
                                  b1_1);
     }
@@ -668,10 +668,10 @@ __launch_bounds__(W4A8_THREADS, 4) void nvfp4_w4a8_fp16acc_sm89_kernel(
                          ldm_base1 +
                              static_cast<std::uint32_t>(mt + 1) * A_MT_BYTES);
       }
-      mma_m16n8k32_e4m3_f16_sm89(acc_h[mt][0][0], acc_h[mt][0][1], a_buf[c][0],
+      mma_m16n8k32_e4m3_f16(acc_h[mt][0][0], acc_h[mt][0][1], a_buf[c][0],
                                  a_buf[c][1], a_buf[c][2], a_buf[c][3], nb0_0,
                                  nb1_0);
-      mma_m16n8k32_e4m3_f16_sm89(acc_h[mt][1][0], acc_h[mt][1][1], a_buf[c][0],
+      mma_m16n8k32_e4m3_f16(acc_h[mt][1][0], acc_h[mt][1][1], a_buf[c][0],
                                  a_buf[c][1], a_buf[c][2], a_buf[c][3], nb0_1,
                                  nb1_1);
     }
@@ -764,7 +764,7 @@ constexpr int W4A8_128_WARP_N_TILES =
     (W4A8_128_BN / W4A8_128_WARPS_N) / 8; // 2 (16 cols)
 constexpr int W4A8_128_CTA_GROUP_M = 8;
 
-__global__ void repack_nvfp4_w4a8_bk128_sm89_kernel(
+__global__ void repack_nvfp4_w4a8_bk128_kernel(
     const std::uint8_t *__restrict__ src_packed,
     const std::uint8_t *__restrict__ src_scales,
     uint4 *__restrict__ dst_packed_w, uint2 *__restrict__ dst_scales_u2,
@@ -807,7 +807,7 @@ __global__ void repack_nvfp4_w4a8_bk128_sm89_kernel(
         (k_hi + 4 <= in_features)
             ? *reinterpret_cast<const std::uint16_t *>(w_row + (k_hi >> 1))
             : 0U;
-    words[ks] = repack_e2m1x8_for_sm89(
+    words[ks] = repack_e2m1x8(
         static_cast<std::uint32_t>(lo_u16) |
         (static_cast<std::uint32_t>(hi_u16) << 16));
   }
@@ -832,7 +832,7 @@ __global__ void repack_nvfp4_w4a8_bk128_sm89_kernel(
 
 template <bool HAS_BIAS, bool ACCUMULATE, bool FULL_M, bool FULL_K128>
 __global__
-__launch_bounds__(W4A8_128_THREADS, 2) void nvfp4_w4a8_bk128_sm89_kernel(
+__launch_bounds__(W4A8_128_THREADS, 2) void nvfp4_w4a8_bk128_kernel(
     const std::uint8_t *__restrict__ x_fp8,
     const float *__restrict__ x_row_scales,
     const uint4 *__restrict__ w_repacked,
@@ -960,9 +960,9 @@ __launch_bounds__(W4A8_128_THREADS, 2) void nvfp4_w4a8_bk128_sm89_kernel(
   sc_ptr1 += 8;
 
   std::uint32_t b0_0, b1_0, b0_1, b1_1;
-  decode_e2m1x8_lane_interleaved_to_fp8x4x2_sm89<0>(w_cur0.x, sc_cur0.x, b0_0,
+  decode_e2m1x8_lane_interleaved_to_fp8x4x2<0>(w_cur0.x, sc_cur0.x, b0_0,
                                                     b1_0);
-  decode_e2m1x8_lane_interleaved_to_fp8x4x2_sm89<0>(w_cur1.x, sc_cur1.x, b0_1,
+  decode_e2m1x8_lane_interleaved_to_fp8x4x2<0>(w_cur1.x, sc_cur1.x, b0_1,
                                                     b1_1);
 
   if (num_k128 > 1) {
@@ -1011,16 +1011,16 @@ __launch_bounds__(W4A8_128_THREADS, 2) void nvfp4_w4a8_bk128_sm89_kernel(
                          ldm_k1);
       }
       if (mt == 2) {
-        decode_e2m1x8_lane_interleaved_to_fp8x4x2_sm89<1>(w_cur0.y, sc_cur0.x,
+        decode_e2m1x8_lane_interleaved_to_fp8x4x2<1>(w_cur0.y, sc_cur0.x,
                                                           nb0_0, nb1_0);
       } else if (mt == 5) {
-        decode_e2m1x8_lane_interleaved_to_fp8x4x2_sm89<1>(w_cur1.y, sc_cur1.x,
+        decode_e2m1x8_lane_interleaved_to_fp8x4x2<1>(w_cur1.y, sc_cur1.x,
                                                           nb0_1, nb1_1);
       }
-      mma_m16n8k32_e4m3_f16_sm89(acc_h[mt][0][0], acc_h[mt][0][1], a_buf[c][0],
+      mma_m16n8k32_e4m3_f16(acc_h[mt][0][0], acc_h[mt][0][1], a_buf[c][0],
                                  a_buf[c][1], a_buf[c][2], a_buf[c][3], b0_0,
                                  b1_0);
-      mma_m16n8k32_e4m3_f16_sm89(acc_h[mt][1][0], acc_h[mt][1][1], a_buf[c][0],
+      mma_m16n8k32_e4m3_f16(acc_h[mt][1][0], acc_h[mt][1][1], a_buf[c][0],
                                  a_buf[c][1], a_buf[c][2], a_buf[c][3], b0_1,
                                  b1_1);
     }
@@ -1044,7 +1044,7 @@ __launch_bounds__(W4A8_128_THREADS, 2) void nvfp4_w4a8_bk128_sm89_kernel(
         w_ptr0 += 32;
         sc_ptr0 += 8;
       } else if (mt == 2) {
-        decode_e2m1x8_lane_interleaved_to_fp8x4x2_sm89<0>(w_cur0.z, sc_cur0.y,
+        decode_e2m1x8_lane_interleaved_to_fp8x4x2<0>(w_cur0.z, sc_cur0.y,
                                                           b0_0, b1_0);
       } else if (mt == 3 && has_next) {
         w_nxt1 = __ldg(w_ptr1);
@@ -1052,13 +1052,13 @@ __launch_bounds__(W4A8_128_THREADS, 2) void nvfp4_w4a8_bk128_sm89_kernel(
         w_ptr1 += 32;
         sc_ptr1 += 8;
       } else if (mt == 5) {
-        decode_e2m1x8_lane_interleaved_to_fp8x4x2_sm89<0>(w_cur1.z, sc_cur1.y,
+        decode_e2m1x8_lane_interleaved_to_fp8x4x2<0>(w_cur1.z, sc_cur1.y,
                                                           b0_1, b1_1);
       }
-      mma_m16n8k32_e4m3_f16_sm89(acc_h[mt][0][0], acc_h[mt][0][1], a_buf[c][0],
+      mma_m16n8k32_e4m3_f16(acc_h[mt][0][0], acc_h[mt][0][1], a_buf[c][0],
                                  a_buf[c][1], a_buf[c][2], a_buf[c][3], nb0_0,
                                  nb1_0);
-      mma_m16n8k32_e4m3_f16_sm89(acc_h[mt][1][0], acc_h[mt][1][1], a_buf[c][0],
+      mma_m16n8k32_e4m3_f16(acc_h[mt][1][0], acc_h[mt][1][1], a_buf[c][0],
                                  a_buf[c][1], a_buf[c][2], a_buf[c][3], nb0_1,
                                  nb1_1);
     }
@@ -1077,16 +1077,16 @@ __launch_bounds__(W4A8_128_THREADS, 2) void nvfp4_w4a8_bk128_sm89_kernel(
                          ldm_k3);
       }
       if (mt == 2) {
-        decode_e2m1x8_lane_interleaved_to_fp8x4x2_sm89<1>(w_cur0.w, sc_cur0.y,
+        decode_e2m1x8_lane_interleaved_to_fp8x4x2<1>(w_cur0.w, sc_cur0.y,
                                                           nb0_0, nb1_0);
       } else if (mt == 5) {
-        decode_e2m1x8_lane_interleaved_to_fp8x4x2_sm89<1>(w_cur1.w, sc_cur1.y,
+        decode_e2m1x8_lane_interleaved_to_fp8x4x2<1>(w_cur1.w, sc_cur1.y,
                                                           nb0_1, nb1_1);
       }
-      mma_m16n8k32_e4m3_f16_sm89(acc_h[mt][0][0], acc_h[mt][0][1], a_buf[c][0],
+      mma_m16n8k32_e4m3_f16(acc_h[mt][0][0], acc_h[mt][0][1], a_buf[c][0],
                                  a_buf[c][1], a_buf[c][2], a_buf[c][3], b0_0,
                                  b1_0);
-      mma_m16n8k32_e4m3_f16_sm89(acc_h[mt][1][0], acc_h[mt][1][1], a_buf[c][0],
+      mma_m16n8k32_e4m3_f16(acc_h[mt][1][0], acc_h[mt][1][1], a_buf[c][0],
                                  a_buf[c][1], a_buf[c][2], a_buf[c][3], b0_1,
                                  b1_1);
     }
@@ -1103,17 +1103,17 @@ __launch_bounds__(W4A8_128_THREADS, 2) void nvfp4_w4a8_bk128_sm89_kernel(
       }
       if (has_next) {
         if (mt == 2) {
-          decode_e2m1x8_lane_interleaved_to_fp8x4x2_sm89<0>(w_nxt0.x, sc_nxt0.x,
+          decode_e2m1x8_lane_interleaved_to_fp8x4x2<0>(w_nxt0.x, sc_nxt0.x,
                                                             b0_0, b1_0);
         } else if (mt == 5) {
-          decode_e2m1x8_lane_interleaved_to_fp8x4x2_sm89<0>(w_nxt1.x, sc_nxt1.x,
+          decode_e2m1x8_lane_interleaved_to_fp8x4x2<0>(w_nxt1.x, sc_nxt1.x,
                                                             b0_1, b1_1);
         }
       }
-      mma_m16n8k32_e4m3_f16_sm89(acc_h[mt][0][0], acc_h[mt][0][1], a_buf[c][0],
+      mma_m16n8k32_e4m3_f16(acc_h[mt][0][0], acc_h[mt][0][1], a_buf[c][0],
                                  a_buf[c][1], a_buf[c][2], a_buf[c][3], nb0_0,
                                  nb1_0);
-      mma_m16n8k32_e4m3_f16_sm89(acc_h[mt][1][0], acc_h[mt][1][1], a_buf[c][0],
+      mma_m16n8k32_e4m3_f16(acc_h[mt][1][0], acc_h[mt][1][1], a_buf[c][0],
                                  a_buf[c][1], a_buf[c][2], a_buf[c][3], nb0_1,
                                  nb1_1);
     }
@@ -1202,13 +1202,13 @@ __launch_bounds__(W4A8_128_THREADS, 2) void nvfp4_w4a8_bk128_sm89_kernel(
 //      s_a so all 8 warps compute silu(gate)*up + BF16 write + per-row FP8
 //      scale atomicMax in parallel.
 // ============================================================================
-__device__ __forceinline__ float silu_f32_sm89(float x) {
+__device__ __forceinline__ float silu_f32(float x) {
   return x * __frcp_rn(1.0F + __expf(-x));
 }
 
 template <bool FULL_M>
 __global__
-__launch_bounds__(W4A8_128_THREADS, 2) void nvfp4_w4a8_bk128_swiglu_sm89_kernel(
+__launch_bounds__(W4A8_128_THREADS, 2) void nvfp4_w4a8_bk128_swiglu_kernel(
     const std::uint8_t *__restrict__ x_fp8,
     const float *__restrict__ x_row_scales,
     const uint4 *__restrict__ w_gate_repacked,
@@ -1328,9 +1328,9 @@ __launch_bounds__(W4A8_128_THREADS, 2) void nvfp4_w4a8_bk128_swiglu_sm89_kernel(
   sc_ptr1 += 8;
 
   std::uint32_t b0_0, b1_0, b0_1, b1_1;
-  decode_e2m1x8_lane_interleaved_to_fp8x4x2_sm89<0>(w_cur0.x, sc_cur0.x, b0_0,
+  decode_e2m1x8_lane_interleaved_to_fp8x4x2<0>(w_cur0.x, sc_cur0.x, b0_0,
                                                     b1_0);
-  decode_e2m1x8_lane_interleaved_to_fp8x4x2_sm89<0>(w_cur1.x, sc_cur1.x, b0_1,
+  decode_e2m1x8_lane_interleaved_to_fp8x4x2<0>(w_cur1.x, sc_cur1.x, b0_1,
                                                     b1_1);
 
   if (num_k128 > 1) {
@@ -1378,16 +1378,16 @@ __launch_bounds__(W4A8_128_THREADS, 2) void nvfp4_w4a8_bk128_swiglu_sm89_kernel(
                          ldm_k1);
       }
       if (mt == 2) {
-        decode_e2m1x8_lane_interleaved_to_fp8x4x2_sm89<1>(w_cur0.y, sc_cur0.x,
+        decode_e2m1x8_lane_interleaved_to_fp8x4x2<1>(w_cur0.y, sc_cur0.x,
                                                           nb0_0, nb1_0);
       } else if (mt == 5) {
-        decode_e2m1x8_lane_interleaved_to_fp8x4x2_sm89<1>(w_cur1.y, sc_cur1.x,
+        decode_e2m1x8_lane_interleaved_to_fp8x4x2<1>(w_cur1.y, sc_cur1.x,
                                                           nb0_1, nb1_1);
       }
-      mma_m16n8k32_e4m3_f16_sm89(acc_h[mt][0][0], acc_h[mt][0][1], a_buf[c][0],
+      mma_m16n8k32_e4m3_f16(acc_h[mt][0][0], acc_h[mt][0][1], a_buf[c][0],
                                  a_buf[c][1], a_buf[c][2], a_buf[c][3], b0_0,
                                  b1_0);
-      mma_m16n8k32_e4m3_f16_sm89(acc_h[mt][1][0], acc_h[mt][1][1], a_buf[c][0],
+      mma_m16n8k32_e4m3_f16(acc_h[mt][1][0], acc_h[mt][1][1], a_buf[c][0],
                                  a_buf[c][1], a_buf[c][2], a_buf[c][3], b0_1,
                                  b1_1);
     }
@@ -1410,7 +1410,7 @@ __launch_bounds__(W4A8_128_THREADS, 2) void nvfp4_w4a8_bk128_swiglu_sm89_kernel(
         w_ptr0 += 32;
         sc_ptr0 += 8;
       } else if (mt == 2) {
-        decode_e2m1x8_lane_interleaved_to_fp8x4x2_sm89<0>(w_cur0.z, sc_cur0.y,
+        decode_e2m1x8_lane_interleaved_to_fp8x4x2<0>(w_cur0.z, sc_cur0.y,
                                                           b0_0, b1_0);
       } else if (mt == 3 && has_next) {
         w_nxt1 = __ldg(w_ptr1);
@@ -1418,13 +1418,13 @@ __launch_bounds__(W4A8_128_THREADS, 2) void nvfp4_w4a8_bk128_swiglu_sm89_kernel(
         w_ptr1 += 32;
         sc_ptr1 += 8;
       } else if (mt == 5) {
-        decode_e2m1x8_lane_interleaved_to_fp8x4x2_sm89<0>(w_cur1.z, sc_cur1.y,
+        decode_e2m1x8_lane_interleaved_to_fp8x4x2<0>(w_cur1.z, sc_cur1.y,
                                                           b0_1, b1_1);
       }
-      mma_m16n8k32_e4m3_f16_sm89(acc_h[mt][0][0], acc_h[mt][0][1], a_buf[c][0],
+      mma_m16n8k32_e4m3_f16(acc_h[mt][0][0], acc_h[mt][0][1], a_buf[c][0],
                                  a_buf[c][1], a_buf[c][2], a_buf[c][3], nb0_0,
                                  nb1_0);
-      mma_m16n8k32_e4m3_f16_sm89(acc_h[mt][1][0], acc_h[mt][1][1], a_buf[c][0],
+      mma_m16n8k32_e4m3_f16(acc_h[mt][1][0], acc_h[mt][1][1], a_buf[c][0],
                                  a_buf[c][1], a_buf[c][2], a_buf[c][3], nb0_1,
                                  nb1_1);
     }
@@ -1442,16 +1442,16 @@ __launch_bounds__(W4A8_128_THREADS, 2) void nvfp4_w4a8_bk128_swiglu_sm89_kernel(
                          ldm_k3);
       }
       if (mt == 2) {
-        decode_e2m1x8_lane_interleaved_to_fp8x4x2_sm89<1>(w_cur0.w, sc_cur0.y,
+        decode_e2m1x8_lane_interleaved_to_fp8x4x2<1>(w_cur0.w, sc_cur0.y,
                                                           nb0_0, nb1_0);
       } else if (mt == 5) {
-        decode_e2m1x8_lane_interleaved_to_fp8x4x2_sm89<1>(w_cur1.w, sc_cur1.y,
+        decode_e2m1x8_lane_interleaved_to_fp8x4x2<1>(w_cur1.w, sc_cur1.y,
                                                           nb0_1, nb1_1);
       }
-      mma_m16n8k32_e4m3_f16_sm89(acc_h[mt][0][0], acc_h[mt][0][1], a_buf[c][0],
+      mma_m16n8k32_e4m3_f16(acc_h[mt][0][0], acc_h[mt][0][1], a_buf[c][0],
                                  a_buf[c][1], a_buf[c][2], a_buf[c][3], b0_0,
                                  b1_0);
-      mma_m16n8k32_e4m3_f16_sm89(acc_h[mt][1][0], acc_h[mt][1][1], a_buf[c][0],
+      mma_m16n8k32_e4m3_f16(acc_h[mt][1][0], acc_h[mt][1][1], a_buf[c][0],
                                  a_buf[c][1], a_buf[c][2], a_buf[c][3], b0_1,
                                  b1_1);
     }
@@ -1467,17 +1467,17 @@ __launch_bounds__(W4A8_128_THREADS, 2) void nvfp4_w4a8_bk128_swiglu_sm89_kernel(
       }
       if (has_next) {
         if (mt == 2) {
-          decode_e2m1x8_lane_interleaved_to_fp8x4x2_sm89<0>(w_nxt0.x, sc_nxt0.x,
+          decode_e2m1x8_lane_interleaved_to_fp8x4x2<0>(w_nxt0.x, sc_nxt0.x,
                                                             b0_0, b1_0);
         } else if (mt == 5) {
-          decode_e2m1x8_lane_interleaved_to_fp8x4x2_sm89<0>(w_nxt1.x, sc_nxt1.x,
+          decode_e2m1x8_lane_interleaved_to_fp8x4x2<0>(w_nxt1.x, sc_nxt1.x,
                                                             b0_1, b1_1);
         }
       }
-      mma_m16n8k32_e4m3_f16_sm89(acc_h[mt][0][0], acc_h[mt][0][1], a_buf[c][0],
+      mma_m16n8k32_e4m3_f16(acc_h[mt][0][0], acc_h[mt][0][1], a_buf[c][0],
                                  a_buf[c][1], a_buf[c][2], a_buf[c][3], nb0_0,
                                  nb1_0);
-      mma_m16n8k32_e4m3_f16_sm89(acc_h[mt][1][0], acc_h[mt][1][1], a_buf[c][0],
+      mma_m16n8k32_e4m3_f16(acc_h[mt][1][0], acc_h[mt][1][1], a_buf[c][0],
                                  a_buf[c][1], a_buf[c][2], a_buf[c][3], nb0_1,
                                  nb1_1);
     }
@@ -1574,16 +1574,16 @@ __launch_bounds__(W4A8_128_THREADS, 2) void nvfp4_w4a8_bk128_swiglu_sm89_kernel(
         const float2 u1 =
             __half22float2(*reinterpret_cast<const __half2 *>(&u_bits1));
         if (FULL_M || g_row0 < rows) {
-          const float v0 = silu_f32_sm89(g0.x * rs0_g) * (u0.x * rs0_u);
-          const float v1 = silu_f32_sm89(g0.y * rs0_g) * (u0.y * rs0_u);
+          const float v0 = silu_f32(g0.x * rs0_g) * (u0.x * rs0_u);
+          const float v1 = silu_f32(g0.y * rs0_g) * (u0.y * rs0_u);
           max0 = fmaxf(max0, fmaxf(fabsf(v0), fabsf(v1)));
           *reinterpret_cast<__nv_bfloat162 *>(
               y_swiglu + static_cast<std::size_t>(g_row0) * mlp_dim + col) =
               __floats2bfloat162_rn(v0, v1);
         }
         if (FULL_M || g_row1 < rows) {
-          const float v2 = silu_f32_sm89(g1.x * rs1_g) * (u1.x * rs1_u);
-          const float v3 = silu_f32_sm89(g1.y * rs1_g) * (u1.y * rs1_u);
+          const float v2 = silu_f32(g1.x * rs1_g) * (u1.x * rs1_u);
+          const float v3 = silu_f32(g1.y * rs1_g) * (u1.y * rs1_u);
           max1 = fmaxf(max1, fmaxf(fabsf(v2), fabsf(v3)));
           *reinterpret_cast<__nv_bfloat162 *>(
               y_swiglu + static_cast<std::size_t>(g_row1) * mlp_dim + col) =
@@ -1625,7 +1625,7 @@ __launch_bounds__(W4A8_128_THREADS, 2) void nvfp4_w4a8_bk128_swiglu_sm89_kernel(
 //     (zero HBM read-modify-write of Y!).
 // ============================================================================
 __global__
-__launch_bounds__(W4A8_THREADS, 4) void nvfp4_w4a8_fp16acc_lora_sm89_kernel(
+__launch_bounds__(W4A8_THREADS, 4) void nvfp4_w4a8_fp16acc_lora_kernel(
     const std::uint8_t *__restrict__ x_fp8,
     const float *__restrict__ x_row_scales,
     const std::uint8_t *__restrict__ w_packed,
@@ -1674,9 +1674,9 @@ __launch_bounds__(W4A8_THREADS, 4) void nvfp4_w4a8_fp16acc_lora_sm89_kernel(
   const int ld_a_c = lane_id >> 4;
 
   const std::uint32_t s_a_ldm_0 =
-      smem_addr_u32(&s_a[0][ld_a_r][swizzle_64b_chunk_sm89(ld_a_r, ld_a_c)]);
+      smem_addr_u32(&s_a[0][ld_a_r][swizzle_64b_chunk(ld_a_r, ld_a_c)]);
   const std::uint32_t s_a_ldm_1 = smem_addr_u32(
-      &s_a[0][ld_a_r][swizzle_64b_chunk_sm89(ld_a_r, 2 + ld_a_c)]);
+      &s_a[0][ld_a_r][swizzle_64b_chunk(ld_a_r, 2 + ld_a_c)]);
 
   const int a_col_chunk = tid & 3;
   const int a_row_base = tid >> 2;
@@ -1687,7 +1687,7 @@ __launch_bounds__(W4A8_THREADS, 4) void nvfp4_w4a8_fp16acc_lora_sm89_kernel(
     const int r = a_row_base + p * 32;
     a_row_valid[p] = (block_m + r) < rows;
     s_a_load_addr[p] =
-        smem_addr_u32(&s_a[0][r][swizzle_64b_chunk_sm89(r, a_col_chunk)]);
+        smem_addr_u32(&s_a[0][r][swizzle_64b_chunk(r, a_col_chunk)]);
   }
 
   const int b_row = tid >> 1;
@@ -1780,9 +1780,9 @@ __launch_bounds__(W4A8_THREADS, 4) void nvfp4_w4a8_fp16acc_lora_sm89_kernel(
           &s_b[cur][b_r1][b_swiz1_k0])[thread_in_group];
 
       std::uint32_t b0_0, b1_0, b0_1, b1_1;
-      decode_e2m1x8_lane_interleaved_to_fp8x4x2_sm89<0>(w0_k0, sc_word0, b0_0,
+      decode_e2m1x8_lane_interleaved_to_fp8x4x2<0>(w0_k0, sc_word0, b0_0,
                                                         b1_0);
-      decode_e2m1x8_lane_interleaved_to_fp8x4x2_sm89<0>(w1_k0, sc_word1, b0_1,
+      decode_e2m1x8_lane_interleaved_to_fp8x4x2<0>(w1_k0, sc_word1, b0_1,
                                                         b1_1);
       std::uint32_t nb0_0 = 0U, nb1_0 = 0U, nb0_1 = 0U, nb1_1 = 0U;
 
@@ -1810,18 +1810,18 @@ __launch_bounds__(W4A8_THREADS, 4) void nvfp4_w4a8_fp16acc_lora_sm89_kernel(
         if (mt == 2) {
           const std::uint32_t w0_k1 = reinterpret_cast<const std::uint32_t *>(
               &s_b[cur][b_r0][b_swiz0_k1])[thread_in_group];
-          decode_e2m1x8_lane_interleaved_to_fp8x4x2_sm89<1>(w0_k1, sc_word0,
+          decode_e2m1x8_lane_interleaved_to_fp8x4x2<1>(w0_k1, sc_word0,
                                                             nb0_0, nb1_0);
         } else if (mt == 4) {
           const std::uint32_t w1_k1 = reinterpret_cast<const std::uint32_t *>(
               &s_b[cur][b_r1][b_swiz1_k1])[thread_in_group];
-          decode_e2m1x8_lane_interleaved_to_fp8x4x2_sm89<1>(w1_k1, sc_word1,
+          decode_e2m1x8_lane_interleaved_to_fp8x4x2<1>(w1_k1, sc_word1,
                                                             nb0_1, nb1_1);
         }
-        mma_m16n8k32_e4m3_f16_sm89(acc_h[mt][0][0], acc_h[mt][0][1],
+        mma_m16n8k32_e4m3_f16(acc_h[mt][0][0], acc_h[mt][0][1],
                                    a_buf[c][0], a_buf[c][1], a_buf[c][2],
                                    a_buf[c][3], b0_0, b1_0);
-        mma_m16n8k32_e4m3_f16_sm89(acc_h[mt][1][0], acc_h[mt][1][1],
+        mma_m16n8k32_e4m3_f16(acc_h[mt][1][0], acc_h[mt][1][1],
                                    a_buf[c][0], a_buf[c][1], a_buf[c][2],
                                    a_buf[c][3], b0_1, b1_1);
       }
@@ -1835,10 +1835,10 @@ __launch_bounds__(W4A8_THREADS, 4) void nvfp4_w4a8_fp16acc_lora_sm89_kernel(
                            ldm_base1 +
                                static_cast<std::uint32_t>(mt + 1) * A_MT_BYTES);
         }
-        mma_m16n8k32_e4m3_f16_sm89(acc_h[mt][0][0], acc_h[mt][0][1],
+        mma_m16n8k32_e4m3_f16(acc_h[mt][0][0], acc_h[mt][0][1],
                                    a_buf[c][0], a_buf[c][1], a_buf[c][2],
                                    a_buf[c][3], nb0_0, nb1_0);
-        mma_m16n8k32_e4m3_f16_sm89(acc_h[mt][1][0], acc_h[mt][1][1],
+        mma_m16n8k32_e4m3_f16(acc_h[mt][1][0], acc_h[mt][1][1],
                                    a_buf[c][0], a_buf[c][1], a_buf[c][2],
                                    a_buf[c][3], nb0_1, nb1_1);
       }
@@ -1917,7 +1917,7 @@ __launch_bounds__(W4A8_THREADS, 4) void nvfp4_w4a8_fp16acc_lora_sm89_kernel(
 // ============================================================================
 template <bool FULL_M>
 __global__
-__launch_bounds__(W4A8_128_THREADS, 2) void nvfp4_w4a8_bk128_lora_sm89_kernel(
+__launch_bounds__(W4A8_128_THREADS, 2) void nvfp4_w4a8_bk128_lora_kernel(
     const std::uint8_t *__restrict__ x_fp8,
     const float *__restrict__ x_row_scales,
     const uint4 *__restrict__ w_repacked,
@@ -2054,9 +2054,9 @@ __launch_bounds__(W4A8_128_THREADS, 2) void nvfp4_w4a8_bk128_lora_sm89_kernel(
     sc_ptr1 += 8;
 
     std::uint32_t b0_0, b1_0, b0_1, b1_1;
-    decode_e2m1x8_lane_interleaved_to_fp8x4x2_sm89<0>(w_cur0.x, sc_cur0.x, b0_0,
+    decode_e2m1x8_lane_interleaved_to_fp8x4x2<0>(w_cur0.x, sc_cur0.x, b0_0,
                                                       b1_0);
-    decode_e2m1x8_lane_interleaved_to_fp8x4x2_sm89<0>(w_cur1.x, sc_cur1.x, b0_1,
+    decode_e2m1x8_lane_interleaved_to_fp8x4x2<0>(w_cur1.x, sc_cur1.x, b0_1,
                                                       b1_1);
 
     if (num_k128 > 1) {
@@ -2104,16 +2104,16 @@ __launch_bounds__(W4A8_128_THREADS, 2) void nvfp4_w4a8_bk128_lora_sm89_kernel(
                            ldm_k1);
         }
         if (mt == 2) {
-          decode_e2m1x8_lane_interleaved_to_fp8x4x2_sm89<1>(w_cur0.y, sc_cur0.x,
+          decode_e2m1x8_lane_interleaved_to_fp8x4x2<1>(w_cur0.y, sc_cur0.x,
                                                             nb0_0, nb1_0);
         } else if (mt == 5) {
-          decode_e2m1x8_lane_interleaved_to_fp8x4x2_sm89<1>(w_cur1.y, sc_cur1.x,
+          decode_e2m1x8_lane_interleaved_to_fp8x4x2<1>(w_cur1.y, sc_cur1.x,
                                                             nb0_1, nb1_1);
         }
-        mma_m16n8k32_e4m3_f16_sm89(acc_h[mt][0][0], acc_h[mt][0][1],
+        mma_m16n8k32_e4m3_f16(acc_h[mt][0][0], acc_h[mt][0][1],
                                    a_buf[c][0], a_buf[c][1], a_buf[c][2],
                                    a_buf[c][3], b0_0, b1_0);
-        mma_m16n8k32_e4m3_f16_sm89(acc_h[mt][1][0], acc_h[mt][1][1],
+        mma_m16n8k32_e4m3_f16(acc_h[mt][1][0], acc_h[mt][1][1],
                                    a_buf[c][0], a_buf[c][1], a_buf[c][2],
                                    a_buf[c][3], b0_1, b1_1);
       }
@@ -2136,7 +2136,7 @@ __launch_bounds__(W4A8_128_THREADS, 2) void nvfp4_w4a8_bk128_lora_sm89_kernel(
           w_ptr0 += 32;
           sc_ptr0 += 8;
         } else if (mt == 2) {
-          decode_e2m1x8_lane_interleaved_to_fp8x4x2_sm89<0>(w_cur0.z, sc_cur0.y,
+          decode_e2m1x8_lane_interleaved_to_fp8x4x2<0>(w_cur0.z, sc_cur0.y,
                                                             b0_0, b1_0);
         } else if (mt == 3 && has_next) {
           w_nxt1 = __ldg(w_ptr1);
@@ -2144,13 +2144,13 @@ __launch_bounds__(W4A8_128_THREADS, 2) void nvfp4_w4a8_bk128_lora_sm89_kernel(
           w_ptr1 += 32;
           sc_ptr1 += 8;
         } else if (mt == 5) {
-          decode_e2m1x8_lane_interleaved_to_fp8x4x2_sm89<0>(w_cur1.z, sc_cur1.y,
+          decode_e2m1x8_lane_interleaved_to_fp8x4x2<0>(w_cur1.z, sc_cur1.y,
                                                             b0_1, b1_1);
         }
-        mma_m16n8k32_e4m3_f16_sm89(acc_h[mt][0][0], acc_h[mt][0][1],
+        mma_m16n8k32_e4m3_f16(acc_h[mt][0][0], acc_h[mt][0][1],
                                    a_buf[c][0], a_buf[c][1], a_buf[c][2],
                                    a_buf[c][3], nb0_0, nb1_0);
-        mma_m16n8k32_e4m3_f16_sm89(acc_h[mt][1][0], acc_h[mt][1][1],
+        mma_m16n8k32_e4m3_f16(acc_h[mt][1][0], acc_h[mt][1][1],
                                    a_buf[c][0], a_buf[c][1], a_buf[c][2],
                                    a_buf[c][3], nb0_1, nb1_1);
       }
@@ -2168,16 +2168,16 @@ __launch_bounds__(W4A8_128_THREADS, 2) void nvfp4_w4a8_bk128_lora_sm89_kernel(
                            ldm_k3);
         }
         if (mt == 2) {
-          decode_e2m1x8_lane_interleaved_to_fp8x4x2_sm89<1>(w_cur0.w, sc_cur0.y,
+          decode_e2m1x8_lane_interleaved_to_fp8x4x2<1>(w_cur0.w, sc_cur0.y,
                                                             nb0_0, nb1_0);
         } else if (mt == 5) {
-          decode_e2m1x8_lane_interleaved_to_fp8x4x2_sm89<1>(w_cur1.w, sc_cur1.y,
+          decode_e2m1x8_lane_interleaved_to_fp8x4x2<1>(w_cur1.w, sc_cur1.y,
                                                             nb0_1, nb1_1);
         }
-        mma_m16n8k32_e4m3_f16_sm89(acc_h[mt][0][0], acc_h[mt][0][1],
+        mma_m16n8k32_e4m3_f16(acc_h[mt][0][0], acc_h[mt][0][1],
                                    a_buf[c][0], a_buf[c][1], a_buf[c][2],
                                    a_buf[c][3], b0_0, b1_0);
-        mma_m16n8k32_e4m3_f16_sm89(acc_h[mt][1][0], acc_h[mt][1][1],
+        mma_m16n8k32_e4m3_f16(acc_h[mt][1][0], acc_h[mt][1][1],
                                    a_buf[c][0], a_buf[c][1], a_buf[c][2],
                                    a_buf[c][3], b0_1, b1_1);
       }
@@ -2193,17 +2193,17 @@ __launch_bounds__(W4A8_128_THREADS, 2) void nvfp4_w4a8_bk128_lora_sm89_kernel(
         }
         if (has_next) {
           if (mt == 2) {
-            decode_e2m1x8_lane_interleaved_to_fp8x4x2_sm89<0>(
+            decode_e2m1x8_lane_interleaved_to_fp8x4x2<0>(
                 w_nxt0.x, sc_nxt0.x, b0_0, b1_0);
           } else if (mt == 5) {
-            decode_e2m1x8_lane_interleaved_to_fp8x4x2_sm89<0>(
+            decode_e2m1x8_lane_interleaved_to_fp8x4x2<0>(
                 w_nxt1.x, sc_nxt1.x, b0_1, b1_1);
           }
         }
-        mma_m16n8k32_e4m3_f16_sm89(acc_h[mt][0][0], acc_h[mt][0][1],
+        mma_m16n8k32_e4m3_f16(acc_h[mt][0][0], acc_h[mt][0][1],
                                    a_buf[c][0], a_buf[c][1], a_buf[c][2],
                                    a_buf[c][3], nb0_0, nb1_0);
-        mma_m16n8k32_e4m3_f16_sm89(acc_h[mt][1][0], acc_h[mt][1][1],
+        mma_m16n8k32_e4m3_f16(acc_h[mt][1][0], acc_h[mt][1][1],
                                    a_buf[c][0], a_buf[c][1], a_buf[c][2],
                                    a_buf[c][3], nb0_1, nb1_1);
       }
@@ -2311,7 +2311,7 @@ constexpr int W8A8_BN = 64;
 constexpr int W8A8_BK = 64;
 constexpr int W8A8_THREADS = 128; // 4 warps: 2 M x 2 N
 
-__global__ __launch_bounds__(W8A8_THREADS, 4) void fp8_w8a8_sm89_kernel(
+__global__ __launch_bounds__(W8A8_THREADS, 4) void fp8_w8a8_kernel(
     const std::uint8_t *__restrict__ x_fp8,
     const float *__restrict__ x_row_scales,
     const std::uint8_t *__restrict__ w_fp8, float w_scale,
@@ -2346,15 +2346,15 @@ __global__ __launch_bounds__(W8A8_THREADS, 4) void fp8_w8a8_sm89_kernel(
   const int ld_b_c = (lane_id >> 3) & 1;
 
   const std::uint32_t s_a_ldm_k0 = smem_addr_u32(
-      &s_a[0][warp_m_base + ld_a_r][swizzle_64b_chunk_sm89(ld_a_r, ld_a_c)]);
+      &s_a[0][warp_m_base + ld_a_r][swizzle_64b_chunk(ld_a_r, ld_a_c)]);
   const std::uint32_t s_a_ldm_k1 = smem_addr_u32(
       &s_a[0][warp_m_base + ld_a_r]
-          [swizzle_64b_chunk_sm89(ld_a_r, 2 + ld_a_c)]);
+          [swizzle_64b_chunk(ld_a_r, 2 + ld_a_c)]);
   const std::uint32_t s_b_ldm_k0 = smem_addr_u32(
-      &s_b[0][warp_n_base + ld_b_r][swizzle_64b_chunk_sm89(ld_b_r, ld_b_c)]);
+      &s_b[0][warp_n_base + ld_b_r][swizzle_64b_chunk(ld_b_r, ld_b_c)]);
   const std::uint32_t s_b_ldm_k1 = smem_addr_u32(
       &s_b[0][warp_n_base + ld_b_r]
-          [swizzle_64b_chunk_sm89(ld_b_r, 2 + ld_b_c)]);
+          [swizzle_64b_chunk(ld_b_r, 2 + ld_b_c)]);
 
   const int col_chunk = tid & 3;
   const int row_base = tid >> 2;
@@ -2376,9 +2376,9 @@ __global__ __launch_bounds__(W8A8_THREADS, 4) void fp8_w8a8_sm89_kernel(
     b_row_ptr[p] = w_fp8 + static_cast<std::size_t>(g_b) * in_features +
                    col_chunk * 16;
     s_a_load_addr[p] =
-        smem_addr_u32(&s_a[0][r][swizzle_64b_chunk_sm89(r, col_chunk)]);
+        smem_addr_u32(&s_a[0][r][swizzle_64b_chunk(r, col_chunk)]);
     s_b_load_addr[p] =
-        smem_addr_u32(&s_b[0][r][swizzle_64b_chunk_sm89(r, col_chunk)]);
+        smem_addr_u32(&s_b[0][r][swizzle_64b_chunk(r, col_chunk)]);
   }
 
   const int num_k = in_features / W8A8_BK;
@@ -2430,13 +2430,13 @@ __global__ __launch_bounds__(W8A8_THREADS, 4) void fp8_w8a8_sm89_kernel(
         std::uint32_t a0, a1, a2, a3;
         ldmatrix_x4_addr(a0, a1, a2, a3,
                          a_base + static_cast<std::uint32_t>(mt) * TILE16_BYTES);
-        mma_m16n8k32_e4m3_f32_sm89(acc[mt][0][0], acc[mt][0][1], acc[mt][0][2],
+        mma_m16n8k32_e4m3_f32(acc[mt][0][0], acc[mt][0][1], acc[mt][0][2],
                                    acc[mt][0][3], a0, a1, a2, a3, b0_0, b1_0);
-        mma_m16n8k32_e4m3_f32_sm89(acc[mt][1][0], acc[mt][1][1], acc[mt][1][2],
+        mma_m16n8k32_e4m3_f32(acc[mt][1][0], acc[mt][1][1], acc[mt][1][2],
                                    acc[mt][1][3], a0, a1, a2, a3, b0_1, b1_1);
-        mma_m16n8k32_e4m3_f32_sm89(acc[mt][2][0], acc[mt][2][1], acc[mt][2][2],
+        mma_m16n8k32_e4m3_f32(acc[mt][2][0], acc[mt][2][1], acc[mt][2][2],
                                    acc[mt][2][3], a0, a1, a2, a3, b0_2, b1_2);
-        mma_m16n8k32_e4m3_f32_sm89(acc[mt][3][0], acc[mt][3][1], acc[mt][3][2],
+        mma_m16n8k32_e4m3_f32(acc[mt][3][0], acc[mt][3][1], acc[mt][3][2],
                                    acc[mt][3][3], a0, a1, a2, a3, b0_3, b1_3);
       }
     };
@@ -2484,11 +2484,13 @@ struct Sm89Nvfp4Weight {
   }
 };
 
-} // namespace
+} // namespace sm89
+
+using namespace sm89;
 
 template <>
-ActFormat Nvfp4ArchOps<GpuArch::SM89>::act_format(Nvfp4ActMode mode) {
-  if (mode == Nvfp4ActMode::W4A8) {
+ActFormat Nvfp4ArchOps<GpuArch::SM89>::act_format(Nvfp4LinearMode mode) {
+  if (mode == Nvfp4LinearMode::W4A8) {
     return ActFormat::FP8;
   }
   throw std::invalid_argument(
@@ -2497,7 +2499,7 @@ ActFormat Nvfp4ArchOps<GpuArch::SM89>::act_format(Nvfp4ActMode mode) {
 
 template <>
 Nvfp4PreparedWeight Nvfp4ArchOps<GpuArch::SM89>::prepare_weight(
-    DeviceId device, cudaStream_t stream, Nvfp4ActMode mode,
+    DeviceId device, cudaStream_t stream, Nvfp4LinearMode mode,
     DeviceBuffer<std::uint8_t> &packed, DeviceBuffer<std::uint8_t> &scales_e4m3,
     float scale_2, int in_features, int out_features) {
   (void)act_format(mode);
@@ -2519,15 +2521,15 @@ Nvfp4PreparedWeight Nvfp4ArchOps<GpuArch::SM89>::prepare_weight(
 
     const unsigned int rep_blocks =
         static_cast<unsigned int>((total_warps * 32U + 255U) / 256U);
-    repack_nvfp4_w4a8_bk128_sm89_kernel<<<rep_blocks, 256, 0, stream>>>(
+    repack_nvfp4_w4a8_bk128_kernel<<<rep_blocks, 256, 0, stream>>>(
         packed.data(), scales_e4m3.data(),
         reinterpret_cast<uint4 *>(weight->packed.data()),
         reinterpret_cast<uint2 *>(weight->scales_e4m3.data()), in_features,
         out_features);
     check_cuda(cudaPeekAtLastError(),
-               "Launch repack_nvfp4_w4a8_bk128_sm89_kernel");
+               "Launch repack_nvfp4_w4a8_bk128_kernel");
     check_cuda(cudaStreamSynchronize(stream),
-               "Sync repack_nvfp4_w4a8_bk128_sm89_kernel");
+               "Sync repack_nvfp4_w4a8_bk128_kernel");
 
     packed.reset();
     scales_e4m3.reset();
@@ -2542,15 +2544,15 @@ Nvfp4PreparedWeight Nvfp4ArchOps<GpuArch::SM89>::prepare_weight(
         DeviceBuffer<std::uint8_t>(device, scales_e4m3.size());
     weight->tiled_w4a8 = true;
 
-    repack_nvfp4_w4a8_sm89_kernel<<<static_cast<unsigned int>(total_tiles),
+    repack_nvfp4_w4a8_kernel<<<static_cast<unsigned int>(total_tiles),
                                     W4A8_THREADS, 0, stream>>>(
         packed.data(), scales_e4m3.data(),
         reinterpret_cast<uint4 *>(weight->packed.data()),
         reinterpret_cast<std::uint32_t *>(weight->scales_e4m3.data()),
         in_features, out_features);
-    check_cuda(cudaPeekAtLastError(), "Launch repack_nvfp4_w4a8_sm89_kernel");
+    check_cuda(cudaPeekAtLastError(), "Launch repack_nvfp4_w4a8_kernel");
     check_cuda(cudaStreamSynchronize(stream),
-               "Sync repack_nvfp4_w4a8_sm89_kernel");
+               "Sync repack_nvfp4_w4a8_kernel");
 
     packed.reset();
     scales_e4m3.reset();
@@ -2565,7 +2567,7 @@ Nvfp4PreparedWeight Nvfp4ArchOps<GpuArch::SM89>::prepare_weight(
 
 template <>
 void Nvfp4ArchOps<GpuArch::SM89>::linear_prequantized(
-    cudaStream_t stream, Nvfp4ActMode mode, QuantizedActView x_act,
+    cudaStream_t stream, Nvfp4LinearMode mode, QuantizedActView x_act,
     const Nvfp4PreparedWeight &weights, const __nv_bfloat16 *bias,
     __nv_bfloat16 *output, int rows, int in_features, int out_features) {
   (void)act_format(mode);
@@ -2588,88 +2590,88 @@ void Nvfp4ArchOps<GpuArch::SM89>::linear_prequantized(
     const bool full_m = (rows & (W4A8_128_BM - 1)) == 0;
     if (full_k128) {
       if (has_bias) {
-        ensure_sm89_max_smem_carveout<
-            nvfp4_w4a8_bk128_sm89_kernel<true, false, false, true>>();
-        nvfp4_w4a8_bk128_sm89_kernel<true, false, false, true>
+        ensure_max_smem_carveout<
+            nvfp4_w4a8_bk128_kernel<true, false, false, true>>();
+        nvfp4_w4a8_bk128_kernel<true, false, false, true>
             <<<grid128, block128, 0, stream>>>(
                 x_fp8, x_act.row_scales, w_u4, sc_u2, scale_2_x256, bias,
                 output, rows, in_features, out_features);
       } else if (full_m) {
-        ensure_sm89_max_smem_carveout<
-            nvfp4_w4a8_bk128_sm89_kernel<false, false, true, true>>();
-        nvfp4_w4a8_bk128_sm89_kernel<false, false, true, true>
+        ensure_max_smem_carveout<
+            nvfp4_w4a8_bk128_kernel<false, false, true, true>>();
+        nvfp4_w4a8_bk128_kernel<false, false, true, true>
             <<<grid128, block128, 0, stream>>>(
                 x_fp8, x_act.row_scales, w_u4, sc_u2, scale_2_x256, nullptr,
                 output, rows, in_features, out_features);
       } else {
-        ensure_sm89_max_smem_carveout<
-            nvfp4_w4a8_bk128_sm89_kernel<false, false, false, true>>();
-        nvfp4_w4a8_bk128_sm89_kernel<false, false, false, true>
+        ensure_max_smem_carveout<
+            nvfp4_w4a8_bk128_kernel<false, false, false, true>>();
+        nvfp4_w4a8_bk128_kernel<false, false, false, true>
             <<<grid128, block128, 0, stream>>>(
                 x_fp8, x_act.row_scales, w_u4, sc_u2, scale_2_x256, nullptr,
                 output, rows, in_features, out_features);
       }
     } else if (has_bias) {
-      ensure_sm89_max_smem_carveout<
-          nvfp4_w4a8_bk128_sm89_kernel<true, false, false, false>>();
-      nvfp4_w4a8_bk128_sm89_kernel<true, false, false, false>
+      ensure_max_smem_carveout<
+          nvfp4_w4a8_bk128_kernel<true, false, false, false>>();
+      nvfp4_w4a8_bk128_kernel<true, false, false, false>
           <<<grid128, block128, 0, stream>>>(x_fp8, x_act.row_scales, w_u4,
                                              sc_u2, scale_2_x256, bias, output,
                                              rows, in_features, out_features);
     } else {
-      ensure_sm89_max_smem_carveout<
-          nvfp4_w4a8_bk128_sm89_kernel<false, false, false, false>>();
-      nvfp4_w4a8_bk128_sm89_kernel<false, false, false, false>
+      ensure_max_smem_carveout<
+          nvfp4_w4a8_bk128_kernel<false, false, false, false>>();
+      nvfp4_w4a8_bk128_kernel<false, false, false, false>
           <<<grid128, block128, 0, stream>>>(x_fp8, x_act.row_scales, w_u4,
                                              sc_u2, scale_2_x256, nullptr,
                                              output, rows, in_features,
                                              out_features);
     }
-    check_cuda(cudaPeekAtLastError(), "Launch nvfp4_w4a8_bk128_sm89_kernel");
+    check_cuda(cudaPeekAtLastError(), "Launch nvfp4_w4a8_bk128_kernel");
     return;
   }
 
   const bool full_k64_n64 = w.tiled_w4a8 && ((in_features % W4A8_BK) == 0) &&
                             ((out_features % W4A8_BN) == 0);
   if (has_bias && full_k64_n64 && in_features <= 16384) {
-    ensure_sm89_max_smem_carveout<
-        nvfp4_w4a8_fp16acc_sm89_kernel<true, false>>();
-    nvfp4_w4a8_fp16acc_sm89_kernel<true, false><<<grid, block, 0, stream>>>(
+    ensure_max_smem_carveout<
+        nvfp4_w4a8_fp16acc_kernel<true, false>>();
+    nvfp4_w4a8_fp16acc_kernel<true, false><<<grid, block, 0, stream>>>(
         x_fp8, x_act.row_scales, w.packed.data(), w.scales_e4m3.data(),
         scale_2_x256, bias, output, rows, in_features, out_features);
   } else if (!has_bias && full_k64_n64 && in_features <= 16384) {
-    ensure_sm89_max_smem_carveout<
-        nvfp4_w4a8_fp16acc_sm89_kernel<false, false>>();
-    nvfp4_w4a8_fp16acc_sm89_kernel<false, false><<<grid, block, 0, stream>>>(
+    ensure_max_smem_carveout<
+        nvfp4_w4a8_fp16acc_kernel<false, false>>();
+    nvfp4_w4a8_fp16acc_kernel<false, false><<<grid, block, 0, stream>>>(
         x_fp8, x_act.row_scales, w.packed.data(), w.scales_e4m3.data(),
         scale_2_x256, nullptr, output, rows, in_features, out_features);
   } else if (has_bias && full_k64_n64) {
-    ensure_sm89_max_smem_carveout<nvfp4_w4a8_sm89_kernel<true, true>>();
-    nvfp4_w4a8_sm89_kernel<true, true><<<grid, block, 0, stream>>>(
+    ensure_max_smem_carveout<nvfp4_w4a8_kernel<true, true>>();
+    nvfp4_w4a8_kernel<true, true><<<grid, block, 0, stream>>>(
         x_fp8, x_act.row_scales, w.packed.data(), w.scales_e4m3.data(),
         scale_2_x256, bias, output, rows, in_features, out_features);
   } else if (!has_bias && full_k64_n64) {
-    ensure_sm89_max_smem_carveout<nvfp4_w4a8_sm89_kernel<false, true>>();
-    nvfp4_w4a8_sm89_kernel<false, true><<<grid, block, 0, stream>>>(
+    ensure_max_smem_carveout<nvfp4_w4a8_kernel<false, true>>();
+    nvfp4_w4a8_kernel<false, true><<<grid, block, 0, stream>>>(
         x_fp8, x_act.row_scales, w.packed.data(), w.scales_e4m3.data(),
         scale_2_x256, nullptr, output, rows, in_features, out_features);
   } else if (has_bias) {
-    ensure_sm89_max_smem_carveout<nvfp4_w4a8_sm89_kernel<true, false>>();
-    nvfp4_w4a8_sm89_kernel<true, false><<<grid, block, 0, stream>>>(
+    ensure_max_smem_carveout<nvfp4_w4a8_kernel<true, false>>();
+    nvfp4_w4a8_kernel<true, false><<<grid, block, 0, stream>>>(
         x_fp8, x_act.row_scales, w.packed.data(), w.scales_e4m3.data(),
         scale_2_x256, bias, output, rows, in_features, out_features);
   } else {
-    ensure_sm89_max_smem_carveout<nvfp4_w4a8_sm89_kernel<false, false>>();
-    nvfp4_w4a8_sm89_kernel<false, false><<<grid, block, 0, stream>>>(
+    ensure_max_smem_carveout<nvfp4_w4a8_kernel<false, false>>();
+    nvfp4_w4a8_kernel<false, false><<<grid, block, 0, stream>>>(
         x_fp8, x_act.row_scales, w.packed.data(), w.scales_e4m3.data(),
         scale_2_x256, nullptr, output, rows, in_features, out_features);
   }
-  check_cuda(cudaPeekAtLastError(), "Launch nvfp4_w4a8_sm89_kernel");
+  check_cuda(cudaPeekAtLastError(), "Launch nvfp4_w4a8_kernel");
 }
 
 template <>
 void Nvfp4ArchOps<GpuArch::SM89>::linear_prequantized_add(
-    cudaStream_t stream, Nvfp4ActMode mode, QuantizedActView x_act,
+    cudaStream_t stream, Nvfp4LinearMode mode, QuantizedActView x_act,
     const Nvfp4PreparedWeight &weights, __nv_bfloat16 *output, int rows,
     int in_features, int out_features) {
   (void)act_format(mode);
@@ -2688,52 +2690,52 @@ void Nvfp4ArchOps<GpuArch::SM89>::linear_prequantized_add(
     const auto *w_u4 = reinterpret_cast<const uint4 *>(w.packed.data());
     const auto *sc_u2 = reinterpret_cast<const uint2 *>(w.scales_e4m3.data());
     if ((in_features & (W4A8_128_BK - 1)) == 0) {
-      ensure_sm89_max_smem_carveout<
-          nvfp4_w4a8_bk128_sm89_kernel<false, true, false, true>>();
-      nvfp4_w4a8_bk128_sm89_kernel<false, true, false, true>
+      ensure_max_smem_carveout<
+          nvfp4_w4a8_bk128_kernel<false, true, false, true>>();
+      nvfp4_w4a8_bk128_kernel<false, true, false, true>
           <<<grid128, block128, 0, stream>>>(x_fp8, x_act.row_scales, w_u4,
                                              sc_u2, scale_2_x256, nullptr,
                                              output, rows, in_features,
                                              out_features);
     } else {
-      ensure_sm89_max_smem_carveout<
-          nvfp4_w4a8_bk128_sm89_kernel<false, true, false, false>>();
-      nvfp4_w4a8_bk128_sm89_kernel<false, true, false, false>
+      ensure_max_smem_carveout<
+          nvfp4_w4a8_bk128_kernel<false, true, false, false>>();
+      nvfp4_w4a8_bk128_kernel<false, true, false, false>
           <<<grid128, block128, 0, stream>>>(x_fp8, x_act.row_scales, w_u4,
                                              sc_u2, scale_2_x256, nullptr,
                                              output, rows, in_features,
                                              out_features);
     }
     check_cuda(cudaPeekAtLastError(),
-               "Launch nvfp4_w4a8_bk128_sm89_kernel (add)");
+               "Launch nvfp4_w4a8_bk128_kernel (add)");
     return;
   }
 
   const bool full_k64_n64 = w.tiled_w4a8 && ((in_features % W4A8_BK) == 0) &&
                             ((out_features % W4A8_BN) == 0);
   if (full_k64_n64 && in_features <= 16384) {
-    ensure_sm89_max_smem_carveout<
-        nvfp4_w4a8_fp16acc_sm89_kernel<false, true>>();
-    nvfp4_w4a8_fp16acc_sm89_kernel<false, true><<<grid, block, 0, stream>>>(
+    ensure_max_smem_carveout<
+        nvfp4_w4a8_fp16acc_kernel<false, true>>();
+    nvfp4_w4a8_fp16acc_kernel<false, true><<<grid, block, 0, stream>>>(
         x_fp8, x_act.row_scales, w.packed.data(), w.scales_e4m3.data(),
         scale_2_x256, nullptr, output, rows, in_features, out_features);
   } else if (full_k64_n64) {
-    ensure_sm89_max_smem_carveout<nvfp4_w4a8_sm89_kernel<false, true, true>>();
-    nvfp4_w4a8_sm89_kernel<false, true, true><<<grid, block, 0, stream>>>(
+    ensure_max_smem_carveout<nvfp4_w4a8_kernel<false, true, true>>();
+    nvfp4_w4a8_kernel<false, true, true><<<grid, block, 0, stream>>>(
         x_fp8, x_act.row_scales, w.packed.data(), w.scales_e4m3.data(),
         scale_2_x256, nullptr, output, rows, in_features, out_features);
   } else {
-    ensure_sm89_max_smem_carveout<nvfp4_w4a8_sm89_kernel<false, false, true>>();
-    nvfp4_w4a8_sm89_kernel<false, false, true><<<grid, block, 0, stream>>>(
+    ensure_max_smem_carveout<nvfp4_w4a8_kernel<false, false, true>>();
+    nvfp4_w4a8_kernel<false, false, true><<<grid, block, 0, stream>>>(
         x_fp8, x_act.row_scales, w.packed.data(), w.scales_e4m3.data(),
         scale_2_x256, nullptr, output, rows, in_features, out_features);
   }
-  check_cuda(cudaPeekAtLastError(), "Launch nvfp4_w4a8_sm89_kernel (add)");
+  check_cuda(cudaPeekAtLastError(), "Launch nvfp4_w4a8_kernel (add)");
 }
 
 template <>
 void Nvfp4ArchOps<GpuArch::SM89>::linear_prequantized_with_lora(
-    cudaStream_t stream, Nvfp4ActMode mode, QuantizedActView x_act,
+    cudaStream_t stream, Nvfp4LinearMode mode, QuantizedActView x_act,
     const Nvfp4PreparedWeight &weights, QuantizedActView h_act,
     const Nvfp4PreparedWeight &lora_b, int lora_rank, __nv_bfloat16 *output,
     int rows, int in_features, int out_features) {
@@ -2753,16 +2755,16 @@ void Nvfp4ArchOps<GpuArch::SM89>::linear_prequantized_with_lora(
     const auto *b_u4 = reinterpret_cast<const uint4 *>(b.packed.data());
     const auto *b_sc = reinterpret_cast<const uint2 *>(b.scales_e4m3.data());
     if ((rows & (W4A8_128_BM - 1)) == 0) {
-      ensure_sm89_max_smem_carveout<nvfp4_w4a8_bk128_lora_sm89_kernel<true>>();
-      nvfp4_w4a8_bk128_lora_sm89_kernel<true><<<grid, block, 0, stream>>>(
+      ensure_max_smem_carveout<nvfp4_w4a8_bk128_lora_kernel<true>>();
+      nvfp4_w4a8_bk128_lora_kernel<true><<<grid, block, 0, stream>>>(
           static_cast<const std::uint8_t *>(x_act.data), x_act.row_scales, w_u4,
           w_sc, w.scale_2 * 256.0F,
           static_cast<const std::uint8_t *>(h_act.data), h_act.row_scales, b_u4,
           b_sc, b.scale_2 * 256.0F, output, rows, in_features, lora_rank,
           out_features);
     } else {
-      ensure_sm89_max_smem_carveout<nvfp4_w4a8_bk128_lora_sm89_kernel<false>>();
-      nvfp4_w4a8_bk128_lora_sm89_kernel<false><<<grid, block, 0, stream>>>(
+      ensure_max_smem_carveout<nvfp4_w4a8_bk128_lora_kernel<false>>();
+      nvfp4_w4a8_bk128_lora_kernel<false><<<grid, block, 0, stream>>>(
           static_cast<const std::uint8_t *>(x_act.data), x_act.row_scales, w_u4,
           w_sc, w.scale_2 * 256.0F,
           static_cast<const std::uint8_t *>(h_act.data), h_act.row_scales, b_u4,
@@ -2770,7 +2772,7 @@ void Nvfp4ArchOps<GpuArch::SM89>::linear_prequantized_with_lora(
           out_features);
     }
     check_cuda(cudaPeekAtLastError(),
-               "Launch nvfp4_w4a8_bk128_lora_sm89_kernel");
+               "Launch nvfp4_w4a8_bk128_lora_kernel");
     return;
   }
 
@@ -2787,20 +2789,20 @@ void Nvfp4ArchOps<GpuArch::SM89>::linear_prequantized_with_lora(
   const int tiles_n = out_features / W4A8_BN;
   const dim3 grid(static_cast<unsigned int>(tiles_m * tiles_n));
   const dim3 block(W4A8_THREADS);
-  ensure_sm89_max_smem_carveout<nvfp4_w4a8_fp16acc_lora_sm89_kernel>();
-  nvfp4_w4a8_fp16acc_lora_sm89_kernel<<<grid, block, 0, stream>>>(
+  ensure_max_smem_carveout<nvfp4_w4a8_fp16acc_lora_kernel>();
+  nvfp4_w4a8_fp16acc_lora_kernel<<<grid, block, 0, stream>>>(
       static_cast<const std::uint8_t *>(x_act.data), x_act.row_scales,
       w.packed.data(), w.scales_e4m3.data(), w.scale_2 * 256.0F,
       static_cast<const std::uint8_t *>(h_act.data), h_act.row_scales,
       b.packed.data(), b.scales_e4m3.data(), b.scale_2 * 256.0F, output, rows,
       in_features, lora_rank, out_features);
   check_cuda(cudaPeekAtLastError(),
-             "Launch nvfp4_w4a8_fp16acc_lora_sm89_kernel");
+             "Launch nvfp4_w4a8_fp16acc_lora_kernel");
 }
 
 template <>
 bool Nvfp4ArchOps<GpuArch::SM89>::linear_prequantized_swiglu(
-    cudaStream_t stream, Nvfp4ActMode mode, QuantizedActView x_act,
+    cudaStream_t stream, Nvfp4LinearMode mode, QuantizedActView x_act,
     const Nvfp4PreparedWeight &weights, __nv_bfloat16 *mlp_act_bf16,
     float *out_row_scales, int rows, int in_features, int mlp_dim) {
   (void)act_format(mode);
@@ -2826,26 +2828,26 @@ bool Nvfp4ArchOps<GpuArch::SM89>::linear_prequantized_swiglu(
   const dim3 grid(static_cast<unsigned int>(tiles_m * tiles_n));
   const dim3 block(W4A8_128_THREADS);
   if ((rows & (W4A8_128_BM - 1)) == 0) {
-    ensure_sm89_max_smem_carveout<nvfp4_w4a8_bk128_swiglu_sm89_kernel<true>>();
-    nvfp4_w4a8_bk128_swiglu_sm89_kernel<true><<<grid, block, 0, stream>>>(
+    ensure_max_smem_carveout<nvfp4_w4a8_bk128_swiglu_kernel<true>>();
+    nvfp4_w4a8_bk128_swiglu_kernel<true><<<grid, block, 0, stream>>>(
         static_cast<const std::uint8_t *>(x_act.data), x_act.row_scales, w_u4,
         sc_u2, scale_2_x256, w_u4 + half_packed_u4, sc_u2 + half_scales_u2,
         scale_2_x256, mlp_act_bf16, out_row_scales, rows, in_features, mlp_dim);
   } else {
-    ensure_sm89_max_smem_carveout<nvfp4_w4a8_bk128_swiglu_sm89_kernel<false>>();
-    nvfp4_w4a8_bk128_swiglu_sm89_kernel<false><<<grid, block, 0, stream>>>(
+    ensure_max_smem_carveout<nvfp4_w4a8_bk128_swiglu_kernel<false>>();
+    nvfp4_w4a8_bk128_swiglu_kernel<false><<<grid, block, 0, stream>>>(
         static_cast<const std::uint8_t *>(x_act.data), x_act.row_scales, w_u4,
         sc_u2, scale_2_x256, w_u4 + half_packed_u4, sc_u2 + half_scales_u2,
         scale_2_x256, mlp_act_bf16, out_row_scales, rows, in_features, mlp_dim);
   }
   check_cuda(cudaPeekAtLastError(),
-             "Launch nvfp4_w4a8_bk128_swiglu_sm89_kernel");
+             "Launch nvfp4_w4a8_bk128_swiglu_kernel");
   return true;
 }
 
 template <>
 bool Nvfp4ArchOps<GpuArch::SM89>::linear_prequantized_swiglu_split(
-    cudaStream_t stream, Nvfp4ActMode mode, QuantizedActView x_act,
+    cudaStream_t stream, Nvfp4LinearMode mode, QuantizedActView x_act,
     const Nvfp4PreparedWeight &w_gate, const Nvfp4PreparedWeight &w_up,
     __nv_bfloat16 *mlp_act_bf16, float *out_row_scales, int rows,
     int in_features, int mlp_dim) {
@@ -2869,20 +2871,20 @@ bool Nvfp4ArchOps<GpuArch::SM89>::linear_prequantized_swiglu_split(
   const auto *wu_u4 = reinterpret_cast<const uint4 *>(wu.packed.data());
   const auto *wu_sc = reinterpret_cast<const uint2 *>(wu.scales_e4m3.data());
   if ((rows & (W4A8_128_BM - 1)) == 0) {
-    ensure_sm89_max_smem_carveout<nvfp4_w4a8_bk128_swiglu_sm89_kernel<true>>();
-    nvfp4_w4a8_bk128_swiglu_sm89_kernel<true><<<grid, block, 0, stream>>>(
+    ensure_max_smem_carveout<nvfp4_w4a8_bk128_swiglu_kernel<true>>();
+    nvfp4_w4a8_bk128_swiglu_kernel<true><<<grid, block, 0, stream>>>(
         static_cast<const std::uint8_t *>(x_act.data), x_act.row_scales, wg_u4,
         wg_sc, wg.scale_2 * 256.0F, wu_u4, wu_sc, wu.scale_2 * 256.0F,
         mlp_act_bf16, out_row_scales, rows, in_features, mlp_dim);
   } else {
-    ensure_sm89_max_smem_carveout<nvfp4_w4a8_bk128_swiglu_sm89_kernel<false>>();
-    nvfp4_w4a8_bk128_swiglu_sm89_kernel<false><<<grid, block, 0, stream>>>(
+    ensure_max_smem_carveout<nvfp4_w4a8_bk128_swiglu_kernel<false>>();
+    nvfp4_w4a8_bk128_swiglu_kernel<false><<<grid, block, 0, stream>>>(
         static_cast<const std::uint8_t *>(x_act.data), x_act.row_scales, wg_u4,
         wg_sc, wg.scale_2 * 256.0F, wu_u4, wu_sc, wu.scale_2 * 256.0F,
         mlp_act_bf16, out_row_scales, rows, in_features, mlp_dim);
   }
   check_cuda(cudaPeekAtLastError(),
-             "Launch nvfp4_w4a8_bk128_swiglu_sm89_kernel (split)");
+             "Launch nvfp4_w4a8_bk128_swiglu_kernel (split)");
   return true;
 }
 
@@ -2899,10 +2901,10 @@ void Nvfp4ArchOps<GpuArch::SM89>::linear_fp8_w8a8(
   const int tiles_n = out_features / W8A8_BN;
   const dim3 grid(static_cast<unsigned int>(tiles_m * tiles_n));
   const dim3 block(W8A8_THREADS);
-  fp8_w8a8_sm89_kernel<<<grid, block, 0, stream>>>(
+  fp8_w8a8_kernel<<<grid, block, 0, stream>>>(
       x_fp8, x_row_scales, w_fp8, w_scale, output, rows, in_features,
       out_features);
-  check_cuda(cudaPeekAtLastError(), "Launch fp8_w8a8_sm89_kernel");
+  check_cuda(cudaPeekAtLastError(), "Launch fp8_w8a8_kernel");
 }
 
 template <>

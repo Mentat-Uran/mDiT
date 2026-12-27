@@ -1,4 +1,4 @@
-#include "cuda/nvfp4.hpp"
+#include "cuda/quant/nvfp4.hpp"
 
 #include <cub/block/block_reduce.cuh>
 #include <cuda_fp16.h>
@@ -394,13 +394,13 @@ void validate_nvfp4_shape(int rows, int cols) {
   }
 }
 
-cudaDataType_t to_cuda_dtype(WeightDType dtype) {
+cudaDataType_t to_cuda_dtype(TensorDType dtype) {
   switch (dtype) {
-  case WeightDType::F16:
+  case TensorDType::F16:
     return CUDA_R_16F;
-  case WeightDType::BF16:
+  case TensorDType::BF16:
     return CUDA_R_16BF;
-  case WeightDType::F32:
+  case TensorDType::F32:
     return CUDA_R_32F;
   default:
     throw std::invalid_argument("Unsupported LoRA tensor dtype.");
@@ -624,7 +624,7 @@ void accumulate_loras_into_f32(cublasHandle_t blas, cudaStream_t stream,
   }
 }
 
-void scatter_balanced_lora_gpu(cudaStream_t stream, WeightDType dtype,
+void scatter_balanced_lora_gpu(cudaStream_t stream, TensorDType dtype,
                                const void *d_src_a, const void *d_src_b,
                                float *d_dst_a_f32, float *d_dst_b_f32,
                                double *d_sum_sq, int rank, int in_features,
@@ -656,11 +656,11 @@ void scatter_balanced_lora_gpu(cudaStream_t stream, WeightDType dtype,
         out_features, rank, dst_padded_rank, dst_col_off, scale);
   };
 
-  if (dtype == WeightDType::F16) {
+  if (dtype == TensorDType::F16) {
     launch.template operator()<__half>();
-  } else if (dtype == WeightDType::BF16) {
+  } else if (dtype == TensorDType::BF16) {
     launch.template operator()<__nv_bfloat16>();
-  } else if (dtype == WeightDType::F32) {
+  } else if (dtype == TensorDType::F32) {
     launch.template operator()<float>();
   } else {
     throw std::invalid_argument("Unsupported LoRA dtype for GPU scatter.");

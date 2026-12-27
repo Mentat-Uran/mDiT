@@ -59,9 +59,9 @@ flowchart LR
 
 ## 3. 静态参数化 CUDA Graph 与内存复用
 
-- **单图复用全 16 步**：相比按每步捕获一张图，`Flux3DiT::forward_step_ptr` 与 `flow_euler_step_ptr_f32` 直接从设备数组 `d_step_params[4] = {sigma*1000, target*1000, 0.0, target-sigma}` 读取步参，**整个 16 步去噪仅需捕获 1 份 `cudaGraphExec_t`**（捕获耗时仅 `2–6 ms`），每步开始前仅异步 H2D 拷贝 16 字节标量并 `cudaGraphLaunch`。
+- **单图复用全 16 步**：相比按每步捕获一张图，`Flux3DiT::forward_step_ptr` 与 `flow_euler_step_ptr` 直接从设备数组 `d_step_params[4] = {sigma*1000, target*1000, 0.0, target-sigma}` 读取步参，**整个 16 步去噪仅需捕获 1 份 `cudaGraphExec_t`**（捕获耗时仅 `2–6 ms`），每步开始前仅异步 H2D 拷贝 16 字节标量并 `cudaGraphLaunch`。
 - **Windows WDDM TDR 保护**：仅在 Windows 平台（`#ifdef _WIN32`）对超高分辨率（SM89/SM120 `img_tokens > 12288`，SM86 `img_tokens > 6144`）自动平滑回退至非图异步流发射，避免单次 graph replay 触发 WDDM 2s TDR 超时；Linux 无 TDR 限制，全分辨率启用静态图。
-- **跨块残差融合与 Scratch 复用**：`layernorm_adaln_spans_bf16` / `fused_layernorm_adaln_quant_spans` 将上一块门控残差加融合进下一块归一化；Attention 临时区（`Q/K/V/8-bit KV`）与 MLP 临时区（`mlp_in_bf16 / mlp_act_bf16`）共享 `shared_scratch`。
+- **跨块残差融合与 Scratch 复用**：`layernorm_adaln_spans` / `fused_layernorm_adaln_quant_spans` 将上一块门控残差加融合进下一块归一化；Attention 临时区（`Q/K/V/8-bit KV`）与 MLP 临时区（`mlp_in_bf16 / mlp_act_bf16`）共享 `shared_scratch`。
 
 ---
 

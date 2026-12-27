@@ -1,6 +1,6 @@
 # 工作流设计：`moss_image/t2i`（MOSS-Image SFT）
 
-> 对应源码：`csrc/mdit/cuda/int8_convrot.{hpp,cu}`、`csrc/mdit/cuda/qwen35_ops.{hpp,cu}`、`csrc/mdit/models/qwen35.{hpp,cpp}`、`csrc/mdit/models/moss_dit.{hpp,cpp}`、`csrc/mdit-recipes/moss_image/{t2i,bridge}.{hpp,cpp}`、`src/ffi/moss_image.rs`、`src/recipes/moss_image/t2i.rs`
+> 对应源码：`csrc/mdit/cuda/quant/int8_convrot.{hpp,cu}`、`csrc/mdit/cuda/text/qwen35.{hpp,cu}`、`csrc/mdit/cuda/dit/{common,moss}.{hpp,cu}`、`csrc/mdit/models/qwen35.{hpp,cpp}`、`csrc/mdit/models/moss_dit.{hpp,cpp}`、`csrc/mdit-recipes/moss_image/{t2i,bridge}.{hpp,cpp}`、`src/ffi/moss_image.rs`、`src/recipes/moss_image/t2i.rs`
 
 ## 1. 管线拓扑与核心特性
 
@@ -30,7 +30,7 @@ flowchart LR
   - 大 M 核 `int8_gemm_256x128x64_kernel`（`BM=256, BN=128, BK=64`, 3 级 `cp.async.cg` 流水、72 KiB 动态 SMEM、编译期 3 路展开主循环消除运行时 stage 取模、每 `nb` 组 MMA 内交错发射 `ldmatrix.x4` 与 `cp.async`、100% 合并 `uint4` SMEM 分级位精确 FP32 融合 `bias` 与 `residual + res_gate * out` epilogue，`REG:221..230, STACK:0, LOCAL:0`），在 RTX 3080 上全部 4 个 MOSS DiT 形状均超越原始 cuBLAS INT8 GEMM（`183–220 TOPS`）；中/小 M 自动分级回退至 `int8_gemm_128x128x64_kernel`（`REG:122, STACK:0, LOCAL:0`）与 `int8_gemm_32x128x64_kernel`（`REG:96, STACK:0, LOCAL:0`）。
 - **一次预计算文本分支 + 融合 QKV/RoPE + 静态 CUDA Graph**：
   - `text_embedder.proj` 与 2 层 BF16 `TextBlock` 与时间步和噪声隐变量无关，在 `prepare_conditioning` 阶段仅计算一次。
-  - 42 层单流块（`dim=3072`, `ffn_dim=8192` SiTU, 24 heads × 128d）采用 `split_qkv_rmsnorm_rope_128_bf16` 单趟融合 QKV 拆分 + 标准 RMSNorm + 4D 居中 Split-Half RoPE（轴 `[32,32,32,32]`），注意力复用全架构 `flash_attention_d128_bf16`（SM86 SageAttention INT8 / SM89 & SM120 FP8 FA2）。
+  - 42 层单流块（`dim=3072`, `ffn_dim=8192` SiTU, 24 heads × 128d）采用 `split_qkv_rmsnorm_rope_128` 单趟融合 QKV 拆分 + 标准 RMSNorm + 4D 居中 Split-Half RoPE（轴 `[32,32,32,32]`），注意力复用全架构 `flash_attention_d128`（SM86 SageAttention INT8 / SM89 & SM120 FP8 FA2）。
   - 静态参数化 CUDA Graph 按需捕获最多 3 张图（`cond`、`uncond_norm`、`uncond_slg`），消除步间 host 发射间隙。
 
 ### 1.3 采样器与 SkipLayerGuidance
@@ -46,10 +46,10 @@ flowchart LR
 - `convrot256_host_inplace`：`max_abs = 2.71e-7`, `rel_l2 = 9.08e-8`, **`SNR = 140.84 dB`**
 - `fast_convrot256_quant_i8_kernel` + 回退路径（全部 5 种 `ConvRotPreOp`：`NONE` / `RMSNORM_ADALN` / `SITU_CONCAT` / `RMSNORM_ADD1` / `SWIGLU_SPLIT`，覆盖 `cols ∈ {512, 3072, 4096, 8192, 12288}`，未对齐 `rows=137, padded=256`）：尾部零填充 100% 精确，行缩放相对误差 **`1.91e-8–1.64e-7`**，**`SNR = 40.32–42.99 dB`**
 - `unpack_w4a8_asym_to_i8`：**`0 / 32,768` 位差异**（bit-exact）
-- `int8_gemm_bf16`（覆盖 `256×128×64` 全部 6 种 `<bias, res, gate>` 组合、边界 `K`-tile `nkt=1..6, 48, 128`、原地 `out==residual`、未对齐 `M=637/1001/4136` 以及 `32×128` / `128×128` 回退）：`rel_l2 = 1.64e-3–1.71e-3`, **`SNR = 55.33–55.73 dB`**（与旧核位精确一致）
-- `split_qkv_rmsnorm_rope_128_bf16`（`tokens=137, heads=24`）：`Q_snr = 55.61 dB`, `K_snr = 55.60 dB`, `V_bitdiff = 0`
-- `er_sde_cfg_step_f32`（1/2/3 阶、终步、CFG/无 CFG）：`max_abs <= 6.36e-6`
-- `qwen35_gated_delta_rule_bf16`：`rel_l2 = 1.68e-3`, **`SNR = 55.48 dB`**；`qwen35_gated_attention_d256_bf16`：`rel_l2 = 2.29e-3`, **`SNR = 52.81 dB`**
+- `int8_gemm`（覆盖 `256×128×64` 全部 6 种 `<bias, res, gate>` 组合、边界 `K`-tile `nkt=1..6, 48, 128`、原地 `out==residual`、未对齐 `M=637/1001/4136` 以及 `32×128` / `128×128` 回退）：`rel_l2 = 1.64e-3–1.71e-3`, **`SNR = 55.33–55.73 dB`**（与旧核位精确一致）
+- `split_qkv_rmsnorm_rope_128`（`tokens=137, heads=24`）：`Q_snr = 55.61 dB`, `K_snr = 55.60 dB`, `V_bitdiff = 0`
+- `er_sde_cfg_step`（1/2/3 阶、终步、CFG/无 CFG）：`max_abs <= 6.36e-6`
+- `qwen35_gated_delta_rule`：`rel_l2 = 1.68e-3`, **`SNR = 55.48 dB`**；`qwen35_gated_attention_d256`：`rel_l2 = 2.29e-3`, **`SNR = 52.81 dB`**
 - **多架构零溢出验证**（`cuobjdump --dump-resource-usage`）：`sm_86` / `sm_89` / `sm_120a` 全部 44 个核均为 **`STACK:0, LOCAL:0`**。
 
 ### 2.2 `ncu` / `nsys` 剖析与 RTX 3080 (`SM86`) 实测性能

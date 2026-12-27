@@ -1,4 +1,4 @@
-#include "cuda/int8_convrot.hpp"
+#include "cuda/quant/int8_convrot.hpp"
 #include "cuda/mma_sm80.cuh"
 #include "cuda/runtime.hpp"
 
@@ -1790,7 +1790,7 @@ void convrot256_host_inplace(float *data, int rows, int cols) {
   }
 }
 
-void convrot256_quant_rows_i8(cudaStream_t stream, const __nv_bfloat16 *x_bf16,
+void convrot256_quant_rows(cudaStream_t stream, const __nv_bfloat16 *x_bf16,
                               std::int8_t *out_i8, float *out_row_scales,
                               int rows, int cols, int padded_rows) {
   launch_convrot_quant<ConvRotPreOp::NONE>(stream, x_bf16, nullptr, nullptr,
@@ -1799,7 +1799,7 @@ void convrot256_quant_rows_i8(cudaStream_t stream, const __nv_bfloat16 *x_bf16,
                                            padded_rows);
 }
 
-void fused_rmsnorm_adaln_convrot256_quant_i8(
+void fused_rmsnorm_adaln_convrot256_quant(
     cudaStream_t stream, const __nv_bfloat16 *x_bf16,
     const __nv_bfloat16 *norm_w, const __nv_bfloat16 *mod_scale,
     const __nv_bfloat16 *mod_shift, std::int8_t *out_i8, float *out_row_scales,
@@ -1809,7 +1809,7 @@ void fused_rmsnorm_adaln_convrot256_quant_i8(
       out_row_scales, rows, cols, eps, padded_rows);
 }
 
-void fused_situ_convrot256_quant_i8(cudaStream_t stream,
+void fused_situ_convrot256_quant(cudaStream_t stream,
                                     const __nv_bfloat16 *up_gate_bf16,
                                     std::int8_t *out_i8, float *out_row_scales,
                                     int rows, int ffn_dim, int padded_rows) {
@@ -1818,7 +1818,7 @@ void fused_situ_convrot256_quant_i8(cudaStream_t stream,
       out_row_scales, rows, ffn_dim, 0.0F, padded_rows);
 }
 
-void fused_rmsnorm_add1_convrot256_quant_i8(
+void fused_rmsnorm_add1_convrot256_quant(
     cudaStream_t stream, const __nv_bfloat16 *x_bf16,
     const __nv_bfloat16 *norm_w, std::int8_t *out_i8, float *out_row_scales,
     int rows, int cols, float eps, int padded_rows) {
@@ -1827,7 +1827,7 @@ void fused_rmsnorm_add1_convrot256_quant_i8(
       rows, cols, eps, padded_rows);
 }
 
-void fused_swiglu_split_convrot256_quant_i8(
+void fused_swiglu_split_convrot256_quant(
     cudaStream_t stream, const __nv_bfloat16 *gate_bf16,
     const __nv_bfloat16 *up_bf16, std::int8_t *out_i8, float *out_row_scales,
     int rows, int cols, int padded_rows) {
@@ -1938,7 +1938,7 @@ __global__ void quant_f32_rowwise_to_i8_kernel(
 
 } // namespace
 
-void dequant_i8_rowwise_to_f32(cudaStream_t stream, const std::int8_t *w_i8,
+void dequant_i8_rowwise(cudaStream_t stream, const std::int8_t *w_i8,
                                const float *w_scale, float *out_f32, int n,
                                int k) {
   if (n <= 0 || k <= 0) {
@@ -1946,28 +1946,28 @@ void dequant_i8_rowwise_to_f32(cudaStream_t stream, const std::int8_t *w_i8,
   }
   if ((k & 3) != 0) {
     throw std::invalid_argument(
-        "dequant_i8_rowwise_to_f32 requires K % 4 == 0");
+        "dequant_i8_rowwise requires K % 4 == 0");
   }
   dequant_i8_rowwise_to_f32_kernel<<<n, 256, 0, stream>>>(w_i8, w_scale,
                                                           out_f32, n, k);
   check_cuda(cudaPeekAtLastError(), "Launch dequant_i8_rowwise_to_f32_kernel");
 }
 
-void quant_f32_rowwise_to_i8(cudaStream_t stream, const float *in_f32,
+void quant_rowwise_to_i8(cudaStream_t stream, const float *in_f32,
                              std::int8_t *out_i8, float *out_scale, int n,
                              int k) {
   if (n <= 0 || k <= 0) {
     return;
   }
   if ((k & 3) != 0) {
-    throw std::invalid_argument("quant_f32_rowwise_to_i8 requires K % 4 == 0");
+    throw std::invalid_argument("quant_rowwise_to_i8 requires K % 4 == 0");
   }
   quant_f32_rowwise_to_i8_kernel<<<n, 256, 0, stream>>>(in_f32, out_i8,
                                                         out_scale, n, k);
   check_cuda(cudaPeekAtLastError(), "Launch quant_f32_rowwise_to_i8_kernel");
 }
 
-void int8_gemm_bf16(cudaStream_t stream, const std::int8_t *a_i8,
+void int8_gemm(cudaStream_t stream, const std::int8_t *a_i8,
                     const float *a_scales, const std::int8_t *w_i8,
                     const float *w_scales, const __nv_bfloat16 *bias,
                     const __nv_bfloat16 *residual,
@@ -1978,7 +1978,7 @@ void int8_gemm_bf16(cudaStream_t stream, const std::int8_t *a_i8,
   }
   if ((k & 63) != 0 || (n & 15) != 0) {
     throw std::invalid_argument(
-        "int8_gemm_bf16 requires K % 64 == 0 and N % 16 == 0");
+        "int8_gemm requires K % 64 == 0 and N % 16 == 0");
   }
   const bool has_bias = (bias != nullptr);
   const bool has_res = (residual != nullptr);

@@ -1,8 +1,7 @@
 #include "mdit-recipes/flux3_klein/t2i.hpp"
 
-#include "cuda/arch_dispatch.hpp"
-#include "cuda/dit_ops.hpp"
 #include "cuda/runtime.hpp"
+#include "cuda/sampler.hpp"
 
 #include <nvtx3/nvToolsExt.h>
 
@@ -186,23 +185,18 @@ T2IResult T2IRecipe::generate(const T2IRequest &req,
     gpu::PinnedBuffer<float> h_step_params(4);
 
     // Initial Gaussian noise N(0, 1)
-    gpu::fill_seeded_normal_f32(stream_.get(), latent.data(), latent_elems,
+    gpu::fill_seeded_normal(stream_.get(), latent.data(), latent_elems,
                                 req.seed);
     stream_.synchronize();
     timings.prepare_cond_ms = elapsed_ms(t_prep0, Clock::now());
 
     const std::vector<float> sigmas = compute_flux3_sigmas(req.steps, req.alpha);
 
-    // Bypass monolithic CUDA Graph for large resolutions on Windows so single
-    // graph replays stay well below Windows WDDM 2s TDR timeout.
-#ifdef _WIN32
-    const int graph_max_tokens =
-        (gpu::query_device_arch(dev_) == gpu::GpuArch::SM86) ? 6144 : 12288;
-    const bool use_graph = req.use_cuda_graph && (req.steps >= 2) &&
-                           (img_tokens <= graph_max_tokens);
-#else
-    const bool use_graph = req.use_cuda_graph && (req.steps >= 2);
-#endif
+    // On devices with a kernel-execution watchdog (e.g. Windows WDDM 2s TDR),
+    // bypass monolithic CUDA Graph capture if eager step 0 already exceeds the
+    // safe single-graph budget.
+    const bool has_kernel_timeout = gpu::device_has_kernel_timeout(dev_);
+    bool use_graph = req.use_cuda_graph && (req.steps >= 2);
 
     auto upload_step_params = [&](int step_idx) {
       const float sigma = sigmas[static_cast<std::size_t>(step_idx)];
@@ -222,7 +216,7 @@ T2IResult T2IRecipe::generate(const T2IRequest &req,
       dit_ptr->forward_step_ptr(blas_.get(), stream_.get(), latent.data(),
                                 d_step_params.data(), cond, ws,
                                 velocity.data());
-      gpu::flow_euler_step_ptr_f32(stream_.get(), latent.data(),
+      gpu::flow_euler_step_ptr(stream_.get(), latent.data(),
                                    velocity.data(), latent_elems,
                                    d_step_params.data() + 3);
     };
@@ -273,6 +267,10 @@ T2IResult T2IRecipe::generate(const T2IRequest &req,
       }
 
       const double step_ms = elapsed_ms(ts0, Clock::now());
+      if (s == 0 && use_graph && has_kernel_timeout &&
+          step_ms >= gpu::KERNEL_TIMEOUT_CUDA_GRAPH_MAX_MS) {
+        use_graph = false;
+      }
       const double prog =
           0.10 + 0.80 * (static_cast<double>(s + 1) / static_cast<double>(req.steps));
       emit_progress(on_progress, "denoise", s + 1, req.steps, step_ms, t_total0,

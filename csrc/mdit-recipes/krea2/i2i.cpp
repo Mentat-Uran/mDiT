@@ -1,8 +1,7 @@
 #include "mdit-recipes/krea2/i2i.hpp"
 
-#include "cuda/arch_dispatch.hpp"
-#include "cuda/dit_ops.hpp"
 #include "cuda/runtime.hpp"
+#include "cuda/sampler.hpp"
 
 #include <nvtx3/nvToolsExt.h>
 
@@ -321,10 +320,10 @@ I2IResult I2IRecipe::generate(const I2IRequest &req,
         compute_flux_simple_sigmas_denoise(req.steps, req.shift, req.denoise);
 
     // Initialize latent: pure N(0, 1) noise or Rectified Flow SDEdit mix.
-    gpu::fill_seeded_normal_f32(stream_.get(), latent_f32.data(), latent_elems,
+    gpu::fill_seeded_normal(stream_.get(), latent_f32.data(), latent_elems,
                                 req.seed);
     if (need_sdedit) {
-      gpu::flow_init_sdedit_f32(stream_.get(), init_latent.data(),
+      gpu::flow_init_sdedit(stream_.get(), init_latent.data(),
                                 latent_f32.data(), latent_elems, sigmas[0]);
       latent_f32 = std::move(init_latent);
     } else {
@@ -357,18 +356,19 @@ I2IResult I2IRecipe::generate(const I2IRequest &req,
         dit_ptr->forward_step_ptr(blas_.get(), stream_.get(), latent_f32.data(),
                                   d_step_params.data(), cond_neg, ws,
                                   velocity_neg_f32.data());
-        gpu::flow_euler_cfg_step_ptr_f32(
+        gpu::flow_euler_cfg_step_ptr(
             stream_.get(), latent_f32.data(), velocity_pos_f32.data(),
             velocity_neg_f32.data(), latent_elems, req.cfg_scale,
             d_step_params.data() + 2);
       } else {
-        gpu::flow_euler_step_ptr_f32(stream_.get(), latent_f32.data(),
+        gpu::flow_euler_step_ptr(stream_.get(), latent_f32.data(),
                                      velocity_pos_f32.data(), latent_elems,
                                      d_step_params.data() + 2);
       }
     };
 
-    const bool use_graph = req.use_cuda_graph && (req.steps >= 2);
+    const bool has_kernel_timeout = gpu::device_has_kernel_timeout(dev_);
+    bool use_graph = req.use_cuda_graph && (req.steps >= 2);
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t graph_exec = nullptr;
     struct GraphGuard {
@@ -413,6 +413,10 @@ I2IResult I2IRecipe::generate(const I2IRequest &req,
 
         check_cancel_i2i(stream_, is_cancelled, "after denoise step");
         const double step_ms = elapsed_ms(t_step0, Clock::now());
+        if (step == 0 && use_graph && has_kernel_timeout &&
+            step_ms >= gpu::KERNEL_TIMEOUT_CUDA_GRAPH_MAX_MS) {
+          use_graph = false;
+        }
         const double frac =
             0.10 + 0.84 * static_cast<double>(step + 1) /
                        static_cast<double>(req.steps);

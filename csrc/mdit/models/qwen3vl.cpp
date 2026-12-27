@@ -1,8 +1,8 @@
 #include "models/qwen3vl.hpp"
 #include "cuda/arch_dispatch.hpp"
 #include "cuda/attention.hpp"
-#include "cuda/dit_ops.hpp"
-#include "cuda/nvfp4_linear.hpp"
+#include "cuda/dit/common.hpp"
+#include "cuda/quant/nvfp4_linear.hpp"
 #include "cuda/runtime.hpp"
 
 #include <cstring>
@@ -78,7 +78,7 @@ Qwen3VLEncoder::encode(cudaStream_t stream,
   const gpu::GpuArch arch = gpu::query_device_arch(dev_);
   const gpu::ArchPrecisionPolicy policy = gpu::arch_precision_policy(arch);
   const bool use_fp8_w8a16 =
-      (policy.fp8_linear_policy == gpu::Fp8LinearPolicy::W8A16_BF16);
+      (policy.fp8_linear_mode == gpu::Fp8LinearMode::W8A16);
   const gpu::ActFormat act_fmt = policy.w4a8_act_fmt;
 
   // 1. CPU-mmap embed_tokens lookup -> upload [seq_len, hidden] BF16.
@@ -208,7 +208,7 @@ Qwen3VLEncoder::encode(cudaStream_t stream,
 
     // Pre-attention RMSNorm + Q, K, V projections
     if (use_fp8_w8a16) {
-      gpu::rms_norm_bf16(stream, x.data(), lw.input_ln.data(), norm_buf.data(),
+      gpu::rms_norm(stream, x.data(), lw.input_ln.data(), norm_buf.data(),
                          seq_len, hidden, cfg_.rms_norm_eps);
       linear_w8a16(norm_buf.data(), lw.fp8_q, q_buf.data(), hidden, q_dim);
       linear_w8a16(norm_buf.data(), lw.fp8_k, k_buf.data(), hidden, kv_dim);
@@ -223,50 +223,28 @@ Qwen3VLEncoder::encode(cudaStream_t stream,
     }
 
     // Per-head QK-norm + Split-Half 1D RoPE + Causal 4:1 GQA Attention
-    gpu::per_head_rmsnorm_rope_inplace(
-        stream, q_buf.data(), lw.q_norm.data(), rope_cos.data(), rope_sin.data(),
-        seq_len, cfg_.num_heads, cfg_.head_dim, cfg_.rms_norm_eps,
-        gpu::RopeLayout::SPLIT_HALF);
-    if (policy.has_fp8_tc) {
-      gpu::per_head_rmsnorm_rope_to_fp8_k(
-          stream, k_buf.data(), lw.k_norm.data(), rope_cos.data(),
-          rope_sin.data(), attn_ws.k_fp8, attn_ws.k_sc, kv_len,
-          cfg_.num_kv_heads, cfg_.head_dim, cfg_.rms_norm_eps,
-          gpu::RopeLayout::SPLIT_HALF);
-      gpu::prequant_v_fp8(v_buf.data(), attn_ws, 1, kv_len, cfg_.num_kv_heads,
-                          stream);
-      gpu::flash_attention_d128_bf16(
-          q_buf.data(), nullptr, nullptr, nullptr, attn_out_buf.data(), attn_ws,
-          1, seq_len, kv_len, cfg_.num_heads, cfg_.num_kv_heads,
-          gpu::GateMode::NONE, /*causal=*/true, /*prequantized_kv=*/true,
-          stream);
-    } else {
-      gpu::per_head_rmsnorm_rope_inplace(
-          stream, k_buf.data(), lw.k_norm.data(), rope_cos.data(),
-          rope_sin.data(), kv_len, cfg_.num_kv_heads, cfg_.head_dim,
-          cfg_.rms_norm_eps, gpu::RopeLayout::SPLIT_HALF);
-      gpu::flash_attention_d128_bf16(
-          q_buf.data(), k_buf.data(), v_buf.data(), nullptr,
-          attn_out_buf.data(), attn_ws, 1, seq_len, kv_len, cfg_.num_heads,
-          cfg_.num_kv_heads, gpu::GateMode::NONE, /*causal=*/true,
-          /*prequantized_kv=*/false, stream);
-    }
+    gpu::flash_attention_d128_qk_rope(
+        q_buf.data(), k_buf.data(), v_buf.data(), lw.q_norm.data(),
+        lw.k_norm.data(), rope_cos.data(), rope_sin.data(), cfg_.rms_norm_eps,
+        gpu::RopeLayout::SPLIT_HALF, nullptr, attn_out_buf.data(), attn_ws, 1,
+        seq_len, kv_len, cfg_.num_heads, cfg_.num_kv_heads,
+        gpu::GateMode::NONE, /*causal=*/true, stream);
 
     // Output projection + residual + post-attention RMSNorm + SwiGLU MLP
     if (use_fp8_w8a16) {
       linear_w8a16(attn_out_buf.data(), lw.fp8_o, o_buf.data(), q_dim, hidden);
-      gpu::residual_add_bf16(stream, x.data(), o_buf.data(),
+      gpu::residual_add(stream, x.data(), o_buf.data(),
                              static_cast<std::size_t>(seq_len) * hidden);
-      gpu::rms_norm_bf16(stream, x.data(), lw.post_attn_ln.data(),
+      gpu::rms_norm(stream, x.data(), lw.post_attn_ln.data(),
                          norm_buf.data(), seq_len, hidden, cfg_.rms_norm_eps);
       linear_w8a16(norm_buf.data(), lw.fp8_gate, mlp_gate_buf, hidden, inter);
       linear_w8a16(norm_buf.data(), lw.fp8_up, mlp_up_buf, hidden, inter);
-      gpu::swiglu_split_bf16(stream, mlp_gate_buf, mlp_up_buf,
+      gpu::swiglu_split(stream, mlp_gate_buf, mlp_up_buf,
                              mlp_act_buf.data(), seq_len, inter);
       linear_w8a16(mlp_act_buf.data(), lw.fp8_down, o_buf.data(), inter,
                    hidden);
     } else {
-      gpu::quantize_rows_bf16(stream, act_fmt, attn_out_buf.data(),
+      gpu::quantize_rows(stream, act_fmt, attn_out_buf.data(),
                               act_q.view(), seq_len, q_dim);
       linear_w8a8(act_q.view(), lw.fp8_o, o_buf.data(), q_dim, hidden);
       gpu::fused_residual_rmsnorm_adaln_quant(
@@ -279,7 +257,7 @@ Qwen3VLEncoder::encode(cudaStream_t stream,
                                     act_inter.view(), seq_len, inter);
       linear_w8a8(act_inter.view(), lw.fp8_down, o_buf.data(), inter, hidden);
     }
-    gpu::residual_add_bf16(stream, x.data(), o_buf.data(),
+    gpu::residual_add(stream, x.data(), o_buf.data(),
                            static_cast<std::size_t>(seq_len) * hidden);
   }
 

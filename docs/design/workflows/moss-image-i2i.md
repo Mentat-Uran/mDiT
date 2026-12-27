@@ -1,6 +1,6 @@
 # 工作流设计：`moss_image/i2i`（MOSS-Image Edit & SDEdit）
 
-> 对应源码：`csrc/mdit/cuda/int8_convrot.{hpp,cu}`、`csrc/mdit/cuda/dit_ops.{hpp,cu}`、`csrc/mdit/models/moss_dit.{hpp,cpp}`、`csrc/mdit/models/flux2_vae.{hpp,cpp}`、`csrc/mdit-recipes/moss_image/{t2i,i2i,bridge}.{hpp,cpp}`、`src/ffi/moss_image.rs`、`src/recipes/moss_image/i2i.rs`
+> 对应源码：`csrc/mdit/cuda/quant/int8_convrot.{hpp,cu}`、`csrc/mdit/cuda/dit/{common,moss}.{hpp,cu}`、`csrc/mdit/models/moss_dit.{hpp,cpp}`、`csrc/mdit/models/flux2_vae.{hpp,cpp}`、`csrc/mdit-recipes/moss_image/{t2i,i2i,bridge}.{hpp,cpp}`、`src/ffi/moss_image.rs`、`src/recipes/moss_image/i2i.rs`
 
 ## 1. 管线拓扑与双模式架构
 
@@ -22,20 +22,20 @@ flowchart LR
 - 官方 `loras/moss_image_edit_lora_rank_64_bf16.safetensors`（284 MiB，rank 64，BF16，504 张量）在每层 42 个块内以 `moss-edit-lora` 格式存储 `layers.i.proj.{q,k,v,o,ffn_up_gate,ffn_down}.lora_{A,B}`（并在 `__metadata__.adapter_config` 中声明每模块 `alpha=64.0`；同时兼容标准 `.lora_A.weight`/`.lora_down.weight` 与 `.alpha` 张量）。
 - 利用 $H_{256}$ 的线性正交性，直接在 ConvRot256 旋转基中完成加载期精确融合，避免基权重反旋转/再旋转的额外量化损失：
   $$(W + s B A) H_{256} = W_{\text{rot}} + s B (A H_{256})$$
-  1. `dequant_i8_rowwise_to_f32`（`REG:40, STACK:0, LOCAL:0`）将 `W_i8 * W_scale` 还原为 `W_f32 [N, K]`；
+  1. `dequant_i8_rowwise`（`REG:40, STACK:0, LOCAL:0`）将 `W_i8 * W_scale` 还原为 `W_f32 [N, K]`；
   2. 对 `A [R, K]` 执行 `convrot256_host_inplace`，通过 pinned DMA 上传至 GPU，调用精确 FP32 `cublasSgemm`（`beta=1.0`）累加至目标切片（`q`/`k`/`v` 分别合并至融合 `proj.qkv` 的行 `[0..3071]`、`[3072..6143]`、`[6144..9215]`）；
-  3. `quant_f32_rowwise_to_i8`（`REG:38/37, STACK:0, LOCAL:0`）重算逐行对称 INT8 权重与缩放因子。
+  3. `quant_rowwise_to_i8`（`REG:38/37, STACK:0, LOCAL:0`）重算逐行对称 INT8 权重与缩放因子。
 - **开销**：全部 252 个 rank-64 LoRA 补丁在 RTX 3080 上加载期总融合耗时仅 **`+0.26 s`**（`load_dit` `0.45 s → 0.71 s`），推理期 **0 额外显存、0 额外 FLOPs**。
 
 ### 1.2 一次性 `t=0` Reference KV-Cache（`MossImageDiT::preprocess_refs`）
 - 对齐 `comfy/ldm/moss_image/model.py` 的 `Moss-Image-Edit`（`index_timestep_zero_text_start`）合约：
   - 每张参考图 `r = 0..N-1`（最多 4 张）使用 `build_moss_rope_ref_segment` 构建 4D 居中 Split-Half RoPE 坐标 $(r + 1,\; 0,\; y - \frac{h_r-1}{2},\; x - \frac{w_r-1}{2})$；目标图像与文本保持 `f_offset = 0`（与 T2I 完全一致）。
-  - 在 `t = 0.0` 下顺序通过 42 个 DiT 块，在每层 `split_qkv_rmsnorm_rope_128_bf16` 后缓存 post-norm/post-RoPE 的 `K` 与 `V` 至 `MossRefKV`（`[42, 2, L_ref, 3072]` BF16，单张 1.0 MP 参考图约 `1.97 GiB`），末层缓存后直接跳过冗余 Attention/FFN。
-  - **去噪循环零参考 GEMM 开销**：同一份 `MossRefKV` 被 `cond` 与 `uncond` 两个 CFG 分支以及全部 30 个去噪步复用。每层仅将 `ref_kv` 通过异步 D2D `cudaMemcpyAsync` 拼接至 `k_buf`/`v_buf` 尾部并执行矩形 `flash_attention_d128_bf16`（`Q = L_img + L_txt`，`KV = Q + L_ref`）；`qkv` / `o` / `ffn_up_gate` / `ffn_down` 全部维持在 `Q` 长度，且 100% 兼容 `cond` / `uncond_norm` / `uncond_slg` 静态参数化 CUDA Graph。
+  - 在 `t = 0.0` 下顺序通过 42 个 DiT 块，在每层 `split_qkv_rmsnorm_rope_128` 后缓存 post-norm/post-RoPE 的 `K` 与 `V` 至 `MossRefKV`（`[42, 2, L_ref, 3072]` BF16，单张 1.0 MP 参考图约 `1.97 GiB`），末层缓存后直接跳过冗余 Attention/FFN。
+  - **去噪循环零参考 GEMM 开销**：同一份 `MossRefKV` 被 `cond` 与 `uncond` 两个 CFG 分支以及全部 30 个去噪步复用。每层仅将 `ref_kv` 通过异步 D2D `cudaMemcpyAsync` 拼接至 `k_buf`/`v_buf` 尾部并执行矩形 `flash_attention_d128`（`Q = L_img + L_txt`，`KV = Q + L_ref`）；`qkv` / `o` / `ffn_up_gate` / `ffn_down` 全部维持在 `Q` 长度，且 100% 兼容 `cond` / `uncond_norm` / `uncond_slg` 静态参数化 CUDA Graph。
 
 ### 1.3 官方 `normal` 调度器、SLG 与 SDEdit 双模式
 - **官方 `edit` 默认参数**（对齐 `image_moss_image_edit.json`）：`steps=30`, `cfg_scale=4.0`, `sampler="euler"`, `scheduler="normal"`（精确复现 `ModelSamplingDiscreteFlow(shift=5.0, timesteps=1000)` 上 `linspace(sigma_max=1.0, sigma_min=time_snr_shift(5, 1/1000), steps)` 再经 `time_snr_shift` 映射）, `slg_layer=22`, `slg_start_percent=0.0`, `slg_end_percent=1.0`, `denoise=1.0`, `ref_megapixels=1.0`；`width=0, height=0` 时自动匹配首张参考图缩放后的分辨率。
-- **`sdedit` 模式**：不依赖 Edit LoRA，通过 `FLUX.2 Full VAE` 编码源图并按 `flow_init_sdedit_f32`（ComfyUI `CONST::noise_scaling`）在截断后的 `sigmas[0]` 处加噪重绘；亦支持在 `edit` 模式下组合 `denoise < 1.0`。
+- **`sdedit` 模式**：不依赖 Edit LoRA，通过 `FLUX.2 Full VAE` 编码源图并按 `flow_init_sdedit`（ComfyUI `CONST::noise_scaling`）在截断后的 `sigmas[0]` 处加噪重绘；亦支持在 `edit` 模式下组合 `denoise < 1.0`。
 
 ## 2. 数值验证与 RTX 3080 (`SM86`) 实测性能
 

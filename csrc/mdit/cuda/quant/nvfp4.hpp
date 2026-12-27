@@ -29,7 +29,7 @@ struct Nvfp4QuantResult {
 struct LoraDevicePatch {
   const void *down = nullptr; // [rank, cols]
   const void *up = nullptr;   // [rows, rank]
-  WeightDType dtype = WeightDType::BF16;
+  TensorDType dtype = TensorDType::BF16;
   int rank = 0;
   float scale = 1.0F; // strength * (alpha / rank)
 };
@@ -81,7 +81,7 @@ void accumulate_loras_into_f32(cublasHandle_t blas, cudaStream_t stream,
 // GPU-accelerated RMS-balanced LoRA scatter into padded FP32 buffers:
 //   dst_a_f32[(dst_row_off + r) * in_f + c] = src_a[r, c] / rms_a
 //   dst_b_f32[o * dst_padded_rank + dst_col_off + r] = src_b[o, r] * (scale * rms_a)
-void scatter_balanced_lora_gpu(cudaStream_t stream, WeightDType dtype,
+void scatter_balanced_lora_gpu(cudaStream_t stream, TensorDType dtype,
                                const void *d_src_a, const void *d_src_b,
                                float *d_dst_a_f32, float *d_dst_b_f32,
                                double *d_sum_sq, int rank, int in_features,

@@ -20,7 +20,7 @@ flowchart LR
 1. **`mode: "sdedit"`（默认，推荐）**：
    - 将输入图像按目标 `(width, height)` 做 Lanczos3 缩放，由 `Wan21VAE::encode_tiled_from_rgb_u8` 直接输出 GPU FP32 归一化 Latent `[16, H/8, W/8]`（`(mu - WAN21_MEAN) / WAN21_STD`）。
    - 时间表对齐 ComfyUI `FluxSimple` + `denoise` 截断公式：`new_steps = max(steps, floor(steps / denoise))`，取完整时间表末尾 `steps + 1` 个 sigma。
-   - 初始状态遵循 Rectified Flow `CONST::noise_scaling`：`x_init = sigma_0 * eps + (1 - sigma_0) * z_src`（`flow_init_sdedit_f32`）。
+   - 初始状态遵循 Rectified Flow `CONST::noise_scaling`：`x_init = sigma_0 * eps + (1 - sigma_0) * z_src`（`flow_init_sdedit`）。
 2. **`mode: "reference"`（原生 `index_timestep_zero` 参考条件）**：
    - 参考图按 `ref_megapixels` 保持纵横比缩放（对齐 16 像素）并经 Wan2.1 VAE 编码；`Krea2DiT::prepare_conditioning` 一次性完成 `first` patch 投影与 3 轴 RoPE 构建（主图像 `index=0`，参考图 `index=1, 2, ...`）。
    - 28 个 `SingleStreamBlock` 通过 2-span `fused_residual_rmsnorm_adaln_quant`（`split_row = txt_len + img_tokens`）对参考 token 应用 `t = 0` 调制向量，同时兼容 2-chunk MLP 跨边界切分。

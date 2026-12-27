@@ -1,4 +1,4 @@
-#include "cuda/qwen35_ops.hpp"
+#include "cuda/text/qwen35.hpp"
 #include "cuda/runtime.hpp"
 
 #include <cmath>
@@ -405,7 +405,7 @@ __global__ void qwen35_causal_gated_attn_d256_kernel(
 
 } // namespace
 
-void qwen35_rmsnorm_add1_bf16(cudaStream_t stream, const __nv_bfloat16 *x,
+void qwen35_rmsnorm_add1(cudaStream_t stream, const __nv_bfloat16 *x,
                               const __nv_bfloat16 *weight, __nv_bfloat16 *out,
                               int rows, int cols, float eps) {
   if (rows <= 0) {
@@ -416,7 +416,7 @@ void qwen35_rmsnorm_add1_bf16(cudaStream_t stream, const __nv_bfloat16 *x,
   check_cuda(cudaPeekAtLastError(), "Launch qwen35_rmsnorm_add1_kernel");
 }
 
-void qwen35_causal_conv1d_silu_bf16(cudaStream_t stream,
+void qwen35_causal_conv1d_silu(cudaStream_t stream,
                                     const __nv_bfloat16 *in_qkv,
                                     const __nv_bfloat16 *weight,
                                     __nv_bfloat16 *out_qkv, int seq_len,
@@ -429,7 +429,7 @@ void qwen35_causal_conv1d_silu_bf16(cudaStream_t stream,
   check_cuda(cudaPeekAtLastError(), "Launch qwen35_causal_conv1d_silu_kernel");
 }
 
-void qwen35_gated_delta_rule_bf16(
+void qwen35_gated_delta_rule(
     cudaStream_t stream, const __nv_bfloat16 *qkv_conv,
     const __nv_bfloat16 *a_in, const __nv_bfloat16 *b_in, const float *a_log,
     const __nv_bfloat16 *dt_bias, const __nv_bfloat16 *z_gate,
@@ -437,7 +437,7 @@ void qwen35_gated_delta_rule_bf16(
     int num_v_heads, int head_dim, float eps, float *workspace_f32) {
   if (head_dim != 128) {
     throw std::invalid_argument(
-        "qwen35_gated_delta_rule_bf16 requires head_dim=128");
+        "qwen35_gated_delta_rule requires head_dim=128");
   }
   const bool owns_tmp = (workspace_f32 == nullptr);
   float *tmp_f32 = workspace_f32;
@@ -466,7 +466,7 @@ void qwen35_gated_delta_rule_bf16(
   }
 }
 
-void qwen35_gated_attention_d256_bf16(
+void qwen35_gated_attention_d256(
     cudaStream_t stream, __nv_bfloat16 *qg, __nv_bfloat16 *k,
     const __nv_bfloat16 *v, const __nv_bfloat16 *q_norm,
     const __nv_bfloat16 *k_norm, const float *rope_cos, const float *rope_sin,
@@ -474,7 +474,7 @@ void qwen35_gated_attention_d256_bf16(
     int head_dim, int rotary_dim, float eps) {
   if (head_dim != 256 || rotary_dim != 64) {
     throw std::invalid_argument(
-        "qwen35_gated_attention_d256_bf16 requires head_dim=256, rotary_dim=64");
+        "qwen35_gated_attention_d256 requires head_dim=256, rotary_dim=64");
   }
   const int warps_per_cta = THREADS / 32;
   const int q_blocks = (seq_len * num_heads + warps_per_cta - 1) / warps_per_cta;

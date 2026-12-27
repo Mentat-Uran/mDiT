@@ -1,29 +1,15 @@
 #include "models/qwen35.hpp"
 
-#include "cuda/dit_ops.hpp"
-#include "cuda/int8_convrot.hpp"
-#include "cuda/qwen35_ops.hpp"
+#include "cuda/dit/common.hpp"
+#include "cuda/quant/int8_convrot.hpp"
 #include "cuda/runtime.hpp"
+#include "cuda/text/qwen35.hpp"
 
 #include <cstring>
 #include <stdexcept>
 
 namespace mdit::models {
 namespace {
-
-std::uint16_t f32_to_bf16_rne(float v) {
-  std::uint32_t bits = 0;
-  std::memcpy(&bits, &v, sizeof(bits));
-  const std::uint32_t rounding = 0x7FFFU + ((bits >> 16) & 1U);
-  return static_cast<std::uint16_t>((bits + rounding) >> 16);
-}
-
-float bf16_u16_to_f32(std::uint16_t b) {
-  const std::uint32_t bits = static_cast<std::uint32_t>(b) << 16;
-  float v = 0.0F;
-  std::memcpy(&v, &bits, sizeof(v));
-  return v;
-}
 
 gpu::DeviceBuffer<float> load_f32_tensor(DeviceId dev, cudaStream_t stream,
                                          const SafeTensorsFile &st,
@@ -46,7 +32,7 @@ gpu::DeviceBuffer<float> load_f32_tensor(DeviceId dev, cudaStream_t stream,
     std::vector<float> tmp(count);
     const auto *src = reinterpret_cast<const std::uint16_t *>(raw.data());
     for (std::size_t i = 0; i < count; ++i) {
-      tmp[i] = bf16_u16_to_f32(src[i]);
+      tmp[i] = bf16_bits_to_float(src[i]);
     }
     gpu::check_cuda(cudaMemcpyAsync(dst.data(), tmp.data(),
                                     count * sizeof(float),
@@ -232,7 +218,7 @@ Qwen35Encoder::encode(cublasHandle_t blas, cudaStream_t stream,
     // Un-rotate ConvRot256 (H_256 is symmetric and self-inverse).
     gpu::convrot256_host_inplace(h_f32.data(), seq_len, H);
     for (std::size_t i = 0; i < h_f32.size(); ++i) {
-      h_emb_bf16[i] = f32_to_bf16_rne(h_f32[i]);
+      h_emb_bf16[i] = float_to_bf16_bits(h_f32[i]);
     }
   } else if (emb_meta.dtype == TensorDType::BF16) {
     const auto *bf_table =
@@ -307,7 +293,7 @@ Qwen35Encoder::encode(cublasHandle_t blas, cudaStream_t stream,
                                   w.k);
       w_ptr = unpack_i8.data();
     }
-    gpu::int8_gemm_bf16(stream, a_ptr, a_scale_ptr, w_ptr, w.s_channel.data(),
+    gpu::int8_gemm(stream, a_ptr, a_scale_ptr, w_ptr, w.s_channel.data(),
                         nullptr, residual, nullptr, out_ptr, seq_len, w.n, w.k);
   };
 
@@ -316,10 +302,10 @@ Qwen35Encoder::encode(cublasHandle_t blas, cudaStream_t stream,
     const auto &l = layers_[static_cast<std::size_t>(i)];
     if (!l.is_full_attn) {
       // GatedDeltaNet: need BF16 h_norm for BF16 in_proj_a/b AND ConvRot INT8 for qkv/z.
-      gpu::qwen35_rmsnorm_add1_bf16(stream, x.data(), l.input_ln.data(),
+      gpu::qwen35_rmsnorm_add1(stream, x.data(), l.input_ln.data(),
                                     h_norm.data(), seq_len, H,
                                     cfg_.rms_norm_eps);
-      gpu::convrot256_quant_rows_i8(stream, h_norm.data(), act_i8.data(),
+      gpu::convrot256_quant_rows(stream, h_norm.data(), act_i8.data(),
                                     act_sc.data(), seq_len, H, padded_m);
       run_qlinear(act_i8.data(), act_sc.data(), l.in_proj_qkv, nullptr,
                   buf_8k_a.data());
@@ -330,21 +316,21 @@ Qwen35Encoder::encode(cublasHandle_t blas, cudaStream_t stream,
       gpu::bf16_linear(blas, stream, h_norm.data(), l.in_proj_b.data(), nullptr,
                        b_buf.data(), seq_len, H, cfg_.linear_num_v_heads);
 
-      gpu::qwen35_causal_conv1d_silu_bf16(stream, buf_8k_a.data(),
+      gpu::qwen35_causal_conv1d_silu(stream, buf_8k_a.data(),
                                           l.conv1d_w.data(), buf_8k_b.data(),
                                           seq_len, conv_dim);
-      gpu::qwen35_gated_delta_rule_bf16(
+      gpu::qwen35_gated_delta_rule(
           stream, buf_8k_b.data(), a_buf.data(), b_buf.data(), l.a_log.data(),
           l.dt_bias.data(), z_buf.data(), l.delta_norm.data(), attn_out.data(),
           seq_len, cfg_.linear_num_k_heads, cfg_.linear_num_v_heads,
           cfg_.linear_head_dim, cfg_.rms_norm_eps, delta_ws_f32.data());
 
-      gpu::convrot256_quant_rows_i8(stream, attn_out.data(), act_i8.data(),
+      gpu::convrot256_quant_rows(stream, attn_out.data(), act_i8.data(),
                                     act_sc.data(), seq_len, H, padded_m);
       run_qlinear(act_i8.data(), act_sc.data(), l.out_proj, x.data(), x.data());
     } else {
       // GatedAttention (head_dim=256, rotary_dim=64, 16:4 GQA, output*sigmoid(gate))
-      gpu::fused_rmsnorm_add1_convrot256_quant_i8(
+      gpu::fused_rmsnorm_add1_convrot256_quant(
           stream, x.data(), l.input_ln.data(), act_i8.data(), act_sc.data(),
           seq_len, H, cfg_.rms_norm_eps, padded_m);
       run_qlinear(act_i8.data(), act_sc.data(), l.q_proj, nullptr,
@@ -352,26 +338,26 @@ Qwen35Encoder::encode(cublasHandle_t blas, cudaStream_t stream,
       run_qlinear(act_i8.data(), act_sc.data(), l.k_proj, nullptr, k_buf.data());
       run_qlinear(act_i8.data(), act_sc.data(), l.v_proj, nullptr, v_buf.data());
 
-      gpu::qwen35_gated_attention_d256_bf16(
+      gpu::qwen35_gated_attention_d256(
           stream, buf_8k_a.data(), k_buf.data(), v_buf.data(), l.q_norm.data(),
           l.k_norm.data(), rope_cos.data(), rope_sin.data(), attn_out.data(),
           seq_len, cfg_.num_heads, cfg_.num_kv_heads, cfg_.head_dim,
           cfg_.rotary_dim, cfg_.rms_norm_eps);
 
-      gpu::convrot256_quant_rows_i8(stream, attn_out.data(), act_i8.data(),
+      gpu::convrot256_quant_rows(stream, attn_out.data(), act_i8.data(),
                                     act_sc.data(), seq_len, H, padded_m);
       run_qlinear(act_i8.data(), act_sc.data(), l.o_proj, x.data(), x.data());
     }
 
     // SwiGLU MLP
-    gpu::fused_rmsnorm_add1_convrot256_quant_i8(
+    gpu::fused_rmsnorm_add1_convrot256_quant(
         stream, x.data(), l.post_attn_ln.data(), act_i8.data(), act_sc.data(),
         seq_len, H, cfg_.rms_norm_eps, padded_m);
     run_qlinear(act_i8.data(), act_sc.data(), l.gate_proj, nullptr,
                 mlp_gate.data());
     run_qlinear(act_i8.data(), act_sc.data(), l.up_proj, nullptr,
                 mlp_up.data());
-    gpu::fused_swiglu_split_convrot256_quant_i8(
+    gpu::fused_swiglu_split_convrot256_quant(
         stream, mlp_gate.data(), mlp_up.data(), act_i8.data(), act_sc.data(),
         seq_len, M, padded_m);
     run_qlinear(act_i8.data(), act_sc.data(), l.down_proj, x.data(), x.data());
@@ -380,7 +366,7 @@ Qwen35Encoder::encode(cublasHandle_t blas, cudaStream_t stream,
   // 4. Final zero-centered RMSNorm -> output [seq_len, 4096] BF16.
   gpu::DeviceBuffer<__nv_bfloat16> out(dev_,
                                        static_cast<std::size_t>(seq_len) * H);
-  gpu::qwen35_rmsnorm_add1_bf16(stream, x.data(), final_norm_.data(),
+  gpu::qwen35_rmsnorm_add1(stream, x.data(), final_norm_.data(),
                                 out.data(), seq_len, H, cfg_.rms_norm_eps);
   gpu::check_cuda(cudaStreamSynchronize(stream), "Sync Qwen35Encoder encode");
   return out;

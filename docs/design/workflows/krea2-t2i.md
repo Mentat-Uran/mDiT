@@ -41,7 +41,7 @@ flowchart LR
 
 - **Conditioning 与 Workspace 解耦**：`Krea2Conditioning` 独立保存每个 prompt 预计算的 `txtfusion + txtmlp` 结果与 3-axis RoPE 表；开启 CFG 时，正/负向条件共用同一份 `Krea2DiTWorkspace`（按 `max(pos_txt_len, neg_txt_len)` 分配）。
 - **共享 Scratch + 2-Chunk MLP**：Attention 临时缓冲（`Q/K/V/Gate/8-bit KV`）与 2-Chunk MLP 缓冲（`chunk_size = 16,350`）复用同一块 `shared_scratch`，将原生 4K（`L ≈ 32,700`）激活显存峰值控制在 **`~1.55 GB`**。
-- **逐 Step CUDA Graph**：按单去噪步分别捕获 `cudaGraphExec_t`（`cudaStreamCaptureModeThreadLocal`），单步内包含完整 28 层前向（及 CFG 分支 + `flow_euler_cfg_step_f32`），在保持步内零 host launch gap 的同时，允许步间实时推送 SSE 进度与响应协作取消。
+- **逐 Step CUDA Graph**：按单去噪步分别捕获 `cudaGraphExec_t`（`cudaStreamCaptureModeThreadLocal`），单步内包含完整 28 层前向（及 CFG 分支 + `flow_euler_cfg_step`），在保持步内零 host launch gap 的同时，允许步间实时推送 SSE 进度与响应协作取消。
 
 ---
 

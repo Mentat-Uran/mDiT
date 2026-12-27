@@ -6,7 +6,7 @@
 
 #include <cstdint>
 
-namespace mdit::gpu {
+namespace mdit::gpu::sm89 {
 
 // Reorder 8 E2M1 nibbles within a uint32_t from sequential
 //   [n7 n6 n5 n4 | n3 n2 n1 n0]
@@ -15,7 +15,7 @@ namespace mdit::gpu {
 // so each f16x2 pair (n0,n1), (n2,n3), (n4,n5), (n6,n7) sits exactly 16 bits
 // apart and unpacks into IEEE FP16 (`val * 2^-14`) with pure shift+mask ALU.
 __device__ __forceinline__ std::uint32_t
-repack_e2m1x8_for_sm89(std::uint32_t w) {
+repack_e2m1x8(std::uint32_t w) {
   return (w & 0x0000000FU) | ((w & 0x00000F00U) >> 4) |
          ((w & 0x000F0000U) >> 8) | ((w & 0x0F000000U) >> 12) |
          ((w & 0x000000F0U) << 12) | ((w & 0x0000F000U) << 8) |
@@ -23,7 +23,7 @@ repack_e2m1x8_for_sm89(std::uint32_t w) {
 }
 
 // Single-word lane-interleaved SM 89 unpack:
-// `w01` holds 8 E2M1 nibbles pre-permuted by `repack_e2m1x8_for_sm89` for one
+// `w01` holds 8 E2M1 nibbles pre-permuted by `repack_e2m1x8` for one
 // lane's k=0..15 (4 nibbles -> b0) and k=16..31 (4 nibbles -> b1).
 // Extracts the matching pair of E4M3 scale bytes (`HALF=0` -> bytes 0,1;
 // `HALF=1` -> bytes 2,3), folds the 2^14 factor into the two FP16 scales once
@@ -31,7 +31,7 @@ repack_e2m1x8_for_sm89(std::uint32_t w) {
 // `e2m1 * 2^-14` via non-FTZ `mul.rn.f16x2`, and emits two packed FP8x4 words
 // with native SM 89 `cvt.rn.satfinite.e4m3x2.f16x2`.
 template <int HALF>
-__device__ __forceinline__ void decode_e2m1x8_lane_interleaved_to_fp8x4x2_sm89(
+__device__ __forceinline__ void decode_e2m1x8_lane_interleaved_to_fp8x4x2(
     std::uint32_t w01, std::uint32_t sc_word, std::uint32_t &b0,
     std::uint32_t &b1) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
@@ -94,7 +94,7 @@ __device__ __forceinline__ void decode_e2m1x8_lane_interleaved_to_fp8x4x2_sm89(
 // SM 89+ FP8 E4M3 Tensor Core MMA (FP32 accumulate):
 // D[16x8] = A[16x32] * B[32x8] + C[16x8].
 __device__ __forceinline__ void
-mma_m16n8k32_e4m3_f32_sm89(float &d0, float &d1, float &d2, float &d3,
+mma_m16n8k32_e4m3_f32(float &d0, float &d1, float &d2, float &d3,
                            std::uint32_t a0, std::uint32_t a1, std::uint32_t a2,
                            std::uint32_t a3, std::uint32_t b0,
                            std::uint32_t b1) {
@@ -122,7 +122,7 @@ mma_m16n8k32_e4m3_f32_sm89(float &d0, float &d1, float &d2, float &d3,
 // SM 89+ FP8 E4M3 Tensor Core MMA (FP16 accumulate, 2x rate vs FP32):
 // D[16x8] (2x half2) = A[16x32] * B[32x8] + C[16x8].
 __device__ __forceinline__ void
-mma_m16n8k32_e4m3_f16_sm89(std::uint32_t &d0, std::uint32_t &d1,
+mma_m16n8k32_e4m3_f16(std::uint32_t &d0, std::uint32_t &d1,
                            std::uint32_t a0, std::uint32_t a1, std::uint32_t a2,
                            std::uint32_t a3, std::uint32_t b0,
                            std::uint32_t b1) {
@@ -144,4 +144,4 @@ mma_m16n8k32_e4m3_f16_sm89(std::uint32_t &d0, std::uint32_t &d1,
 #endif
 }
 
-} // namespace mdit::gpu
+} // namespace mdit::gpu::sm89

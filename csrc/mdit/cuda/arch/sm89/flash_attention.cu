@@ -11,7 +11,7 @@
 #include <stdexcept>
 
 namespace mdit::gpu {
-namespace {
+namespace sm89 {
 
 constexpr float LOG2_E = 1.4426950408889634F;
 constexpr float QK_FP8_RANGE = 8.0F;
@@ -20,28 +20,28 @@ constexpr float LOG2_P_SCALE = 4.0F; // P_FP8_SCALE = 16.0F (2^4) folded into -m
 // so with l <= 2048 self-normalizing guard, |o_h| <= 49152 < 65504 (zero FP16 overflow).
 constexpr float V_FP8_RANGE = 16.0F;
 
-__device__ __forceinline__ float fast_sigmoid_sm89(float x) {
+__device__ __forceinline__ float fast_sigmoid(float x) {
   return 1.0F / (1.0F + __expf(-x));
 }
 
-__device__ __forceinline__ void atomic_max_nonneg_f32_sm89(float *addr,
+__device__ __forceinline__ void atomic_max_nonneg_f32(float *addr,
                                                            float val) {
   atomicMax(reinterpret_cast<unsigned int *>(addr), __float_as_uint(val));
 }
 
-__device__ __forceinline__ std::uint16_t f2_to_e4m3x2_sm89(float a, float b) {
+__device__ __forceinline__ std::uint16_t f2_to_e4m3x2(float a, float b) {
   return __nv_cvt_float2_to_fp8x2(make_float2(a, b), __NV_SATFINITE, __NV_E4M3);
 }
 
-__device__ __forceinline__ int swiz128_sm89(int row, int chunk16) {
+__device__ __forceinline__ int swiz128(int row, int chunk16) {
   return chunk16 ^ (row & 7);
 }
 
-__device__ __forceinline__ int swiz64_sm89(int row, int chunk16) {
+__device__ __forceinline__ int swiz64(int row, int chunk16) {
   return chunk16 ^ ((row >> 1) & 3);
 }
 
-template <auto KernelFn> void ensure_max_shared_carveout_sm89() {
+template <auto KernelFn> void ensure_max_shared_carveout() {
   static std::atomic<int> configured_mask{0};
   int device = 0;
   check_cuda(cudaGetDevice(&device), "Query CUDA device for SM89 FA2 SMEM");
@@ -61,7 +61,7 @@ template <auto KernelFn> void ensure_max_shared_carveout_sm89() {
 //     256 threads/CTA: 16 threads x uint4 (8 BF16s) across D=128, 16 token
 //     lanes per CTA over contiguous token chunks + BF16x2 vector max.
 // ============================================================================
-__global__ void reduce_v_head_scale_sm89_kernel(
+__global__ void reduce_v_head_scale_kernel(
     const __nv_bfloat16 *__restrict__ V, float *__restrict__ V_sc,
     int kv_tokens, int num_kv_heads) {
   constexpr int D = 128;
@@ -113,7 +113,7 @@ __global__ void reduce_v_head_scale_sm89_kernel(
       amax = fmaxf(amax, __bfloat162float(s_bf16[lane_i * D + tid]));
     }
     const float vsc = fmaxf(amax, 1.0e-8F) * (1.0F / V_FP8_RANGE);
-    atomic_max_nonneg_f32_sm89(&V_sc[batch_head * D + tid], vsc);
+    atomic_max_nonneg_f32(&V_sc[batch_head * D + tid], vsc);
   }
 }
 
@@ -122,7 +122,7 @@ __global__ void reduce_v_head_scale_sm89_kernel(
 //     per-channel scale V_sc).
 // ============================================================================
 template <bool DO_K>
-__global__ void prequant_kv_fp8_sm89_kernel(
+__global__ void prequant_kv_fp8_kernel(
     const __nv_bfloat16 *__restrict__ K, const __nv_bfloat16 *__restrict__ V,
     std::uint8_t *__restrict__ K_fp8, float *__restrict__ K_sc,
     std::uint8_t *__restrict__ V_fp8_t, const float *__restrict__ V_sc,
@@ -221,24 +221,24 @@ __global__ void prequant_kv_fp8_sm89_kernel(
         const float2 b3 = __bfloat1622float2(
             *reinterpret_cast<const __nv_bfloat162 *>(&r1.w));
         out_v.x = static_cast<std::uint32_t>(
-                      f2_to_e4m3x2_sm89(a0.x * inv_k, a0.y * inv_k)) |
+                      f2_to_e4m3x2(a0.x * inv_k, a0.y * inv_k)) |
                   (static_cast<std::uint32_t>(
-                       f2_to_e4m3x2_sm89(a1.x * inv_k, a1.y * inv_k))
+                       f2_to_e4m3x2(a1.x * inv_k, a1.y * inv_k))
                    << 16);
         out_v.y = static_cast<std::uint32_t>(
-                      f2_to_e4m3x2_sm89(a2.x * inv_k, a2.y * inv_k)) |
+                      f2_to_e4m3x2(a2.x * inv_k, a2.y * inv_k)) |
                   (static_cast<std::uint32_t>(
-                       f2_to_e4m3x2_sm89(a3.x * inv_k, a3.y * inv_k))
+                       f2_to_e4m3x2(a3.x * inv_k, a3.y * inv_k))
                    << 16);
         out_v.z = static_cast<std::uint32_t>(
-                      f2_to_e4m3x2_sm89(b0.x * inv_k, b0.y * inv_k)) |
+                      f2_to_e4m3x2(b0.x * inv_k, b0.y * inv_k)) |
                   (static_cast<std::uint32_t>(
-                       f2_to_e4m3x2_sm89(b1.x * inv_k, b1.y * inv_k))
+                       f2_to_e4m3x2(b1.x * inv_k, b1.y * inv_k))
                    << 16);
         out_v.w = static_cast<std::uint32_t>(
-                      f2_to_e4m3x2_sm89(b2.x * inv_k, b2.y * inv_k)) |
+                      f2_to_e4m3x2(b2.x * inv_k, b2.y * inv_k)) |
                   (static_cast<std::uint32_t>(
-                       f2_to_e4m3x2_sm89(b3.x * inv_k, b3.y * inv_k))
+                       f2_to_e4m3x2(b3.x * inv_k, b3.y * inv_k))
                    << 16);
       }
       dst[c] = out_v;
@@ -281,14 +281,14 @@ __global__ void prequant_kv_fp8_sm89_kernel(
         const float2 f3 = __bfloat1622float2(
             *reinterpret_cast<const __nv_bfloat162 *>(&raw.w));
         q_lo = static_cast<std::uint32_t>(
-                   f2_to_e4m3x2_sm89(f0.x * inv0, f0.y * inv1)) |
+                   f2_to_e4m3x2(f0.x * inv0, f0.y * inv1)) |
                (static_cast<std::uint32_t>(
-                    f2_to_e4m3x2_sm89(f1.x * inv2, f1.y * inv3))
+                    f2_to_e4m3x2(f1.x * inv2, f1.y * inv3))
                 << 16);
         q_hi = static_cast<std::uint32_t>(
-                   f2_to_e4m3x2_sm89(f2.x * inv4, f2.y * inv5)) |
+                   f2_to_e4m3x2(f2.x * inv4, f2.y * inv5)) |
                (static_cast<std::uint32_t>(
-                    f2_to_e4m3x2_sm89(f3.x * inv6, f3.y * inv7))
+                    f2_to_e4m3x2(f3.x * inv6, f3.y * inv7))
                 << 16);
       }
       s_vq[r][d_chunk * 2 + 0] = q_lo;
@@ -357,7 +357,7 @@ __global__ void prequant_kv_fp8_sm89_kernel(
 //      without FP16 drift or l-clamping underflow.
 // ============================================================================
 template <GateMode GATE, bool CAUSAL, bool KV_ALIGNED, bool FUSED_Q_ROPE = false>
-__global__ __launch_bounds__(256, 2) void flash_attention_fp8_d128_sm89_kernel(
+__global__ __launch_bounds__(256, 2) void flash_attention_fp8_d128_kernel(
     const __nv_bfloat16 *__restrict__ Q, const std::uint8_t *__restrict__ K_fp8,
     const float *__restrict__ K_sc, const std::uint8_t *__restrict__ V_fp8_t,
     const float *__restrict__ V_sc,
@@ -459,12 +459,12 @@ __global__ __launch_bounds__(256, 2) void flash_attention_fp8_d128_sm89_kernel(
         s_q_sc[warp_q_row + r] = sc * INV_SQRT_D_LOG2E;
       }
       const std::uint16_t p0 =
-          f2_to_e4m3x2_sm89(vals[0] * inv, vals[1] * inv);
+          f2_to_e4m3x2(vals[0] * inv, vals[1] * inv);
       const std::uint16_t p1 =
-          f2_to_e4m3x2_sm89(vals[2] * inv, vals[3] * inv);
+          f2_to_e4m3x2(vals[2] * inv, vals[3] * inv);
       const int q_r = warp_q_row + r;
       reinterpret_cast<std::uint32_t *>(
-          &sQ_flat[q_r][swiz128_sm89(q_r, lane >> 2)])[lane & 3] =
+          &sQ_flat[q_r][swiz128(q_r, lane >> 2)])[lane & 3] =
           static_cast<std::uint32_t>(p0) |
           (static_cast<std::uint32_t>(p1) << 16);
     }
@@ -478,7 +478,7 @@ __global__ __launch_bounds__(256, 2) void flash_attention_fp8_d128_sm89_kernel(
 #pragma unroll
     for (int ks = 0; ks < 4; ++ks) {
       ldmatrix_x4(q_reg[ks][0], q_reg[ks][1], q_reg[ks][2], q_reg[ks][3],
-                  &sQ_flat[qr][swiz128_sm89(qr, ks * 2 + la_c)]);
+                  &sQ_flat[qr][swiz128(qr, ks * 2 + la_c)]);
     }
   }
   __syncthreads();
@@ -501,14 +501,14 @@ __global__ __launch_bounds__(256, 2) void flash_attention_fp8_d128_sm89_kernel(
     const std::size_t tidx =
         static_cast<std::size_t>(head_tile_base + kv_tile);
     const std::uint8_t *kp = K_fp8 + tidx * (BC * D);
-    cp_async_cg_16(&sK[st][k_r0][swiz128_sm89(k_r0, k_c)],
+    cp_async_cg_16(&sK[st][k_r0][swiz128(k_r0, k_c)],
                    kp + k_r0 * D + k_c * 16);
-    cp_async_cg_16(&sK[st][k_r0 + 32][swiz128_sm89(k_r0 + 32, k_c)],
+    cp_async_cg_16(&sK[st][k_r0 + 32][swiz128(k_r0 + 32, k_c)],
                    kp + (k_r0 + 32) * D + k_c * 16);
     const std::uint8_t *vp = V_fp8_t + tidx * (D * BC);
-    cp_async_cg_16(&sV[st][v_r0][swiz64_sm89(v_r0, v_c)],
+    cp_async_cg_16(&sV[st][v_r0][swiz64(v_r0, v_c)],
                    vp + v_r0 * BC + v_c * 16);
-    cp_async_cg_16(&sV[st][v_r0 + 64][swiz64_sm89(v_r0 + 64, v_c)],
+    cp_async_cg_16(&sV[st][v_r0 + 64][swiz64(v_r0 + 64, v_c)],
                    vp + (v_r0 + 64) * BC + v_c * 16);
     if (tid == 0) {
       s_k_tile_scale[st] = K_sc[tidx];
@@ -561,11 +561,11 @@ __global__ __launch_bounds__(256, 2) void flash_attention_fp8_d128_sm89_kernel(
         const int kr = n2 * 8 + lb_r;
         std::uint32_t b0, b1, b2, b3;
         ldmatrix_x4(b0, b1, b2, b3,
-                    &sK[cur][kr][swiz128_sm89(kr, ks * 2 + lb_c)]);
-        mma_m16n8k32_e4m3_f16_sm89(s_h[n2][0], s_h[n2][1], q_reg[ks][0],
+                    &sK[cur][kr][swiz128(kr, ks * 2 + lb_c)]);
+        mma_m16n8k32_e4m3_f16(s_h[n2][0], s_h[n2][1], q_reg[ks][0],
                                    q_reg[ks][1], q_reg[ks][2], q_reg[ks][3], b0,
                                    b1);
-        mma_m16n8k32_e4m3_f16_sm89(s_h[n2 + 1][0], s_h[n2 + 1][1], q_reg[ks][0],
+        mma_m16n8k32_e4m3_f16(s_h[n2 + 1][0], s_h[n2 + 1][1], q_reg[ks][0],
                                    q_reg[ks][1], q_reg[ks][2], q_reg[ks][3], b2,
                                    b3);
       }
@@ -674,8 +674,8 @@ __global__ __launch_bounds__(256, 2) void flash_attention_fp8_d128_sm89_kernel(
         const float p3 = fast_exp2f(__fmaf_rn(h1.y, qk_sc1, bias1));
         tile_l0 += p0 + p1;
         tile_l1 += p2 + p3;
-        lo[j] = f2_to_e4m3x2_sm89(p0, p1);
-        hi[j] = f2_to_e4m3x2_sm89(p2, p3);
+        lo[j] = f2_to_e4m3x2(p0, p1);
+        hi[j] = f2_to_e4m3x2(p2, p3);
       }
       pa[ks][0] = static_cast<std::uint32_t>(lo[0]) |
                   (static_cast<std::uint32_t>(lo[1]) << 16);
@@ -694,15 +694,15 @@ __global__ __launch_bounds__(256, 2) void flash_attention_fp8_d128_sm89_kernel(
       const int vr = n2 * 8 + lb_r;
       std::uint32_t d0 = 0U, d1 = 0U, d2 = 0U, d3 = 0U;
       std::uint32_t b0, b1, b2, b3;
-      ldmatrix_x4(b0, b1, b2, b3, &sV[cur][vr][swiz64_sm89(vr, lb_c)]);
-      mma_m16n8k32_e4m3_f16_sm89(d0, d1, pa[0][0], pa[0][1], pa[0][2], pa[0][3],
+      ldmatrix_x4(b0, b1, b2, b3, &sV[cur][vr][swiz64(vr, lb_c)]);
+      mma_m16n8k32_e4m3_f16(d0, d1, pa[0][0], pa[0][1], pa[0][2], pa[0][3],
                                  b0, b1);
-      mma_m16n8k32_e4m3_f16_sm89(d2, d3, pa[0][0], pa[0][1], pa[0][2], pa[0][3],
+      mma_m16n8k32_e4m3_f16(d2, d3, pa[0][0], pa[0][1], pa[0][2], pa[0][3],
                                  b2, b3);
-      ldmatrix_x4(b0, b1, b2, b3, &sV[cur][vr][swiz64_sm89(vr, 2 + lb_c)]);
-      mma_m16n8k32_e4m3_f16_sm89(d0, d1, pa[1][0], pa[1][1], pa[1][2], pa[1][3],
+      ldmatrix_x4(b0, b1, b2, b3, &sV[cur][vr][swiz64(vr, 2 + lb_c)]);
+      mma_m16n8k32_e4m3_f16(d0, d1, pa[1][0], pa[1][1], pa[1][2], pa[1][3],
                                  b0, b1);
-      mma_m16n8k32_e4m3_f16_sm89(d2, d3, pa[1][0], pa[1][1], pa[1][2], pa[1][3],
+      mma_m16n8k32_e4m3_f16(d2, d3, pa[1][0], pa[1][1], pa[1][2], pa[1][3],
                                  b2, b3);
       const float2 f00 =
           __half22float2(*reinterpret_cast<const __half2 *>(&d0));
@@ -772,8 +772,8 @@ __global__ __launch_bounds__(256, 2) void flash_attention_fp8_d128_sm89_kernel(
       if constexpr (GATE == GateMode::PER_ELEMENT) {
         const float2 g01 = __bfloat1622float2(
             *reinterpret_cast<const __nv_bfloat162 *>(gate_row + d));
-        v0 *= fast_sigmoid_sm89(g01.x);
-        v1 *= fast_sigmoid_sm89(g01.y);
+        v0 *= fast_sigmoid(g01.x);
+        v1 *= fast_sigmoid(g01.y);
       }
       *reinterpret_cast<__nv_bfloat162 *>(dst + d) =
           __floats2bfloat162_rn(v0, v1);
@@ -784,7 +784,7 @@ __global__ __launch_bounds__(256, 2) void flash_attention_fp8_d128_sm89_kernel(
 }
 
 template <GateMode GATE, bool CAUSAL, bool FUSED_Q_ROPE = false>
-void launch_fa2_sm89(const __nv_bfloat16 *q_bf16,
+void launch_fa2(const __nv_bfloat16 *q_bf16,
                      const __nv_bfloat16 *gate_logits, __nv_bfloat16 *out_bf16,
                      const AttentionWorkspace &ws, int batch, int q_tokens,
                      int kv_tokens, int num_heads, int num_kv_heads,
@@ -798,11 +798,11 @@ void launch_fa2_sm89(const __nv_bfloat16 *q_bf16,
                   static_cast<unsigned>(num_heads),
                   static_cast<unsigned>(batch));
   constexpr auto fn_aligned =
-      flash_attention_fp8_d128_sm89_kernel<GATE, CAUSAL, true, FUSED_Q_ROPE>;
+      flash_attention_fp8_d128_kernel<GATE, CAUSAL, true, FUSED_Q_ROPE>;
   constexpr auto fn_unaligned =
-      flash_attention_fp8_d128_sm89_kernel<GATE, CAUSAL, false, FUSED_Q_ROPE>;
-  ensure_max_shared_carveout_sm89<fn_aligned>();
-  ensure_max_shared_carveout_sm89<fn_unaligned>();
+      flash_attention_fp8_d128_kernel<GATE, CAUSAL, false, FUSED_Q_ROPE>;
+  ensure_max_shared_carveout<fn_aligned>();
+  ensure_max_shared_carveout<fn_unaligned>();
   if ((kv_tokens & 63) == 0) {
     fn_aligned<<<grid, 256, 0, stream>>>(
         q_bf16, ws.k_fp8, ws.k_sc, ws.v_fp8_t, ws.v_sc, gate_logits, out_bf16,
@@ -817,11 +817,11 @@ void launch_fa2_sm89(const __nv_bfloat16 *q_bf16,
   check_cuda(cudaPeekAtLastError(), "Launch SM89 FP8 FlashAttention-2");
 }
 
-void compute_v_head_scales_sm89(const __nv_bfloat16 *v_bf16, float *v_sc,
+void compute_v_head_scales(const __nv_bfloat16 *v_bf16, float *v_sc,
                                 int batch, int kv_tokens, int num_kv_heads,
                                 cudaStream_t stream) {
-  const std::size_t sc_bytes =
-      AttentionWorkspace::v_sc_bytes(batch, kv_tokens, num_kv_heads);
+  const std::size_t sc_bytes = AttentionWorkspace::v_sc_bytes(
+      batch, kv_tokens, num_kv_heads, GpuArch::SM89);
   check_cuda(cudaMemsetAsync(v_sc, 0, sc_bytes, stream),
              "Zero V_head_sc before reduction");
   const int chunks = (kv_tokens + 63) / 64;
@@ -829,42 +829,51 @@ void compute_v_head_scales_sm89(const __nv_bfloat16 *v_bf16, float *v_sc,
   const dim3 grid(static_cast<unsigned>(red_blocks),
                   static_cast<unsigned>(num_kv_heads),
                   static_cast<unsigned>(batch));
-  reduce_v_head_scale_sm89_kernel<<<grid, 256, 0, stream>>>(
+  reduce_v_head_scale_kernel<<<grid, 256, 0, stream>>>(
       v_bf16, v_sc, kv_tokens, num_kv_heads);
-  check_cuda(cudaPeekAtLastError(), "Launch reduce_v_head_scale_sm89_kernel");
+  check_cuda(cudaPeekAtLastError(), "Launch reduce_v_head_scale_kernel");
 }
 
-} // namespace
+} // namespace sm89
+
+using namespace sm89;
 
 template <>
 void prequant_kv_fp8_arch<GpuArch::SM89>(
     const __nv_bfloat16 *k_bf16, const __nv_bfloat16 *v_bf16,
     const AttentionWorkspace &ws, int batch, int kv_tokens, int num_kv_heads,
     cudaStream_t stream) {
-  compute_v_head_scales_sm89(v_bf16, ws.v_sc, batch, kv_tokens, num_kv_heads,
+  compute_v_head_scales(v_bf16, ws.v_sc, batch, kv_tokens, num_kv_heads,
                              stream);
   const int num_kv_tiles = (kv_tokens + 63) / 64;
   const dim3 grid(static_cast<unsigned>(num_kv_tiles),
                   static_cast<unsigned>(num_kv_heads),
                   static_cast<unsigned>(batch));
-  prequant_kv_fp8_sm89_kernel<true><<<grid, 128, 0, stream>>>(
+  prequant_kv_fp8_kernel<true><<<grid, 128, 0, stream>>>(
       k_bf16, v_bf16, ws.k_fp8, ws.k_sc, ws.v_fp8_t, ws.v_sc, kv_tokens,
       num_kv_heads);
   check_cuda(cudaPeekAtLastError(), "Launch SM89 prequant_kv_fp8");
 }
 
 template <>
-void prequant_v_fp8_arch<GpuArch::SM89>(const __nv_bfloat16 *v_bf16,
-                                        const AttentionWorkspace &ws, int batch,
-                                        int kv_tokens, int num_kv_heads,
-                                        cudaStream_t stream) {
-  compute_v_head_scales_sm89(v_bf16, ws.v_sc, batch, kv_tokens, num_kv_heads,
+std::size_t attention_v_sc_bytes_arch<GpuArch::SM89>(int batch,
+                                                     int /*kv_tokens*/,
+                                                     int num_kv_heads) {
+  return static_cast<std::size_t>(batch) *
+         static_cast<std::size_t>(num_kv_heads) * 128U * sizeof(float);
+}
+
+static void prequant_v_fp8_local(const __nv_bfloat16 *v_bf16,
+                                 const AttentionWorkspace &ws, int batch,
+                                 int kv_tokens, int num_kv_heads,
+                                 cudaStream_t stream) {
+  compute_v_head_scales(v_bf16, ws.v_sc, batch, kv_tokens, num_kv_heads,
                              stream);
   const int num_kv_tiles = (kv_tokens + 63) / 64;
   const dim3 grid(static_cast<unsigned>(num_kv_tiles),
                   static_cast<unsigned>(num_kv_heads),
                   static_cast<unsigned>(batch));
-  prequant_kv_fp8_sm89_kernel<false><<<grid, 128, 0, stream>>>(
+  prequant_kv_fp8_kernel<false><<<grid, 128, 0, stream>>>(
       nullptr, v_bf16, ws.k_fp8, ws.k_sc, ws.v_fp8_t, ws.v_sc, kv_tokens,
       num_kv_heads);
   check_cuda(cudaPeekAtLastError(), "Launch SM89 prequant_v_fp8");
@@ -887,35 +896,54 @@ void flash_attention_d128_arch<GpuArch::SM89>(
                                         num_kv_heads, stream);
   }
   if (causal) {
-    launch_fa2_sm89<GateMode::NONE, true>(
+    launch_fa2<GateMode::NONE, true>(
         q_bf16, gate_logits, out_bf16, ws, batch, q_tokens, kv_tokens,
         num_heads, num_kv_heads, stream);
   } else if (gate_mode == GateMode::PER_ELEMENT) {
-    launch_fa2_sm89<GateMode::PER_ELEMENT, false>(
+    launch_fa2<GateMode::PER_ELEMENT, false>(
         q_bf16, gate_logits, out_bf16, ws, batch, q_tokens, kv_tokens,
         num_heads, num_kv_heads, stream);
   } else {
-    launch_fa2_sm89<GateMode::NONE, false>(
+    launch_fa2<GateMode::NONE, false>(
         q_bf16, gate_logits, out_bf16, ws, batch, q_tokens, kv_tokens,
         num_heads, num_kv_heads, stream);
   }
 }
 
-void flash_attention_d128_rope_sm89(
-    const __nv_bfloat16 *q_bf16, const __nv_bfloat16 *q_norm,
+template <>
+void flash_attention_d128_qk_rope_arch<GpuArch::SM89>(
+    __nv_bfloat16 *q_bf16, __nv_bfloat16 *k_bf16, const __nv_bfloat16 *v_bf16,
+    const __nv_bfloat16 *q_norm, const __nv_bfloat16 *k_norm,
     const float *rope_cos, const float *rope_sin, float norm_eps,
-    const __nv_bfloat16 *gate_logits, __nv_bfloat16 *out_bf16,
-    const AttentionWorkspace &ws, int batch, int q_tokens, int kv_tokens,
-    int num_heads, int num_kv_heads, GateMode gate_mode, cudaStream_t stream) {
-  if (gate_mode == GateMode::PER_ELEMENT) {
-    launch_fa2_sm89<GateMode::PER_ELEMENT, false, true>(
-        q_bf16, gate_logits, out_bf16, ws, batch, q_tokens, kv_tokens,
-        num_heads, num_kv_heads, stream, q_norm, rope_cos, rope_sin, norm_eps);
-  } else {
-    launch_fa2_sm89<GateMode::NONE, false, true>(
-        q_bf16, gate_logits, out_bf16, ws, batch, q_tokens, kv_tokens,
-        num_heads, num_kv_heads, stream, q_norm, rope_cos, rope_sin, norm_eps);
+    RopeLayout rope_layout, const __nv_bfloat16 *gate_logits,
+    __nv_bfloat16 *out_bf16, const AttentionWorkspace &ws, int batch,
+    int q_tokens, int kv_tokens, int num_heads, int num_kv_heads,
+    GateMode gate_mode, bool causal, cudaStream_t stream) {
+  per_head_rmsnorm_rope_to_fp8_k(stream, k_bf16, k_norm, rope_cos, rope_sin,
+                                 ws.k_fp8, ws.k_sc, kv_tokens, num_kv_heads,
+                                 128, norm_eps, rope_layout);
+  prequant_v_fp8_local(v_bf16, ws, batch, kv_tokens, num_kv_heads, stream);
+  if (!causal && rope_layout == RopeLayout::INTERLEAVED) {
+    if (gate_mode == GateMode::PER_ELEMENT) {
+      launch_fa2<GateMode::PER_ELEMENT, false, true>(
+          q_bf16, gate_logits, out_bf16, ws, batch, q_tokens, kv_tokens,
+          num_heads, num_kv_heads, stream, q_norm, rope_cos, rope_sin,
+          norm_eps);
+    } else {
+      launch_fa2<GateMode::NONE, false, true>(
+          q_bf16, gate_logits, out_bf16, ws, batch, q_tokens, kv_tokens,
+          num_heads, num_kv_heads, stream, q_norm, rope_cos, rope_sin,
+          norm_eps);
+    }
+    return;
   }
+  per_head_rmsnorm_rope_inplace(stream, q_bf16, q_norm, rope_cos, rope_sin,
+                                q_tokens, num_heads, 128, norm_eps,
+                                rope_layout);
+  flash_attention_d128_arch<GpuArch::SM89>(
+      q_bf16, nullptr, nullptr, gate_logits, out_bf16, ws, batch, q_tokens,
+      kv_tokens, num_heads, num_kv_heads, gate_mode, causal,
+      /*prequantized_kv=*/true, stream);
 }
 
 } // namespace mdit::gpu

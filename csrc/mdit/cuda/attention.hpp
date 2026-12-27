@@ -1,7 +1,8 @@
 #pragma once
 
 #include "cuda/arch_dispatch.hpp"
-#include "cuda/nvfp4_linear.hpp"
+#include "cuda/dit/common.hpp"
+#include "cuda/quant/nvfp4_linear.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -41,26 +42,15 @@ struct AttentionWorkspace {
     return static_cast<std::size_t>(batch) *
            static_cast<std::size_t>(num_kv_heads) * tiles * 128U * 64U;
   }
-  static std::size_t v_sc_bytes(int batch, int /*kv_tokens*/, int num_kv_heads,
-                                GpuArch arch = GpuArch::SM120) {
-    // SM89/SM120: per-KV-head per-channel V_sc [B*H_kv, 128].
-    // SM86 SageAttention: packs V_sc + K_mean + V_mean (3x [B*H_kv, 128]).
-    const std::size_t vecs = (arch == GpuArch::SM86) ? 3U : 1U;
-    return vecs * static_cast<std::size_t>(batch) *
-           static_cast<std::size_t>(num_kv_heads) * 128U * sizeof(float);
-  }
+  static std::size_t v_sc_bytes(int batch, int kv_tokens, int num_kv_heads,
+                                GpuArch arch);
 };
-
-// Pre-quantize only BF16 V when K was already fused into ws.k_fp8 / ws.k_sc.
-void prequant_v_fp8(const __nv_bfloat16 *v_bf16, const AttentionWorkspace &ws,
-                    int batch, int kv_tokens, int num_kv_heads,
-                    cudaStream_t stream);
 
 // FlashAttention-2 (D=128) producing BF16 output [batch, q_tokens, num_heads, 128].
 // On SM89/SM120: if prequantized_kv == false, K/V are FP8-quantized into ws first.
 // On SM86: if prequantized_kv == false and kv_tokens < 256, runs exact BF16->FP32
 // FA2 directly on k_bf16/v_bf16; otherwise runs Full-INT8 SageAttention via ws.
-void flash_attention_d128_bf16(
+void flash_attention_d128(
     const __nv_bfloat16 *q_bf16, const __nv_bfloat16 *k_bf16,
     const __nv_bfloat16 *v_bf16, const __nv_bfloat16 *gate_logits,
     __nv_bfloat16 *out_bf16, const AttentionWorkspace &ws, int batch,
@@ -68,17 +58,30 @@ void flash_attention_d128_bf16(
     GateMode gate_mode, bool causal, bool prequantized_kv,
     cudaStream_t stream);
 
+// Fused per-head QK RMSNorm + RoPE + D=128 FlashAttention-2 (causal or non-causal).
+// Dispatches to the optimal arch-specific fusion path:
+// - SM89/SM120: fused K RMSNorm+RoPE->FP8 + V->FP8 + FA2 (with fused Q-RoPE when non-causal INTERLEAVED)
+// - SM86 (non-causal, kv >= 256, INTERLEAVED): fused K-RoPE KV-stats + SageAttention Q-RoPE
+// - Fallback (causal / short seq / non-interleaved): in-place QK RMSNorm+RoPE + FA2
+void flash_attention_d128_qk_rope(
+    __nv_bfloat16 *q_bf16, __nv_bfloat16 *k_bf16, const __nv_bfloat16 *v_bf16,
+    const __nv_bfloat16 *q_norm, const __nv_bfloat16 *k_norm,
+    const float *rope_cos, const float *rope_sin, float norm_eps,
+    RopeLayout rope_layout, const __nv_bfloat16 *gate_logits,
+    __nv_bfloat16 *out_bf16, const AttentionWorkspace &ws, int batch,
+    int q_tokens, int kv_tokens, int num_heads, int num_kv_heads,
+    GateMode gate_mode, bool causal, cudaStream_t stream);
+
 // Arch-specific hooks (defined in arch/sm{86,89,120}/flash_attention.cu).
+template <GpuArch Arch>
+std::size_t attention_v_sc_bytes_arch(int batch, int kv_tokens,
+                                      int num_kv_heads);
+
 template <GpuArch Arch>
 void prequant_kv_fp8_arch(const __nv_bfloat16 *k_bf16,
                           const __nv_bfloat16 *v_bf16,
                           const AttentionWorkspace &ws, int batch,
                           int kv_tokens, int num_kv_heads, cudaStream_t stream);
-
-template <GpuArch Arch>
-void prequant_v_fp8_arch(const __nv_bfloat16 *v_bf16,
-                         const AttentionWorkspace &ws, int batch, int kv_tokens,
-                         int num_kv_heads, cudaStream_t stream);
 
 template <GpuArch Arch>
 void flash_attention_d128_arch(
@@ -89,60 +92,14 @@ void flash_attention_d128_arch(
     GateMode gate_mode, bool causal, bool prequantized_kv,
     cudaStream_t stream);
 
-// SM86 fused non-causal D=128 DiT self-attention (interleaved RoPE, kv >= 256):
-// Fuses K RMSNorm+RoPE into SageAttention KV-stats (eliminating separate K RoPE
-// + global K re-read) and fuses Q RMSNorm+RoPE into SageAttention Q prolog
-// (eliminating separate Q RoPE + global Q write & re-read).
-#if defined(MDIT_HAS_SM86) && MDIT_HAS_SM86
-void flash_attention_d128_rope_sm86(
-    const __nv_bfloat16 *q_bf16, __nv_bfloat16 *k_bf16,
-    const __nv_bfloat16 *v_bf16, const __nv_bfloat16 *q_norm,
-    const __nv_bfloat16 *k_norm, const float *rope_cos, const float *rope_sin,
-    float norm_eps, const __nv_bfloat16 *gate_logits, __nv_bfloat16 *out_bf16,
-    const AttentionWorkspace &ws, int batch, int q_tokens, int kv_tokens,
-    int num_heads, int num_kv_heads, GateMode gate_mode, cudaStream_t stream);
-#else
-inline void flash_attention_d128_rope_sm86(
-    const __nv_bfloat16 *, __nv_bfloat16 *, const __nv_bfloat16 *,
-    const __nv_bfloat16 *, const __nv_bfloat16 *, const float *, const float *,
-    float, const __nv_bfloat16 *, __nv_bfloat16 *, const AttentionWorkspace &,
-    int, int, int, int, int, GateMode, cudaStream_t) {}
-#endif
-
-// SM89 fused non-causal D=128 DiT self-attention (interleaved RoPE, prequantized KV):
-// Fuses per-head Q RMSNorm + Interleaved RoPE directly into the SM89 FA2 Q prolog,
-// eliminating the standalone `per_head_rmsnorm_rope_128_kernel` launch and global
-// BF16 Q write/re-read round-trip.
-#if defined(MDIT_HAS_SM89) && MDIT_HAS_SM89
-void flash_attention_d128_rope_sm89(
-    const __nv_bfloat16 *q_bf16, const __nv_bfloat16 *q_norm,
+template <GpuArch Arch>
+void flash_attention_d128_qk_rope_arch(
+    __nv_bfloat16 *q_bf16, __nv_bfloat16 *k_bf16, const __nv_bfloat16 *v_bf16,
+    const __nv_bfloat16 *q_norm, const __nv_bfloat16 *k_norm,
     const float *rope_cos, const float *rope_sin, float norm_eps,
-    const __nv_bfloat16 *gate_logits, __nv_bfloat16 *out_bf16,
-    const AttentionWorkspace &ws, int batch, int q_tokens, int kv_tokens,
-    int num_heads, int num_kv_heads, GateMode gate_mode, cudaStream_t stream);
-#else
-inline void flash_attention_d128_rope_sm89(
-    const __nv_bfloat16 *, const __nv_bfloat16 *, const float *, const float *,
-    float, const __nv_bfloat16 *, __nv_bfloat16 *, const AttentionWorkspace &,
-    int, int, int, int, int, GateMode, cudaStream_t) {}
-#endif
-
-// SM120 fused non-causal D=128 DiT self-attention (interleaved RoPE, prequantized KV):
-// Fuses per-head Q RMSNorm + Interleaved RoPE directly into the SM120 FA2 Q prolog,
-// eliminating the standalone `per_head_rmsnorm_rope_128_kernel` launch and global
-// BF16 Q write/re-read round-trip.
-#if defined(MDIT_HAS_SM120) && MDIT_HAS_SM120
-void flash_attention_d128_rope_sm120(
-    const __nv_bfloat16 *q_bf16, const __nv_bfloat16 *q_norm,
-    const float *rope_cos, const float *rope_sin, float norm_eps,
-    const __nv_bfloat16 *gate_logits, __nv_bfloat16 *out_bf16,
-    const AttentionWorkspace &ws, int batch, int q_tokens, int kv_tokens,
-    int num_heads, int num_kv_heads, GateMode gate_mode, cudaStream_t stream);
-#else
-inline void flash_attention_d128_rope_sm120(
-    const __nv_bfloat16 *, const __nv_bfloat16 *, const float *, const float *,
-    float, const __nv_bfloat16 *, __nv_bfloat16 *, const AttentionWorkspace &,
-    int, int, int, int, int, GateMode, cudaStream_t) {}
-#endif
+    RopeLayout rope_layout, const __nv_bfloat16 *gate_logits,
+    __nv_bfloat16 *out_bf16, const AttentionWorkspace &ws, int batch,
+    int q_tokens, int kv_tokens, int num_heads, int num_kv_heads,
+    GateMode gate_mode, bool causal, cudaStream_t stream);
 
 } // namespace mdit::gpu

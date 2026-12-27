@@ -1,8 +1,8 @@
 #pragma once
 
-#include "cuda/half_traits.hpp"
-#include "cuda/nvfp4.hpp"
-#include "cuda/nvfp4_linear.hpp"
+#include "cuda/dtype_dispatch.hpp"
+#include "cuda/quant/nvfp4.hpp"
+#include "cuda/quant/nvfp4_linear.hpp"
 #include "types.hpp"
 
 #include <cublas_v2.h>
@@ -19,20 +19,6 @@
 #include <vector>
 
 namespace mdit::models {
-
-enum class TensorDType {
-  BF16,
-  F16,
-  F32,
-  F64,
-  U8,
-  I8,
-  I32,
-  I64,
-  F8_E4M3,
-  F8_E5M2,
-  UNKNOWN,
-};
 
 struct TensorMeta {
   TensorDType dtype = TensorDType::UNKNOWN;
@@ -90,7 +76,7 @@ struct LoraEntry {
   const SafeTensorsFile *file = nullptr;
   std::string a_key;
   std::string b_key;
-  WeightDType dtype = WeightDType::BF16;
+  TensorDType dtype = TensorDType::BF16;
   int rank = 0;
   float scale = 1.0F;
 };
@@ -158,7 +144,7 @@ load_bf16_linear_with_loras(DeviceId dev, cublasHandle_t blas,
 gpu::Nvfp4PreparedWeight
 load_nvfp4_linear(DeviceId dev, cublasHandle_t blas, cudaStream_t stream,
                   const SafeTensorsFile &st, const std::string &base_key,
-                  const LoraIndex *loras, gpu::Nvfp4ActMode act_mode,
+                  const LoraIndex *loras, gpu::Nvfp4LinearMode act_mode,
                   WeightLoadScratch &scratch);
 
 // Independent W4A8 NVFP4 LoRA bypass for a single projection:
@@ -195,7 +181,7 @@ template <std::size_t N> struct Nvfp4LoraGroup {
 Nvfp4LoraLayer load_nvfp4_lora_layer(DeviceId dev, cudaStream_t stream,
                                      const std::string &base_key,
                                      int in_features, int out_features,
-                                     gpu::Nvfp4ActMode b_mode,
+                                     gpu::Nvfp4LinearMode b_mode,
                                      const LoraIndex *loras,
                                      WeightLoadScratch &scratch);
 
@@ -203,14 +189,14 @@ Nvfp4LoraGroup<2>
 load_nvfp4_lora_group2(DeviceId dev, cudaStream_t stream,
                        const std::array<std::string, 2> &base_keys,
                        int in_features, const std::array<int, 2> &out_features,
-                       const std::array<gpu::Nvfp4ActMode, 2> &b_modes,
+                       const std::array<gpu::Nvfp4LinearMode, 2> &b_modes,
                        const LoraIndex *loras, WeightLoadScratch &scratch);
 
 Nvfp4LoraGroup<4>
 load_nvfp4_lora_group4(DeviceId dev, cudaStream_t stream,
                        const std::array<std::string, 4> &base_keys,
                        int in_features, const std::array<int, 4> &out_features,
-                       const std::array<gpu::Nvfp4ActMode, 4> &b_modes,
+                       const std::array<gpu::Nvfp4LinearMode, 4> &b_modes,
                        const LoraIndex *loras, WeightLoadScratch &scratch);
 
 // Direct pinned-DMA upload of a raw F8_E4M3 2D weight [out, in] + scalar scale.

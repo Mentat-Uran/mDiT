@@ -19,7 +19,7 @@ flowchart LR
 核心数学与架构细节：
 1. **FLUX.2 VAE 编码与 Patchify 归一化**：
    - `Flux2VAE::encode_tiled_from_rgb_u8` 完整运行 `encoder.conv_in`（`3→128`）→ 4 级 DownBlock（`128/256/512/512`，含 `GroupNorm32 + SiLU + Stride-2 Asym Conv`）→ MidBlock（含 `512ch` 空间自注意力）→ `quant_conv`（`64→64`）。
-   - `finalize_flux2_latent_f32` 取前 32 通道均值 `mu`，执行 `2×2` patchify（`[32, 2h, 2w] -> [128, h, w]`）与 BatchNorm 归一化 `(mu - bn_mean) / sqrt(bn_var + 1e-4)`，与解码器 `flux2_bn_unpatchify_nchw_to_nhwc` 严格互逆。
+   - `finalize_flux2_latent` 取前 32 通道均值 `mu`，执行 `2×2` patchify（`[32, 2h, 2w] -> [128, h, w]`）与 BatchNorm 归一化 `(mu - bn_mean) / sqrt(bn_var + 1e-4)`，与解码器 `flux2_bn_unpatchify_nchw_to_nhwc` 严格互逆。
 2. **多参考图 4D RoPE 与独立条件流**：
    - 联合序列布局：`[image (l=0), ref_0 (l=-1), ref_1 (l=-2), ..., txt]`，由 `build_flux3_rope_image_segment` 与 `build_flux3_rope_text_segment` 在 `prepare_conditioning` 中一次性生成。
    - 每步先以 `vec_zero = time_in(0) + ref_time_in(target)` 调制运行 5 层 `txt_early`（BF16）和 5 层 `content_mode_blocks.image_cond.0..4`（NVFP4），再以 `vec_img = time_in(sigma) + ref_time_in(target)` 运行 5 层 `image_early`，最后在 28 层 `single_blocks`（前 24 层 NVFP4 + 后 4 层官方 BF16）上使用 **3-span 融合 LayerNorm + AdaLN + Quant**（`image` / `image_cond` / `txt` 三段独立 `scale/shift/gate`）全联合交互。

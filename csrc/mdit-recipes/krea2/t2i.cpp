@@ -1,8 +1,7 @@
 #include "mdit-recipes/krea2/t2i.hpp"
 
-#include "cuda/attention.hpp"
-#include "cuda/dit_ops.hpp"
 #include "cuda/runtime.hpp"
+#include "cuda/sampler.hpp"
 
 #include <nvtx3/nvToolsExt.h>
 
@@ -211,7 +210,7 @@ T2IResult T2IRecipe::generate(const T2IRequest &req,
                   result.timings.prepare_cond_ms, t_total0, 0.06);
 
     auto ws = dit_ptr->allocate_workspace(max_txt_len, lat_h, lat_w);
-    gpu::fill_seeded_normal_f32(stream_.get(), latent_f32.data(), latent_elems,
+    gpu::fill_seeded_normal(stream_.get(), latent_f32.data(), latent_elems,
                                 req.seed);
     stream_.synchronize();
 
@@ -227,12 +226,12 @@ T2IResult T2IRecipe::generate(const T2IRequest &req,
       if (use_cfg) {
         dit_ptr->forward_step(blas_.get(), s, latent_f32.data(), sigma,
                               cond_neg, ws, velocity_neg_f32.data());
-        gpu::flow_euler_cfg_step_f32(s, latent_f32.data(),
+        gpu::flow_euler_cfg_step(s, latent_f32.data(),
                                      velocity_pos_f32.data(),
                                      velocity_neg_f32.data(), latent_elems,
                                      req.cfg_scale, dt);
       } else {
-        gpu::flow_euler_step_f32(s, latent_f32.data(), velocity_pos_f32.data(),
+        gpu::flow_euler_step(s, latent_f32.data(), velocity_pos_f32.data(),
                                  latent_elems, dt);
       }
     };

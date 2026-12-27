@@ -1,8 +1,8 @@
 #include "mdit/bridge_core.hpp"
 
 #include "cuda/arch_dispatch.hpp"
-#include "cuda/nvfp4.hpp"
-#include "cuda/nvfp4_linear.hpp"
+#include "cuda/quant/nvfp4.hpp"
+#include "cuda/quant/nvfp4_linear.hpp"
 #include "cuda/runtime.hpp"
 
 #include <cstddef>
@@ -71,9 +71,9 @@ GemmBenchOut bench_nvfp4_gemm(std::int32_t device_id, std::int32_t rows,
                               std::int32_t warmup, std::int32_t iters) {
   const mdit::DeviceId dev = mdit::gpu::device_from_ordinal(device_id);
   const std::string mode_s(mode_str.data(), mode_str.size());
-  const mdit::gpu::Nvfp4ActMode mode =
-      (mode_s == "w4a4") ? mdit::gpu::Nvfp4ActMode::W4A4
-                         : mdit::gpu::Nvfp4ActMode::W4A8;
+  const mdit::gpu::Nvfp4LinearMode mode =
+      (mode_s == "w4a4") ? mdit::gpu::Nvfp4LinearMode::W4A4
+                         : mdit::gpu::Nvfp4LinearMode::W4A8;
 
   mdit::gpu::DeviceGuard guard(dev);
   mdit::gpu::Stream stream(dev);
@@ -102,7 +102,7 @@ GemmBenchOut bench_nvfp4_gemm(std::int32_t device_id, std::int32_t rows,
       dev, stream.get(), mode, w_packed, w_scales, 0.01F, in_features,
       out_features);
   auto act = mdit::gpu::allocate_act_scratch(dev, fmt, rows, in_features);
-  mdit::gpu::quantize_rows_bf16(stream.get(), fmt, x_bf16.data(), act.view(),
+  mdit::gpu::quantize_rows(stream.get(), fmt, x_bf16.data(), act.view(),
                                 rows, in_features);
   stream.synchronize();
 

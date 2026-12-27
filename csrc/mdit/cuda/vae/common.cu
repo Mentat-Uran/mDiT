@@ -1,4 +1,5 @@
-#include "cuda/vae_ops.hpp"
+#include "cuda/vae/common.hpp"
+#include "cuda/mma_sm80.cuh"
 #include "cuda/runtime.hpp"
 
 #include <cub/block/block_reduce.cuh>
@@ -13,21 +14,8 @@ namespace {
 
 constexpr int THREADS = 256;
 
-__constant__ float WAN21_MEAN[16] = {
-    -0.7571F, -0.7089F, -0.9113F, 0.1075F,  -0.1745F, 0.9653F,
-    -0.1517F, 1.5508F,  0.4134F,  -0.0715F, 0.5517F,  -0.3632F,
-    -0.1922F, -0.9497F, 0.2503F,  -0.2921F};
-
-__constant__ float WAN21_STD[16] = {
-    2.8184F, 1.4541F, 2.3275F, 2.6558F, 1.2196F, 1.7708F, 2.6052F, 2.0743F,
-    3.2687F, 2.1526F, 2.8652F, 1.5579F, 1.6382F, 1.1253F, 2.8251F, 1.9160F};
-
 __constant__ std::int8_t TAP2D_DH[9] = {-1, -1, -1, 0, 0, 0, 1, 1, 1};
 __constant__ std::int8_t TAP2D_DW[9] = {-1, 0, 1, -1, 0, 1, -1, 0, 1};
-
-__device__ __forceinline__ std::uint32_t smem_addr_u32(const void *p) {
-  return static_cast<std::uint32_t>(__cvta_generic_to_shared(p));
-}
 
 template <bool USE_CG>
 __device__ __forceinline__ void
@@ -45,25 +33,8 @@ cp_async_16b_addr(std::uint32_t smem_addr, const void *gmem_src,
   }
 }
 
-__device__ __forceinline__ void cp_async_commit() {
-  asm volatile("cp.async.commit_group;\n" ::: "memory");
-}
-
-template <int N> __device__ __forceinline__ void cp_async_wait() {
-  asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory");
-}
-
 __device__ __forceinline__ int swizzle_k32(int row, int chunk4) {
   return chunk4 ^ ((row >> 1) & 3);
-}
-
-__device__ __forceinline__ void
-ldmatrix_x4_addr(std::uint32_t &r0, std::uint32_t &r1, std::uint32_t &r2,
-                 std::uint32_t &r3, std::uint32_t addr) {
-  asm volatile(
-      "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
-      : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
-      : "r"(addr));
 }
 
 template <auto KernelFn> void ensure_vae_max_smem_carveout() {
@@ -79,58 +50,6 @@ template <auto KernelFn> void ensure_vae_max_smem_carveout() {
                  cudaSharedmemCarveoutMaxShared),
              "Configure VAE max shared memory carveout");
   configured_mask.fetch_or(bit, std::memory_order_relaxed);
-}
-
-template <typename HalfT>
-__global__ void wan_unscale_nchw_to_nhwc_kernel(
-    const float *__restrict__ latent_nchw, HalfT *__restrict__ out_nhwc, int h,
-    int w) {
-  using HT = HalfTraits<HalfT>;
-  const int hw = h * w;
-  const int idx =
-      static_cast<int>(blockIdx.x) * THREADS + static_cast<int>(threadIdx.x);
-  if (idx >= hw * 16) {
-    return;
-  }
-  const int pix = idx >> 4;
-  const int c = idx & 15;
-  const float val = latent_nchw[static_cast<std::size_t>(c) * hw + pix] *
-                        WAN21_STD[c] +
-                    WAN21_MEAN[c];
-  out_nhwc[idx] = HT::from_float(val);
-}
-
-// FLUX.2 VAE BatchNorm denorm + 2x2 unpatchify:
-//   [128, lat_h, lat_w] FP32 -> [2*lat_h, 2*lat_w, 32] NHWC HalfT
-template <typename HalfT>
-__global__ void flux2_bn_unpatchify_nchw_to_nhwc_kernel(
-    const float *__restrict__ latent_nchw, const float *__restrict__ bn_mean,
-    const float *__restrict__ bn_var, float bn_eps,
-    HalfT *__restrict__ out_nhwc, int lat_h, int lat_w) {
-  using HT = HalfTraits<HalfT>;
-  const int out_h = lat_h * 2;
-  const int out_w = lat_w * 2;
-  const int total = out_h * out_w * 32;
-  const int idx =
-      static_cast<int>(blockIdx.x) * THREADS + static_cast<int>(threadIdx.x);
-  if (idx >= total) {
-    return;
-  }
-  const int c_out = idx & 31;
-  const int pix = idx >> 5;
-  const int oy = pix / out_w;
-  const int ox = pix - oy * out_w;
-  const int ly = oy >> 1;
-  const int lx = ox >> 1;
-  const int ph = oy & 1;
-  const int pw = ox & 1;
-  // PyTorch: z.reshape(b, 32, 2, 2, h, w).permute(0, 1, 4, 2, 5, 3).reshape(b, 32, 2h, 2w)
-  const int c_in = (c_out * 2 + ph) * 2 + pw;
-  const std::size_t in_off =
-      (static_cast<std::size_t>(c_in) * lat_h + ly) * lat_w + lx;
-  const float std_v = sqrtf(bn_var[c_in] + bn_eps);
-  const float val = latent_nchw[in_off] * std_v + bn_mean[c_in];
-  out_nhwc[idx] = HT::from_float(val);
 }
 
 template <typename HalfT>
@@ -405,90 +324,6 @@ __global__ void groupnorm32_apply_nhwc_kernel(
     v1 = v1 * __frcp_rn(1.0F + __expf(-v1));
   }
   reinterpret_cast<Vec2 *>(out)[idx] = HT::from_float2(v0, v1);
-}
-
-// 1 warp (32 threads) per pixel for Wan2.1 C in {96, 192, 384}.
-// Single-read register-cached Vec2 path with shared-memory gamma.
-template <typename HalfT, bool APPLY_SILU>
-__global__ void wan_rmsnorm_nhwc_kernel(const HalfT *__restrict__ x,
-                                        const HalfT *__restrict__ gamma,
-                                        HalfT *__restrict__ out, int pixels,
-                                        int channels) {
-  using HT = HalfTraits<HalfT>;
-  using Vec2 = typename HT::Vec2;
-  __shared__ float s_gamma[512];
-  for (int c = static_cast<int>(threadIdx.x); c < channels; c += THREADS) {
-    s_gamma[c] = HT::to_float(gamma[c]);
-  }
-  __syncthreads();
-
-  constexpr int WARPS_PER_CTA = THREADS / 32;
-  const int pix =
-      static_cast<int>(blockIdx.x) * WARPS_PER_CTA + (threadIdx.x >> 5);
-  const int lane = threadIdx.x & 31;
-  if (pix >= pixels) {
-    return;
-  }
-  const HalfT *x_row = x + static_cast<std::size_t>(pix) * channels;
-  HalfT *o_row = out + static_cast<std::size_t>(pix) * channels;
-
-  if ((channels & 1) == 0 && channels <= 384) {
-    const int c_pairs = channels >> 1;
-    const auto *x2 = reinterpret_cast<const Vec2 *>(x_row);
-    auto *o2 = reinterpret_cast<Vec2 *>(o_row);
-    float2 vals[6];
-    float sq = 0.0F;
-#pragma unroll
-    for (int i = 0; i < 6; ++i) {
-      const int p = lane + i * 32;
-      if (p < c_pairs) {
-        const float2 f = HT::to_float2(x2[p]);
-        vals[i] = f;
-        sq = __fmaf_rn(f.x, f.x, __fmaf_rn(f.y, f.y, sq));
-      }
-    }
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-      sq += __shfl_xor_sync(0xFFFFFFFFU, sq, off);
-    }
-    const float norm = fmaxf(sqrtf(sq), 1.0e-12F);
-    const float scale = sqrtf(static_cast<float>(channels)) / norm;
-#pragma unroll
-    for (int i = 0; i < 6; ++i) {
-      const int p = lane + i * 32;
-      if (p < c_pairs) {
-        const int c0 = p << 1;
-        float v0 = vals[i].x * scale * s_gamma[c0];
-        float v1 = vals[i].y * scale * s_gamma[c0 + 1];
-        if constexpr (APPLY_SILU) {
-          v0 = v0 * __frcp_rn(1.0F + __expf(-v0));
-          v1 = v1 * __frcp_rn(1.0F + __expf(-v1));
-        }
-        o2[p] = HT::from_float2(v0, v1);
-      }
-    }
-    return;
-  }
-
-  float sq = 0.0F;
-  for (int c = lane; c < channels; c += 32) {
-    const float v = HT::to_float(x_row[c]);
-    sq = __fmaf_rn(v, v, sq);
-  }
-#pragma unroll
-  for (int off = 16; off > 0; off >>= 1) {
-    sq += __shfl_xor_sync(0xFFFFFFFFU, sq, off);
-  }
-  const float norm = fmaxf(sqrtf(sq), 1.0e-12F);
-  const float scale = sqrtf(static_cast<float>(channels)) / norm;
-
-  for (int c = lane; c < channels; c += 32) {
-    float v = HT::to_float(x_row[c]) * scale * s_gamma[c];
-    if constexpr (APPLY_SILU) {
-      v = v * __frcp_rn(1.0F + __expf(-v));
-    }
-    o_row[c] = HT::from_float(v);
-  }
 }
 
 template <typename HalfT>
@@ -852,14 +687,14 @@ __global__ void __launch_bounds__(256, 2) conv2d_3x3_implicit_gemm_kernel(
         }
 #pragma unroll
         for (int m = 0; m < WM_TILES; ++m) {
-          HT::mma_m16n8k16_f32(acc[m][n2][0], acc[m][n2][1], acc[m][n2][2],
-                               acc[m][n2][3], a_frag[m][0], a_frag[m][1],
-                               a_frag[m][2], a_frag[m][3], b_buf[cur_b][0],
-                               b_buf[cur_b][1]);
-          HT::mma_m16n8k16_f32(acc[m][n2 + 1][0], acc[m][n2 + 1][1],
-                               acc[m][n2 + 1][2], acc[m][n2 + 1][3],
-                               a_frag[m][0], a_frag[m][1], a_frag[m][2],
-                               a_frag[m][3], b_buf[cur_b][2], b_buf[cur_b][3]);
+          mma_m16n8k16_f32<HalfT>(acc[m][n2][0], acc[m][n2][1], acc[m][n2][2],
+                                  acc[m][n2][3], a_frag[m][0], a_frag[m][1],
+                                  a_frag[m][2], a_frag[m][3], b_buf[cur_b][0],
+                                  b_buf[cur_b][1]);
+          mma_m16n8k16_f32<HalfT>(
+              acc[m][n2 + 1][0], acc[m][n2 + 1][1], acc[m][n2 + 1][2],
+              acc[m][n2 + 1][3], a_frag[m][0], a_frag[m][1], a_frag[m][2],
+              a_frag[m][3], b_buf[cur_b][2], b_buf[cur_b][3]);
         }
       }
     };
@@ -1254,59 +1089,6 @@ __global__ void accumulate_latent_tile_f32_kernel(
   weight_accum[g_pix] += w;
 }
 
-__global__ void finalize_wan_latent_f32_kernel(
-    const float *__restrict__ lat_accum_nchw,
-    const float *__restrict__ weight_accum, float *__restrict__ latent_nchw_out,
-    int lat_h, int lat_w) {
-  const int hw = lat_h * lat_w;
-  const int total = hw * 16;
-  const int idx =
-      static_cast<int>(blockIdx.x) * THREADS + static_cast<int>(threadIdx.x);
-  if (idx >= total) {
-    return;
-  }
-  const int c = idx / hw;
-  const int pix = idx - c * hw;
-  const float inv_w = 1.0F / fmaxf(weight_accum[pix], 1.0e-6F);
-  const float mu = lat_accum_nchw[idx] * inv_w;
-  latent_nchw_out[idx] = (mu - WAN21_MEAN[c]) / WAN21_STD[c];
-}
-
-__global__ void finalize_flux2_latent_f32_kernel(
-    const float *__restrict__ unp_accum_nchw,
-    const float *__restrict__ weight_accum, const float *__restrict__ bn_mean,
-    const float *__restrict__ bn_var, float bn_eps,
-    float *__restrict__ latent_nchw_out, int lat_h, int lat_w) {
-  const int hw = lat_h * lat_w;
-  const int total = hw * 128;
-  const int idx =
-      static_cast<int>(blockIdx.x) * THREADS + static_cast<int>(threadIdx.x);
-  if (idx >= total) {
-    return;
-  }
-  const int c_out = idx / hw;
-  const int lpix = idx - c_out * hw;
-  const int ly = lpix / lat_w;
-  const int lx = lpix - ly * lat_w;
-
-  // Inverse of unpatchify: c_out = (c_in * 2 + ph) * 2 + pw
-  const int pw = c_out & 1;
-  const int ph = (c_out >> 1) & 1;
-  const int c_in = c_out >> 2;
-
-  const int unp_h = lat_h * 2;
-  const int unp_w = lat_w * 2;
-  const int uy = (ly << 1) + ph;
-  const int ux = (lx << 1) + pw;
-  const std::size_t unp_hw = static_cast<std::size_t>(unp_h) * unp_w;
-  const std::size_t upix = static_cast<std::size_t>(uy) * unp_w + ux;
-  const float inv_w = 1.0F / fmaxf(weight_accum[upix], 1.0e-6F);
-  const float mu =
-      unp_accum_nchw[static_cast<std::size_t>(c_in) * unp_hw + upix] * inv_w;
-  const float inv_std = rsqrtf(bn_var[c_out] + bn_eps);
-  latent_nchw_out[idx] = (mu - bn_mean[c_out]) * inv_std;
-}
-
 struct SoftmaxOnlineState {
   float m;
   float d;
@@ -1501,30 +1283,6 @@ __global__ void finalize_rgb_f32_to_u8_kernel(
 } // namespace
 
 template <typename HalfT>
-void wan_unscale_nchw_to_nhwc(cudaStream_t stream, const float *latent_nchw,
-                              HalfT *out_nhwc, int h, int w) {
-  const int total = h * w * 16;
-  const int grid = (total + THREADS - 1) / THREADS;
-  wan_unscale_nchw_to_nhwc_kernel<HalfT><<<grid, THREADS, 0, stream>>>(
-      latent_nchw, out_nhwc, h, w);
-  check_cuda(cudaPeekAtLastError(), "Launch wan_unscale_nchw_to_nhwc_kernel");
-}
-
-template <typename HalfT>
-void flux2_bn_unpatchify_nchw_to_nhwc(cudaStream_t stream,
-                                      const float *latent_nchw,
-                                      const float *bn_mean, const float *bn_var,
-                                      float bn_eps, HalfT *out_nhwc, int lat_h,
-                                      int lat_w) {
-  const int total = (lat_h * 2) * (lat_w * 2) * 32;
-  const int grid = (total + THREADS - 1) / THREADS;
-  flux2_bn_unpatchify_nchw_to_nhwc_kernel<HalfT><<<grid, THREADS, 0, stream>>>(
-      latent_nchw, bn_mean, bn_var, bn_eps, out_nhwc, lat_h, lat_w);
-  check_cuda(cudaPeekAtLastError(),
-             "Launch flux2_bn_unpatchify_nchw_to_nhwc_kernel");
-}
-
-template <typename HalfT>
 void groupnorm32_nhwc(cudaStream_t stream, const HalfT *x, const HalfT *weight,
                       const HalfT *bias, HalfT *out, float *stats_buf,
                       int pixels, int channels, float eps, bool apply_silu) {
@@ -1584,21 +1342,6 @@ void groupnorm32_nhwc(cudaStream_t stream, const HalfT *x, const HalfT *weight,
     }
     check_cuda(cudaPeekAtLastError(), "Launch groupnorm32_apply_nhwc_kernel");
   }
-}
-
-template <typename HalfT>
-void wan_rmsnorm_nhwc(cudaStream_t stream, const HalfT *x, const HalfT *gamma,
-                      HalfT *out, int pixels, int channels, bool apply_silu) {
-  constexpr int WARPS_PER_CTA = THREADS / 32;
-  const int grid = (pixels + WARPS_PER_CTA - 1) / WARPS_PER_CTA;
-  if (apply_silu) {
-    wan_rmsnorm_nhwc_kernel<HalfT, true><<<grid, THREADS, 0, stream>>>(
-        x, gamma, out, pixels, channels);
-  } else {
-    wan_rmsnorm_nhwc_kernel<HalfT, false><<<grid, THREADS, 0, stream>>>(
-        x, gamma, out, pixels, channels);
-  }
-  check_cuda(cudaPeekAtLastError(), "Launch wan_rmsnorm_nhwc_kernel");
 }
 
 template <typename HalfT>
@@ -1789,7 +1532,7 @@ void conv2d_3x3_stride2_asym_nhwc(cudaStream_t stream, const HalfT *input,
 }
 
 template <typename HalfT>
-void rgb_u8_tile_to_nhwc_half(cudaStream_t stream, const std::uint8_t *rgb_u8,
+void rgb_u8_tile_to_nhwc(cudaStream_t stream, const std::uint8_t *rgb_u8,
                               HalfT *out_nhwc, int full_h, int full_w, int y0,
                               int x0, int tile_h, int tile_w) {
   const int total = tile_h * tile_w * 3;
@@ -1800,7 +1543,7 @@ void rgb_u8_tile_to_nhwc_half(cudaStream_t stream, const std::uint8_t *rgb_u8,
 }
 
 template <typename HalfT>
-void accumulate_latent_tile_f32(cudaStream_t stream, const HalfT *tile_nhwc,
+void accumulate_latent_tile(cudaStream_t stream, const HalfT *tile_nhwc,
                                 int total_channels, int mu_channels,
                                 float *lat_accum_nchw, float *weight_accum,
                                 int full_h, int full_w, int y0, int x0,
@@ -1817,30 +1560,8 @@ void accumulate_latent_tile_f32(cudaStream_t stream, const HalfT *tile_nhwc,
              "Launch accumulate_latent_tile_f32_kernel");
 }
 
-void finalize_wan_latent_f32(cudaStream_t stream, const float *lat_accum_nchw,
-                             const float *weight_accum, float *latent_nchw_out,
-                             int lat_h, int lat_w) {
-  const int total = lat_h * lat_w * 16;
-  const int grid = (total + THREADS - 1) / THREADS;
-  finalize_wan_latent_f32_kernel<<<grid, THREADS, 0, stream>>>(
-      lat_accum_nchw, weight_accum, latent_nchw_out, lat_h, lat_w);
-  check_cuda(cudaPeekAtLastError(), "Launch finalize_wan_latent_f32_kernel");
-}
-
-void finalize_flux2_latent_f32(cudaStream_t stream, const float *unp_accum_nchw,
-                               const float *weight_accum, const float *bn_mean,
-                               const float *bn_var, float bn_eps,
-                               float *latent_nchw_out, int lat_h, int lat_w) {
-  const int total = lat_h * lat_w * 128;
-  const int grid = (total + THREADS - 1) / THREADS;
-  finalize_flux2_latent_f32_kernel<<<grid, THREADS, 0, stream>>>(
-      unp_accum_nchw, weight_accum, bn_mean, bn_var, bn_eps, latent_nchw_out,
-      lat_h, lat_w);
-  check_cuda(cudaPeekAtLastError(), "Launch finalize_flux2_latent_f32_kernel");
-}
-
 template <typename HalfT>
-void wan_mid_attention_nhwc(cublasHandle_t blas, cudaStream_t stream,
+void vae_mid_attention_nhwc(cublasHandle_t blas, cudaStream_t stream,
                             const HalfT *qkv_buf, HalfT *scores_buf,
                             HalfT *out_buf, int pixels, int channels) {
   constexpr cudaDataType_t DT = HalfTraits<HalfT>::CUDA_DTYPE;
@@ -1876,7 +1597,7 @@ void wan_mid_attention_nhwc(cublasHandle_t blas, cudaStream_t stream,
 }
 
 template <typename HalfT>
-void accumulate_rgb_tile_f32(cudaStream_t stream, const HalfT *tile_rgb,
+void accumulate_rgb_tile(cudaStream_t stream, const HalfT *tile_rgb,
                              float *rgb_accum, float *weight_accum, int full_h,
                              int full_w, int y0, int x0, int tile_h, int tile_w,
                              int feather_top, int feather_bottom,
@@ -1889,7 +1610,7 @@ void accumulate_rgb_tile_f32(cudaStream_t stream, const HalfT *tile_rgb,
   check_cuda(cudaPeekAtLastError(), "Launch accumulate_rgb_tile_f32_kernel");
 }
 
-void finalize_rgb_f32_to_u8(cudaStream_t stream, const float *rgb_accum,
+void finalize_rgb_to_u8(cudaStream_t stream, const float *rgb_accum,
                             const float *weight_accum, std::uint8_t *rgb_u8,
                             int pixels) {
   const int grid = (pixels + THREADS - 1) / THREADS;
@@ -1899,16 +1620,9 @@ void finalize_rgb_f32_to_u8(cudaStream_t stream, const float *rgb_accum,
 }
 
 #define MDIT_INSTANTIATE_VAE_OPS(T)                                            \
-  template void wan_unscale_nchw_to_nhwc<T>(cudaStream_t, const float *, T *,  \
-                                            int, int);                         \
-  template void flux2_bn_unpatchify_nchw_to_nhwc<T>(                           \
-      cudaStream_t, const float *, const float *, const float *, float, T *,   \
-      int, int);                                                               \
   template void groupnorm32_nhwc<T>(cudaStream_t, const T *, const T *,        \
                                     const T *, T *, float *, int, int, float,  \
                                     bool);                                     \
-  template void wan_rmsnorm_nhwc<T>(cudaStream_t, const T *, const T *, T *,   \
-                                    int, int, bool);                           \
   template void upsample2x_nearest_nhwc<T>(cudaStream_t, const T *, T *, int,  \
                                            int, int);                          \
   template void vae_linear_nhwc<T>(cublasHandle_t, cudaStream_t, const T *,    \
@@ -1920,14 +1634,14 @@ void finalize_rgb_f32_to_u8(cudaStream_t stream, const float *rgb_accum,
                                    int);                                       \
   template void conv2d_3x3_stride2_asym_nhwc<T>(                               \
       cudaStream_t, const T *, const T *, const T *, T *, int, int, int, int); \
-  template void rgb_u8_tile_to_nhwc_half<T>(                                   \
+  template void rgb_u8_tile_to_nhwc<T>(                                   \
       cudaStream_t, const std::uint8_t *, T *, int, int, int, int, int, int);  \
-  template void accumulate_latent_tile_f32<T>(                                 \
+  template void accumulate_latent_tile<T>(                                 \
       cudaStream_t, const T *, int, int, float *, float *, int, int, int, int, \
       int, int, int, int, int, int);                                           \
-  template void wan_mid_attention_nhwc<T>(cublasHandle_t, cudaStream_t,        \
+  template void vae_mid_attention_nhwc<T>(cublasHandle_t, cudaStream_t,        \
                                           const T *, T *, T *, int, int);      \
-  template void accumulate_rgb_tile_f32<T>(                                    \
+  template void accumulate_rgb_tile<T>(                                    \
       cudaStream_t, const T *, float *, float *, int, int, int, int, int, int, \
       int, int, int, int);
 

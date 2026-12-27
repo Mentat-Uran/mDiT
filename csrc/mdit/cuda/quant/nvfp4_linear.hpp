@@ -1,8 +1,7 @@
 #pragma once
 
 #include "cuda/arch_dispatch.hpp"
-#include "cuda/buffer.hpp"
-#include "cuda/dit_ops.hpp"
+#include "cuda/quant/act.hpp"
 #include "types.hpp"
 
 #include <cuda_bf16.h>
@@ -17,7 +16,7 @@
 
 namespace mdit::gpu {
 
-// NVFP4 execution mode (`Nvfp4ActMode`) is declared in `cuda/arch_dispatch.hpp`.
+// NVFP4 execution mode (`Nvfp4LinearMode`) is declared in `cuda/arch_dispatch.hpp`.
 
 // Opaque architecture-owned prepared NVFP4 weight handle.
 // Concrete storage layouts stay private to each `arch/smXX/` translation unit
@@ -85,22 +84,22 @@ private:
 
 // Compile-time architecture-specialized NVFP4 Tensor Core GEMM & weight-prep
 // interface (`arch/smXX/`). Activation quantizers and fused Norm/Act bridges
-// live in `dit_ops.{hpp,cu}` parameterized by `ActFormat`.
+// live in `dit/common.{hpp,cu}` parameterized by `ActFormat`.
 template <GpuArch ARCH> struct Nvfp4ArchOps {
   // Validates `mode` on `ARCH` and returns the required `ActFormat`.
-  static ActFormat act_format(Nvfp4ActMode mode);
+  static ActFormat act_format(Nvfp4LinearMode mode);
 
   // Consumes raw checkpoint buffers (`packed`, `scales_e4m3`) by either
   // zero-copy moving them (e.g. SM120) or repacking into a private arch layout
   // and releasing the raw buffers immediately so load VRAM stays flat (SM86).
   static Nvfp4PreparedWeight
-  prepare_weight(DeviceId device, cudaStream_t stream, Nvfp4ActMode mode,
+  prepare_weight(DeviceId device, cudaStream_t stream, Nvfp4LinearMode mode,
                  DeviceBuffer<std::uint8_t> &packed,
                  DeviceBuffer<std::uint8_t> &scales_e4m3, float scale_2,
                  int in_features, int out_features);
 
   // Prequantized NVFP4 GEMM consuming `x_act` and arch-prepared weights.
-  static void linear_prequantized(cudaStream_t stream, Nvfp4ActMode mode,
+  static void linear_prequantized(cudaStream_t stream, Nvfp4LinearMode mode,
                                   QuantizedActView x_act,
                                   const Nvfp4PreparedWeight &weights,
                                   const __nv_bfloat16 *bias,
@@ -108,7 +107,7 @@ template <GpuArch ARCH> struct Nvfp4ArchOps {
                                   int in_features, int out_features);
 
   // Prequantized NVFP4 GEMM accumulating in-place: output += X_act @ W^T.
-  static void linear_prequantized_add(cudaStream_t stream, Nvfp4ActMode mode,
+  static void linear_prequantized_add(cudaStream_t stream, Nvfp4LinearMode mode,
                                       QuantizedActView x_act,
                                       const Nvfp4PreparedWeight &weights,
                                       __nv_bfloat16 *output, int rows,
@@ -117,7 +116,7 @@ template <GpuArch ARCH> struct Nvfp4ArchOps {
   // Fused Base + LoRA-B NVFP4 GEMM: output = X_act @ W^T + H_act @ B^T
   // in a single kernel launch (writes output to HBM once, zero RMW traffic!).
   static void linear_prequantized_with_lora(
-      cudaStream_t stream, Nvfp4ActMode mode, QuantizedActView x_act,
+      cudaStream_t stream, Nvfp4LinearMode mode, QuantizedActView x_act,
       const Nvfp4PreparedWeight &weights, QuantizedActView h_act,
       const Nvfp4PreparedWeight &lora_b, int lora_rank, __nv_bfloat16 *output,
       int rows, int in_features, int out_features);
@@ -127,7 +126,7 @@ template <GpuArch ARCH> struct Nvfp4ArchOps {
   // Returns true if executed by the arch backend, false to fall back to
   // unfused `linear_prequantized` + `fused_swiglu_quant`.
   static bool linear_prequantized_swiglu(
-      cudaStream_t /*stream*/, Nvfp4ActMode /*mode*/,
+      cudaStream_t /*stream*/, Nvfp4LinearMode /*mode*/,
       QuantizedActView /*x_act*/, const Nvfp4PreparedWeight & /*weights*/,
       __nv_bfloat16 * /*mlp_act_bf16*/, float * /*out_row_scales*/,
       int /*rows*/, int /*in_features*/, int /*mlp_dim*/) {
@@ -136,7 +135,7 @@ template <GpuArch ARCH> struct Nvfp4ArchOps {
 
   // Optional split-weight variant (separate `w_gate` and `w_up` matrices).
   static bool linear_prequantized_swiglu_split(
-      cudaStream_t /*stream*/, Nvfp4ActMode /*mode*/,
+      cudaStream_t /*stream*/, Nvfp4LinearMode /*mode*/,
       QuantizedActView /*x_act*/, const Nvfp4PreparedWeight & /*w_gate*/,
       const Nvfp4PreparedWeight & /*w_up*/, __nv_bfloat16 * /*mlp_act_bf16*/,
       float * /*out_row_scales*/, int /*rows*/, int /*in_features*/,
@@ -162,13 +161,13 @@ template <GpuArch ARCH> struct Nvfp4ArchOps {
 #if defined(MDIT_HAS_SM89) && MDIT_HAS_SM89
 template <>
 bool Nvfp4ArchOps<GpuArch::SM89>::linear_prequantized_swiglu(
-    cudaStream_t stream, Nvfp4ActMode mode, QuantizedActView x_act,
+    cudaStream_t stream, Nvfp4LinearMode mode, QuantizedActView x_act,
     const Nvfp4PreparedWeight &weights, __nv_bfloat16 *mlp_act_bf16,
     float *out_row_scales, int rows, int in_features, int mlp_dim);
 
 template <>
 bool Nvfp4ArchOps<GpuArch::SM89>::linear_prequantized_swiglu_split(
-    cudaStream_t stream, Nvfp4ActMode mode, QuantizedActView x_act,
+    cudaStream_t stream, Nvfp4LinearMode mode, QuantizedActView x_act,
     const Nvfp4PreparedWeight &w_gate, const Nvfp4PreparedWeight &w_up,
     __nv_bfloat16 *mlp_act_bf16, float *out_row_scales, int rows,
     int in_features, int mlp_dim);
@@ -177,23 +176,23 @@ bool Nvfp4ArchOps<GpuArch::SM89>::linear_prequantized_swiglu_split(
 #if defined(MDIT_HAS_SM120) && MDIT_HAS_SM120
 template <>
 bool Nvfp4ArchOps<GpuArch::SM120>::linear_prequantized_swiglu(
-    cudaStream_t stream, Nvfp4ActMode mode, QuantizedActView x_act,
+    cudaStream_t stream, Nvfp4LinearMode mode, QuantizedActView x_act,
     const Nvfp4PreparedWeight &weights, __nv_bfloat16 *mlp_act_bf16,
     float *out_row_scales, int rows, int in_features, int mlp_dim);
 
 template <>
 bool Nvfp4ArchOps<GpuArch::SM120>::linear_prequantized_swiglu_split(
-    cudaStream_t stream, Nvfp4ActMode mode, QuantizedActView x_act,
+    cudaStream_t stream, Nvfp4LinearMode mode, QuantizedActView x_act,
     const Nvfp4PreparedWeight &w_gate, const Nvfp4PreparedWeight &w_up,
     __nv_bfloat16 *mlp_act_bf16, float *out_row_scales, int rows,
     int in_features, int mlp_dim);
 #endif
 
 // Runtime-dispatched wrappers (used outside hot block loops).
-ActFormat nvfp4_act_format(GpuArch arch, Nvfp4ActMode mode);
+ActFormat nvfp4_act_format(GpuArch arch, Nvfp4LinearMode mode);
 
 Nvfp4PreparedWeight
-prepare_nvfp4_weight(DeviceId device, cudaStream_t stream, Nvfp4ActMode mode,
+prepare_nvfp4_weight(DeviceId device, cudaStream_t stream, Nvfp4LinearMode mode,
                      DeviceBuffer<std::uint8_t> &packed,
                      DeviceBuffer<std::uint8_t> &scales_e4m3, float scale_2,
                      int in_features, int out_features);

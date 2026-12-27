@@ -180,10 +180,10 @@ void ensure_buf(gpu::DeviceBuffer<T> &buf, DeviceId dev, std::size_t count) {
   }
 }
 
-using gpu::bf16_bits_to_float;
-using gpu::f16_bits_to_float;
-using gpu::float_to_bf16_bits;
-using gpu::float_to_f16_bits;
+using mdit::bf16_bits_to_float;
+using mdit::f16_bits_to_float;
+using mdit::float_to_bf16_bits;
+using mdit::float_to_f16_bits;
 
 bool ends_with(const std::string &s, const std::string &suffix) {
   return s.size() >= suffix.size() &&
@@ -653,17 +653,12 @@ LoraIndex::LoraIndex(const std::vector<LoraSpec> &specs) {
         throw std::runtime_error("Mismatched LoRA dtypes for " + k + " in " +
                                  spec.path);
       }
-      WeightDType ldt;
-      if (am.dtype == TensorDType::F16) {
-        ldt = WeightDType::F16;
-      } else if (am.dtype == TensorDType::BF16) {
-        ldt = WeightDType::BF16;
-      } else if (am.dtype == TensorDType::F32) {
-        ldt = WeightDType::F32;
-      } else {
+      if (am.dtype != TensorDType::F16 && am.dtype != TensorDType::BF16 &&
+          am.dtype != TensorDType::F32) {
         throw std::runtime_error("Unsupported LoRA dtype for " + k + " in " +
                                  spec.path);
       }
+      const TensorDType ldt = am.dtype;
 
       const int rank = static_cast<int>(am.shape[0]);
       float scale = spec.strength;
@@ -827,7 +822,7 @@ load_bf16_linear_with_loras(DeviceId dev, cublasHandle_t blas,
 gpu::Nvfp4PreparedWeight
 load_nvfp4_linear(DeviceId dev, cublasHandle_t blas, cudaStream_t stream,
                   const SafeTensorsFile &st, const std::string &base_key,
-                  const LoraIndex *loras, gpu::Nvfp4ActMode act_mode,
+                  const LoraIndex *loras, gpu::Nvfp4LinearMode act_mode,
                   WeightLoadScratch &scratch) {
   const std::string wkey = base_key + ".weight";
   const std::string skey = base_key + ".weight_scale";
@@ -895,7 +890,7 @@ namespace {
 gpu::Nvfp4PreparedWeight
 quantize_dev_f32_to_nvfp4(DeviceId dev, cudaStream_t stream,
                           const float *d_src_f32, int rows, int cols,
-                          gpu::Nvfp4ActMode mode, WeightLoadScratch &scratch) {
+                          gpu::Nvfp4LinearMode mode, WeightLoadScratch &scratch) {
   ensure_buf(scratch.d_scale_2, dev, 1);
   if (scratch.pinned_scale_2.size() < 1) {
     scratch.pinned_scale_2 = gpu::PinnedBuffer<float>(1);
@@ -923,7 +918,7 @@ load_nvfp4_lora_group_impl(DeviceId dev, cudaStream_t stream,
                            const std::array<std::string, N> &base_keys,
                            int in_features,
                            const std::array<int, N> &out_features,
-                           const std::array<gpu::Nvfp4ActMode, N> &b_modes,
+                           const std::array<gpu::Nvfp4LinearMode, N> &b_modes,
                            const LoraIndex *loras, WeightLoadScratch &scratch) {
   Nvfp4LoraGroup<N> grp;
   if (loras == nullptr) {
@@ -996,7 +991,7 @@ load_nvfp4_lora_group_impl(DeviceId dev, cudaStream_t stream,
     struct SliceRef {
       std::size_t a_off;
       std::size_t b_off;
-      WeightDType dtype;
+      TensorDType dtype;
       int rank;
       float scale;
     };
@@ -1040,7 +1035,7 @@ load_nvfp4_lora_group_impl(DeviceId dev, cudaStream_t stream,
 
   grp.a_fused = quantize_dev_f32_to_nvfp4(
       dev, stream, scratch.f32_lora_a.data(),
-      static_cast<int>(N) * padded_rank, in_features, gpu::Nvfp4ActMode::W4A8,
+      static_cast<int>(N) * padded_rank, in_features, gpu::Nvfp4LinearMode::W4A8,
       scratch);
   return grp;
 }
@@ -1050,7 +1045,7 @@ load_nvfp4_lora_group_impl(DeviceId dev, cudaStream_t stream,
 Nvfp4LoraLayer load_nvfp4_lora_layer(DeviceId dev, cudaStream_t stream,
                                      const std::string &base_key,
                                      int in_features, int out_features,
-                                     gpu::Nvfp4ActMode b_mode,
+                                     gpu::Nvfp4LinearMode b_mode,
                                      const LoraIndex *loras,
                                      WeightLoadScratch &scratch) {
   auto grp = load_nvfp4_lora_group_impl<1>(dev, stream, {base_key}, in_features,
@@ -1067,7 +1062,7 @@ Nvfp4LoraGroup<2>
 load_nvfp4_lora_group2(DeviceId dev, cudaStream_t stream,
                        const std::array<std::string, 2> &base_keys,
                        int in_features, const std::array<int, 2> &out_features,
-                       const std::array<gpu::Nvfp4ActMode, 2> &b_modes,
+                       const std::array<gpu::Nvfp4LinearMode, 2> &b_modes,
                        const LoraIndex *loras, WeightLoadScratch &scratch) {
   return load_nvfp4_lora_group_impl<2>(dev, stream, base_keys, in_features,
                                        out_features, b_modes, loras, scratch);
@@ -1077,7 +1072,7 @@ Nvfp4LoraGroup<4>
 load_nvfp4_lora_group4(DeviceId dev, cudaStream_t stream,
                        const std::array<std::string, 4> &base_keys,
                        int in_features, const std::array<int, 4> &out_features,
-                       const std::array<gpu::Nvfp4ActMode, 4> &b_modes,
+                       const std::array<gpu::Nvfp4LinearMode, 4> &b_modes,
                        const LoraIndex *loras, WeightLoadScratch &scratch) {
   return load_nvfp4_lora_group_impl<4>(dev, stream, base_keys, in_features,
                                        out_features, b_modes, loras, scratch);

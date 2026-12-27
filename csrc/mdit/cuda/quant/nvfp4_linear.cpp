@@ -1,20 +1,20 @@
-#include "cuda/nvfp4_linear.hpp"
+#include "cuda/quant/nvfp4_linear.hpp"
 
-#include "cuda/nvfp4.hpp"
+#include "cuda/quant/nvfp4.hpp"
 #include "cuda/runtime.hpp"
 
 #include <stdexcept>
 
 namespace mdit::gpu {
 
-ActFormat nvfp4_act_format(GpuArch arch, Nvfp4ActMode mode) {
+ActFormat nvfp4_act_format(GpuArch arch, Nvfp4LinearMode mode) {
   return dispatch_gpu_arch(arch, [&]<GpuArch ARCH>() -> ActFormat {
     return Nvfp4ArchOps<ARCH>::act_format(mode);
   });
 }
 
 Nvfp4PreparedWeight
-prepare_nvfp4_weight(DeviceId device, cudaStream_t stream, Nvfp4ActMode mode,
+prepare_nvfp4_weight(DeviceId device, cudaStream_t stream, Nvfp4LinearMode mode,
                      DeviceBuffer<std::uint8_t> &packed,
                      DeviceBuffer<std::uint8_t> &scales_e4m3, float scale_2,
                      int in_features, int out_features) {

@@ -1,8 +1,7 @@
 #include "mdit-recipes/moss_image/i2i.hpp"
 
-#include "cuda/arch_dispatch.hpp"
-#include "cuda/dit_ops.hpp"
 #include "cuda/runtime.hpp"
+#include "cuda/sampler.hpp"
 
 #include <nvtx3/nvToolsExt.h>
 
@@ -368,10 +367,10 @@ I2IResult I2IRecipe::generate(const I2IRequest &req,
           percent_to_sigma_discrete_flow(req.shift, 1.0e-4));
     }
 
-    gpu::fill_seeded_normal_f32(stream_.get(), latent.data(), latent_elems,
+    gpu::fill_seeded_normal(stream_.get(), latent.data(), latent_elems,
                                 req.seed);
     if (need_sdedit && req.denoise <= 0.9999F) {
-      gpu::flow_init_sdedit_f32(stream_.get(), init_latent.data(),
+      gpu::flow_init_sdedit(stream_.get(), init_latent.data(),
                                 latent.data(), latent_elems, sigmas[0]);
       latent = std::move(init_latent);
     } else {
@@ -396,14 +395,8 @@ I2IResult I2IRecipe::generate(const I2IRequest &req,
     const double sigma_slg_end =
         percent_to_sigma_discrete_flow(req.shift, req.slg_end_percent);
 
-#ifdef _WIN32
-    const int graph_max_tokens =
-        (gpu::query_device_arch(dev_) == gpu::GpuArch::SM86) ? 6144 : 12288;
-    const bool use_graph = req.use_cuda_graph && (req.steps >= 2) &&
-                           ((img_tokens + ref_kv.ref_tokens) <= graph_max_tokens);
-#else
-    const bool use_graph = req.use_cuda_graph && (req.steps >= 2);
-#endif
+    const bool has_kernel_timeout = gpu::device_has_kernel_timeout(dev_);
+    bool use_graph = req.use_cuda_graph && (req.steps >= 2);
 
     const models::MossRefKV *ref_kv_ptr =
         (ref_kv.ref_tokens > 0) ? &ref_kv : nullptr;
@@ -472,11 +465,11 @@ I2IResult I2IRecipe::generate(const I2IRequest &req,
       if (req.sampler == SamplerType::EULER) {
         const float dt = sigma_next - sigma;
         if (use_cfg) {
-          gpu::flow_euler_cfg_step_f32(stream_.get(), latent.data(),
+          gpu::flow_euler_cfg_step(stream_.get(), latent.data(),
                                        v_cond.data(), v_uncond.data(),
                                        latent_elems, req.cfg_scale, dt);
         } else {
-          gpu::flow_euler_step_f32(stream_.get(), latent.data(), v_cond.data(),
+          gpu::flow_euler_step(stream_.get(), latent.data(), v_cond.data(),
                                    latent_elems, dt);
         }
       } else {
@@ -530,12 +523,12 @@ I2IResult I2IRecipe::generate(const I2IRequest &req,
             const std::uint64_t step_seed =
                 req.seed ^ (0x9E3779B97F4A7C15ULL *
                             static_cast<std::uint64_t>(s + 1));
-            gpu::fill_seeded_normal_f32(stream_.get(), step_noise.data(),
+            gpu::fill_seeded_normal(stream_.get(), step_noise.data(),
                                         latent_elems, step_seed);
           }
         }
 
-        gpu::er_sde_cfg_step_f32(
+        gpu::er_sde_cfg_step(
             stream_.get(), latent.data(), v_cond.data(),
             use_cfg ? v_uncond.data() : nullptr, old_denoised.data(),
             old_denoised_d.data(),
@@ -546,6 +539,12 @@ I2IResult I2IRecipe::generate(const I2IRequest &req,
 
       stream_.synchronize();
       const double step_ms = elapsed_ms(ts0, Clock::now());
+      if (s == 0 && use_graph && has_kernel_timeout) {
+        const double single_graph_ms = use_cfg ? (step_ms * 0.5) : step_ms;
+        if (single_graph_ms >= gpu::KERNEL_TIMEOUT_CUDA_GRAPH_MAX_MS) {
+          use_graph = false;
+        }
+      }
       const double prog =
           0.13 +
           0.79 * (static_cast<double>(s + 1) / static_cast<double>(req.steps));

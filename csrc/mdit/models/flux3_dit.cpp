@@ -1,6 +1,7 @@
 #include "models/flux3_dit.hpp"
 
 #include "cuda/arch_dispatch.hpp"
+#include "cuda/dit/flux3.hpp"
 #include "cuda/runtime.hpp"
 
 #include <algorithm>
@@ -40,8 +41,8 @@ Flux3DiT::BlockWeights Flux3DiT::load_block(cublasHandle_t blas,
   blk.is_nvfp4 = st.has(prefix + ".q_proj.weight_scale");
   if (blk.is_nvfp4) {
     // SM120: Hybrid W4A4/W4A8-FP8; SM89: W4A8-FP8; SM86: W4A8-INT8.
-    const gpu::Nvfp4ActMode main_mode = policy_.nvfp4_smooth_mode;
-    const gpu::Nvfp4ActMode out_mode = policy_.nvfp4_sensitive_mode;
+    const gpu::Nvfp4LinearMode main_mode = policy_.nvfp4_smooth_mode;
+    constexpr gpu::Nvfp4LinearMode out_mode = gpu::Nvfp4LinearMode::W4A8;
     blk.w_q = load_nvfp4_linear(dev_, blas, stream, st, prefix + ".q_proj",
                                 nullptr, main_mode, scratch);
     blk.w_k = load_nvfp4_linear(dev_, blas, stream, st, prefix + ".k_proj",
@@ -300,7 +301,7 @@ Flux3Conditioning Flux3DiT::prepare_conditioning(
     std::size_t tok_off = 0;
     for (const auto &r : refs) {
       const int r_tok = r.lat_h * r.lat_w;
-      gpu::nchw_f32_to_nhwc_bf16(stream, r.data_nchw_f32, ref_nhwc.data(),
+      gpu::nchw_to_nhwc(stream, r.data_nchw_f32, ref_nhwc.data(),
                                  cfg_.in_channels, r.lat_h, r.lat_w);
       gpu::bf16_linear(blas, stream, ref_nhwc.data(), emb_in_image_cond_.data(),
                        nullptr,
@@ -348,59 +349,17 @@ void Flux3DiT::run_block(
   const gpu::AttentionWorkspace attn_ws = ws.attn_ws();
 
   auto run_attention = [&]() {
-    if (policy_.has_fp8_tc) {
-      gpu::per_head_rmsnorm_rope_to_fp8_k(
-          stream, ws.k_buf, blk.k_norm.data(), rope_cos, rope_sin, ws.k_fp8,
-          ws.k_sc, rows, cfg_.num_heads, cfg_.head_dim, cfg_.norm_eps,
-          gpu::RopeLayout::INTERLEAVED);
-      gpu::prequant_v_fp8(ws.v_buf, attn_ws, 1, rows, cfg_.num_heads, stream);
-      if (arch_ == gpu::GpuArch::SM89) {
-        gpu::flash_attention_d128_rope_sm89(
-            ws.q_buf, blk.q_norm.data(), rope_cos, rope_sin, cfg_.norm_eps,
-            nullptr, ws.attn_out_bf16.data(), attn_ws, 1, rows, rows,
-            cfg_.num_heads, cfg_.num_heads, gpu::GateMode::NONE, stream);
-      } else if (arch_ == gpu::GpuArch::SM120) {
-        gpu::flash_attention_d128_rope_sm120(
-            ws.q_buf, blk.q_norm.data(), rope_cos, rope_sin, cfg_.norm_eps,
-            nullptr, ws.attn_out_bf16.data(), attn_ws, 1, rows, rows,
-            cfg_.num_heads, cfg_.num_heads, gpu::GateMode::NONE, stream);
-      } else {
-        gpu::per_head_rmsnorm_rope_inplace(
-            stream, ws.q_buf, blk.q_norm.data(), rope_cos, rope_sin, rows,
-            cfg_.num_heads, cfg_.head_dim, cfg_.norm_eps,
-            gpu::RopeLayout::INTERLEAVED);
-        gpu::flash_attention_d128_bf16(
-            ws.q_buf, nullptr, nullptr, nullptr, ws.attn_out_bf16.data(),
-            attn_ws, 1, rows, rows, cfg_.num_heads, cfg_.num_heads,
-            gpu::GateMode::NONE, /*causal=*/false, /*prequantized_kv=*/true,
-            stream);
-      }
-    } else if (arch_ == gpu::GpuArch::SM86 && rows >= 256) {
-      gpu::flash_attention_d128_rope_sm86(
-          ws.q_buf, ws.k_buf, ws.v_buf, blk.q_norm.data(), blk.k_norm.data(),
-          rope_cos, rope_sin, cfg_.norm_eps, nullptr, ws.attn_out_bf16.data(),
-          attn_ws, 1, rows, rows, cfg_.num_heads, cfg_.num_heads,
-          gpu::GateMode::NONE, stream);
-    } else {
-      gpu::per_head_rmsnorm_rope_inplace(
-          stream, ws.q_buf, blk.q_norm.data(), rope_cos, rope_sin, rows,
-          cfg_.num_heads, cfg_.head_dim, cfg_.norm_eps,
-          gpu::RopeLayout::INTERLEAVED);
-      gpu::per_head_rmsnorm_rope_inplace(
-          stream, ws.k_buf, blk.k_norm.data(), rope_cos, rope_sin, rows,
-          cfg_.num_heads, cfg_.head_dim, cfg_.norm_eps,
-          gpu::RopeLayout::INTERLEAVED);
-      gpu::flash_attention_d128_bf16(
-          ws.q_buf, ws.k_buf, ws.v_buf, nullptr, ws.attn_out_bf16.data(),
-          attn_ws, 1, rows, rows, cfg_.num_heads, cfg_.num_heads,
-          gpu::GateMode::NONE, /*causal=*/false, /*prequantized_kv=*/false,
-          stream);
-    }
+    gpu::flash_attention_d128_qk_rope(
+        ws.q_buf, ws.k_buf, ws.v_buf, blk.q_norm.data(), blk.k_norm.data(),
+        rope_cos, rope_sin, cfg_.norm_eps, gpu::RopeLayout::INTERLEAVED,
+        nullptr, ws.attn_out_bf16.data(), attn_ws, 1, rows, rows,
+        cfg_.num_heads, cfg_.num_heads, gpu::GateMode::NONE, /*causal=*/false,
+        stream);
   };
 
   if (!blk.is_nvfp4) {
     // Native BF16 block (first image block, all 5 text blocks, last 4 single blocks)
-    gpu::layernorm_adaln_spans_bf16(
+    gpu::layernorm_adaln_spans(
         stream, x, prev_res, prev_gate_a, prev_gate_b, scale_a, shift_a,
         split_row, scale_b, shift_b, ws.x_mod_bf16.data(), rows, H,
         cfg_.norm_eps, split_row2, prev_gate_c, scale_c, shift_c);
@@ -421,7 +380,7 @@ void Flux3DiT::run_block(
     // Attention scratch is now dead; run SwiGLU MLP using aliased mlp_in/mlp_act.
     gpu::bf16_linear(blas, stream, ws.x_mod_bf16.data(), blk.bf16_mlp_in.data(),
                      nullptr, ws.mlp_in_bf16, rows, H, 2 * M);
-    gpu::swiglu_concat_bf16(stream, ws.mlp_in_bf16, ws.mlp_act_bf16, rows, M);
+    gpu::swiglu_concat(stream, ws.mlp_in_bf16, ws.mlp_act_bf16, rows, M);
     bf16_linear_add(blas, stream, ws.mlp_act_bf16, blk.bf16_mlp_out.data(),
                     ws.out_buf.data(), rows, M, H);
     return;
@@ -429,9 +388,9 @@ void Flux3DiT::run_block(
 
   // NVFP4 block (content_mode_blocks.image.1..4 and single_blocks.0..23):
   // SM120: Hybrid W4A4/W4A8-FP8; SM89: W4A8-FP8; SM86: W4A8-INT8.
-  const gpu::Nvfp4ActMode main_mode = policy_.nvfp4_smooth_mode;
+  const gpu::Nvfp4LinearMode main_mode = policy_.nvfp4_smooth_mode;
   const gpu::ActFormat main_fmt = policy_.nvfp4_smooth_act_fmt;
-  const gpu::Nvfp4ActMode out_mode = policy_.nvfp4_sensitive_mode;
+  constexpr gpu::Nvfp4LinearMode out_mode = gpu::Nvfp4LinearMode::W4A8;
   const gpu::ActFormat out_fmt = policy_.w4a8_act_fmt;
 
   gpu::fused_layernorm_adaln_quant_spans(
@@ -454,7 +413,7 @@ void Flux3DiT::run_block(
   run_attention();
 
   const gpu::QuantizedActView attn_act = ws.act_out_attn.view();
-  gpu::quantize_rows_bf16(stream, out_fmt, ws.attn_out_bf16.data(), attn_act,
+  gpu::quantize_rows(stream, out_fmt, ws.attn_out_bf16.data(), attn_act,
                           rows, H);
 
   bool fused_mlp = false;
@@ -512,10 +471,10 @@ void Flux3DiT::forward_step_ptr(cublasHandle_t blas, cudaStream_t stream,
   // 1. Timestep & flow-map embeddings (d_step_params: [sigma*1000, target*1000, 0.0]).
   auto run_time_mlp = [&](const float *d_t, const __nv_bfloat16 *w0,
                           const __nv_bfloat16 *w1, __nv_bfloat16 *out) {
-    gpu::flux_timestep_embed_ptr_bf16(stream, d_t, ws.t_emb.data(), 256);
+    gpu::sinusoidal_timestep_embed_ptr(stream, d_t, ws.t_emb.data(), 256);
     gpu::bf16_linear(blas, stream, ws.t_emb.data(), w0, nullptr,
                      ws.t_hidden.data(), 1, 256, H);
-    gpu::silu_bf16_inplace(stream, ws.t_hidden.data(), H);
+    gpu::silu_inplace(stream, ws.t_hidden.data(), H);
     gpu::bf16_linear(blas, stream, ws.t_hidden.data(), w1, nullptr, out, 1, H,
                      H);
   };
@@ -527,9 +486,9 @@ void Flux3DiT::forward_step_ptr(cublasHandle_t blas, cudaStream_t stream,
   if (cfg_.flow_map) {
     run_time_mlp(d_step_params + 1, ref_time_in_w0_.data(),
                  ref_time_in_w1_.data(), ws.vec_target.data());
-    gpu::vec_add_bf16(stream, ws.vec_img.data(), ws.vec_target.data(),
+    gpu::vec_add(stream, ws.vec_img.data(), ws.vec_target.data(),
                       ws.vec_img.data(), H);
-    gpu::vec_add_bf16(stream, ws.vec_zero.data(), ws.vec_target.data(),
+    gpu::vec_add(stream, ws.vec_zero.data(), ws.vec_target.data(),
                       ws.vec_zero.data(), H);
   }
 
@@ -539,7 +498,7 @@ void Flux3DiT::forward_step_ptr(cublasHandle_t blas, cudaStream_t stream,
                                       sizeof(__nv_bfloat16),
                                   cudaMemcpyDeviceToDevice, stream),
                   "Copy vec_img for silu");
-  gpu::silu_bf16_inplace(stream, ws.vec_silu.data(), H);
+  gpu::silu_inplace(stream, ws.vec_silu.data(), H);
   gpu::bf16_linear(blas, stream, ws.vec_silu.data(), early_mod_img_lin_.data(),
                    nullptr, ws.early_mod_img.data(), 1, H, 3 * H);
   gpu::bf16_linear(blas, stream, ws.vec_silu.data(), single_mod_img_lin_.data(),
@@ -552,7 +511,7 @@ void Flux3DiT::forward_step_ptr(cublasHandle_t blas, cudaStream_t stream,
                                       sizeof(__nv_bfloat16),
                                   cudaMemcpyDeviceToDevice, stream),
                   "Copy vec_zero for silu");
-  gpu::silu_bf16_inplace(stream, ws.vec_silu.data(), H);
+  gpu::silu_inplace(stream, ws.vec_silu.data(), H);
   gpu::bf16_linear(blas, stream, ws.vec_silu.data(), early_mod_txt_lin_.data(),
                    nullptr, ws.early_mod_txt.data(), 1, H, 3 * H);
   gpu::bf16_linear(blas, stream, ws.vec_silu.data(), single_mod_txt_lin_.data(),
@@ -623,7 +582,7 @@ void Flux3DiT::forward_step_ptr(cublasHandle_t blas, cudaStream_t stream,
               txt_len, nullptr, nullptr, txt_rope_cos, txt_rope_sin, txt_len,
               ws);
   }
-  gpu::gated_residual_add_bf16(stream, txt_ptr, ws.out_buf.data(), e_txt_gate,
+  gpu::gated_residual_add(stream, txt_ptr, ws.out_buf.data(), e_txt_gate,
                                txt_len, H);
 
   // 2b. Reference image_cond early stream (5 NVFP4 blocks) into joint[img .. img+ref].
@@ -642,12 +601,12 @@ void Flux3DiT::forward_step_ptr(cublasHandle_t blas, cudaStream_t stream,
                 e_cond_shift, ref_tokens, nullptr, nullptr, ref_rope_cos,
                 ref_rope_sin, ref_tokens, ws);
     }
-    gpu::gated_residual_add_bf16(stream, ref_ptr, ws.out_buf.data(),
+    gpu::gated_residual_add(stream, ref_ptr, ws.out_buf.data(),
                                  e_cond_gate, ref_tokens, H);
   }
 
   // 3. Image input projection + early stream (5 blocks) into joint[0..img_tokens].
-  gpu::nchw_f32_to_nhwc_bf16(stream, latent_in_f32, ws.lat_io.data(),
+  gpu::nchw_to_nhwc(stream, latent_in_f32, ws.lat_io.data(),
                              cfg_.in_channels, cond.lat_h, cond.lat_w);
   gpu::bf16_linear(blas, stream, ws.lat_io.data(), emb_in_image_.data(),
                    nullptr, img_ptr, img_tokens, cfg_.in_channels, H);
@@ -658,7 +617,7 @@ void Flux3DiT::forward_step_ptr(cublasHandle_t blas, cudaStream_t stream,
               img_tokens, nullptr, nullptr, img_rope_cos, img_rope_sin,
               img_tokens, ws);
   }
-  gpu::gated_residual_add_bf16(stream, img_ptr, ws.out_buf.data(), e_img_gate,
+  gpu::gated_residual_add(stream, img_ptr, ws.out_buf.data(), e_img_gate,
                                img_tokens, H);
 
   // 4. Joint single-stream blocks (28 blocks over [image, (image_cond), text]).
@@ -683,19 +642,19 @@ void Flux3DiT::forward_step_ptr(cublasHandle_t blas, cudaStream_t stream,
     }
   }
   // Only image tokens are consumed by final_layer.image.
-  gpu::gated_residual_add_bf16(stream, img_ptr, ws.out_buf.data(), s_img_gate,
+  gpu::gated_residual_add(stream, img_ptr, ws.out_buf.data(), s_img_gate,
                                img_tokens, H);
 
   // 5. Final Layer (image tokens only).
   const __nv_bfloat16 *final_shift = ws.final_mod_img.data();
   const __nv_bfloat16 *final_scale = ws.final_mod_img.data() + H;
-  gpu::layernorm_adaln_spans_bf16(stream, img_ptr, nullptr, nullptr, nullptr,
+  gpu::layernorm_adaln_spans(stream, img_ptr, nullptr, nullptr, nullptr,
                                   final_scale, final_shift, img_tokens, nullptr,
                                   nullptr, ws.x_mod_bf16.data(), img_tokens, H,
                                   cfg_.norm_eps);
   gpu::bf16_linear(blas, stream, ws.x_mod_bf16.data(), final_linear_.data(),
                    nullptr, ws.lat_io.data(), img_tokens, H, cfg_.in_channels);
-  gpu::nhwc_bf16_to_nchw_f32(stream, ws.lat_io.data(), velocity_out_f32,
+  gpu::nhwc_to_nchw(stream, ws.lat_io.data(), velocity_out_f32,
                              cfg_.in_channels, cond.lat_h, cond.lat_w);
 }
 

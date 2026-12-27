@@ -73,20 +73,21 @@ enum class GpuArch : std::uint16_t { SM86 = 86, SM89 = 89, SM120 = 120 };
 
 ## 4. 通用 DiT 与 VAE 融合算子
 
-### 4.1 DiT 融合算子（`dit_ops.hpp / .cu`）
+### 4.1 DiT、采样器与模型专属融合算子（`dit/*` / `sampler` / `text/*`）
 - **跨块残差 + 归一化 + AdaLN + 动态量化**（统一支持 `ActFormat::{NVFP4, FP8, INT8}`）：
-  - `fused_residual_rmsnorm_adaln_quant`（Krea 2 零中心化 RMSNorm）。
-  - `layernorm_adaln_spans_bf16` / `fused_layernorm_adaln_quant_spans`（FLUX.3 无权重 LayerNorm，支持 2-span 调制参数 `[image, text]` 与上一块门控残差融合 `x += prev_res * prev_gate`）。
+  - `fused_residual_rmsnorm_adaln_quant`（`dit/common`，通用 RMSNorm + AdaLN + 动态量化）与 `fused_residual_rmsnorm_adaln_quant_dual`（`dit/krea2`，单遍同时产出 NVFP4 + FP8）。
+  - `layernorm_adaln_spans` / `fused_layernorm_adaln_quant_spans`（`dit/flux3`，FLUX.3 无权重 LayerNorm，支持 2/3-span 调制参数 `[image, ref, text]` 与上一块门控残差融合 `x += prev_res * prev_gate`）。
   - SM86 `ActFormat::INT8` 暂存区（`QuantizedActScratch`）自动按 128 行对齐填充并置 `row_padded_128 = true`，使 `BK=128` GEMM/LoRA 走无分支 `cp.async.cg`；`quantize_rows_i8_vec4` 对 `columns <= 8192` 采用寄存器缓存单遍读取 DRAM。
-- **单遍 QK-Norm + RoPE + KV 预量化**：`per_head_rmsnorm_rope_inplace`（Q 及 SM86 K）与 `per_head_rmsnorm_rope_to_fp8_k`（SM89/SM120 K 融合 FP8 预量化），统一支持 `INTERLEAVED`（Krea 2 / FLUX.3）与 `SPLIT_HALF`（Qwen3-VL），支持 1D 常规/右填充（pad 位置映射为 `pos=1`）、3D 图像+文本 RoPE、以及 FLUX.3 4D RoPE（`axes=[32,32,32,32]`，`image_rope_scale=0.5`）；SM86 长序列通过 `compute_kv_stats_sm86_kernel` + `prequant_kv_sage_sm86_kernel` 完成 K/V 通道均值平滑与 INT8 预量化。
-- **激活与量化融合**：`fused_swiglu_quant`（拼接 `[gate, up]`）、`fused_swiglu_quant_split`（分离 `gate`/`up`）与 `split_quantize_rows_w4a8` 统一支持 `NVFP4` / `FP8` / `INT8`；另有 `swiglu_split_bf16` 专供 SM86 Qwen3-VL `W8A16` 路径。
-- **静态 CUDA Graph 设备指针原语**：`flux_timestep_embed_ptr_bf16` 与 `flow_euler_step_ptr_f32` 直接从设备内存读取 `sigma`、`target_sigma`、`dt`，使整个去噪循环只需捕获 1 份静态图并在各步间通过 16 字节异步 H2D 更新标量参数即可复用。
+- **单遍 QK-Norm + RoPE + KV 预量化**：`flash_attention_d128_qk_rope` 通过 `dispatch_gpu_arch` 统一分派到各架构最优融合路径——SM89/SM120 执行 `per_head_rmsnorm_rope_to_fp8_k` + V 预量化 + 融合 Q-RoPE FP8 FA2（非因果交错 RoPE）；SM86 长序列通过 `sm86::compute_kv_stats_split_kernel` + `sm86::prequant_kv_sage_kernel` 完成 K-RoPE 与 K/V 通道均值平滑 + INT8 预量化并直跑融合 Q-RoPE SageAttention，短序列或因果注意力自动回退精确 BF16 FA2。各模型专属多轴 RoPE 生成位于 `dit/{krea2,flux3,moss}.cu`，通用 1D 常规/右填充 RoPE 位于 `dit/common.cu`。
+- **激活与量化融合**：`fused_swiglu_quant`（拼接 `[gate, up]`）、`fused_swiglu_quant_split`（分离 `gate`/`up`）与 `split_quantize_rows_w4a8` 统一支持 `NVFP4` / `FP8` / `INT8`；另有 `swiglu_split` 专供 SM86 Qwen3-VL `W8A16` 路径，`situ_split` 与 `split_qkv_rmsnorm_rope_128` 位于 `dit/moss.cu`。
+- **静态 CUDA Graph 设备指针与采样器原语**：`sinusoidal_timestep_embed_ptr`（`dit/common`）与 `flow_euler_step_ptr` / `flow_euler_cfg_step_ptr` / `er_sde_cfg_step`（`sampler`）直接从设备内存读取 `sigma`、`target_sigma`、`dt`，使整个去噪循环只需捕获 1 份静态图并在各步间通过 16 字节异步 H2D 更新标量参数即可复用。
 
-### 4.2 2D NHWC Implicit-GEMM VAE 算子（`vae_ops.hpp / .cu`）
-- **通用 2D `3×3` Conv（BF16 / FP16 双 `HalfTraits` 模板）**：`conv2d_3x3_implicit_gemm_kernel<HalfT, HAS_RESIDUAL, STRIDE, BN>` 采用 3-stage `cp.async` 流水线（输入 `cp.async.ca` 保留 L1 空间复用，权重 `cp.async.cg` 绕过 L1 避免挤占，42/48 KiB 静态 SMEM + `MaxShared` 2 CTAs/SM）、`c_blk` 内循环 / `tap` 外循环、预计算 9-bit `a_tap_mask` 与 `a_center` 指针、1D `SWIZZLE_GROUP_M=8` L2 CTA 调度，以及 **`BN ∈ {96, 128}`** 通道自适应分派（消除 Wan2.1 VAE `96`/`192` 通道 25% 填充浪费）；全部 36 个（12 实例化 × 3 架构）内核严格 **`0 / 0` spill**，在 RTX 3080 上 `ncu` 实测 Flux2 `128→128` / `256→256` 达 **`84.75%–86.67% TC SOL`**（`93.7–106.8 TFLOPS`），Stride-2 达 **`92.20% DRAM SOL`**，Wan2.1 `96→96` / `192→192` 吞吐提升 **+40%–50%**。首尾 3 通道另有寄存器/SMEM 特化核 `conv2d_3x3_in3` / `conv2d_3x3_out3`。
-- **多家族 VAE 归一化支持**：
-  - `wan_rmsnorm_nhwc` + `wan_unscale_nchw_to_nhwc`（Wan2.1 VAE 像素级 RMSNorm）。
-  - `groupnorm32_nhwc`（16B `uint4` 合并单遍统计归约 + 向量化应用与可选融合 SiLU）与 `flux2_bn_unpatchify_nchw_to_nhwc` / `finalize_flux2_latent_f32`（FLUX.2 VAE）。
+### 4.2 2D NHWC Implicit-GEMM VAE 算子（`vae/{common,wan,flux2}`）
+- **通用 2D `3×3` Conv（BF16 / FP16 双 `HalfTraits` 模板，定义于 `dtype_dispatch.hpp`）**：`conv2d_3x3_implicit_gemm_kernel<HalfT, HAS_RESIDUAL, STRIDE, BN>` 采用 3-stage `cp.async` 流水线（输入 `cp.async.ca` 保留 L1 空间复用，权重 `cp.async.cg` 绕过 L1 避免挤占，42/48 KiB 静态 SMEM + `MaxShared` 2 CTAs/SM）、`c_blk` 内循环 / `tap` 外循环、预计算 9-bit `a_tap_mask` 与 `a_center` 指针、1D `SWIZZLE_GROUP_M=8` L2 CTA 调度，以及 **`BN ∈ {96, 128}`** 通道自适应分派（消除 Wan2.1 VAE `96`/`192` 通道 25% 填充浪费）；全部 36 个（12 实例化 × 3 架构）内核严格 **`0 / 0` spill**，在 RTX 3080 上 `ncu` 实测 Flux2 `128→128` / `256→256` 达 **`84.75%–86.67% TC SOL`**（`93.7–106.8 TFLOPS`），Stride-2 达 **`92.20% DRAM SOL`**，Wan2.1 `96→96` / `192→192` 吞吐提升 **+40%–50%**。首尾 3 通道另有寄存器/SMEM 特化核 `conv2d_3x3_in3` / `conv2d_3x3_out3`。
+- **多家族 VAE 归一化与边界算子**：
+  - `vae/wan`：`wan_rmsnorm_nhwc`、`wan_unscale_nchw_to_nhwc`、`finalize_wan_latent`（Wan2.1 VAE 像素级 RMSNorm 与 latent 标准化）。
+  - `vae/flux2`：`flux2_bn_unpatchify_nchw_to_nhwc`、`finalize_flux2_latent`（FLUX.2 BatchNorm 与 2×2 patchify/unpatchify）。
+  - `vae/common`：`groupnorm32_nhwc`（16B `uint4` 合并单遍统计归约 + 向量化应用与可选融合 SiLU）、`vae_mid_attention_nhwc`（通用单头空间自注意力）与均匀分块羽化合成。
 - **均匀分块羽化合成**：`compute_tile_starts` 在最小分块数内将所有分块起点均匀分布在 `[0, total - tile_size]` 并按相邻分块实际重叠宽度设置羽化带（`2048×2048` 512px 羽化、`4096×4096` 256px 羽化，零额外分块），彻底消除空间 `GroupNorm32` VAE（如 FLUX.2）在 2K/4K 高对比场景下的分块亮度接缝。
 
 ---

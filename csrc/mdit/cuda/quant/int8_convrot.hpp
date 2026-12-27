@@ -19,7 +19,7 @@ void convrot256_host_inplace(float *data, int rows, int cols);
 // Standalone ConvRot256 + per-row dynamic INT8 quantization on BF16 [rows, cols].
 // `cols` must be a positive multiple of 256 (<= 12288).
 // If `padded_rows > rows`, rows [rows..padded_rows) are zero-filled.
-void convrot256_quant_rows_i8(cudaStream_t stream, const __nv_bfloat16 *x_bf16,
+void convrot256_quant_rows(cudaStream_t stream, const __nv_bfloat16 *x_bf16,
                               std::int8_t *out_i8, float *out_row_scales,
                               int rows, int cols, int padded_rows);
 
@@ -27,7 +27,7 @@ void convrot256_quant_rows_i8(cudaStream_t stream, const __nv_bfloat16 *x_bf16,
 //   h = RMSNorm(x, norm_w, eps) * (1 + mod_scale) + mod_shift
 //   out_i8, out_row_scales = quant_rowwise_i8(ConvRot256(h))
 // Used by MOSSImage DiT blocks (standard RMSNorm, no +1 on norm_w).
-void fused_rmsnorm_adaln_convrot256_quant_i8(
+void fused_rmsnorm_adaln_convrot256_quant(
     cudaStream_t stream, const __nv_bfloat16 *x_bf16,
     const __nv_bfloat16 *norm_w, const __nv_bfloat16 *mod_scale,
     const __nv_bfloat16 *mod_shift, std::int8_t *out_i8, float *out_row_scales,
@@ -37,21 +37,21 @@ void fused_rmsnorm_adaln_convrot256_quant_i8(
 // + ConvRot256 + row-wise INT8 quantization:
 //   h = (4 * tanh(gate/4) * sigmoid(gate)) * (25 * tanh(hidden/25))
 //   out_i8, out_row_scales = quant_rowwise_i8(ConvRot256(h))
-void fused_situ_convrot256_quant_i8(cudaStream_t stream,
+void fused_situ_convrot256_quant(cudaStream_t stream,
                                     const __nv_bfloat16 *up_gate_bf16,
                                     std::int8_t *out_i8, float *out_row_scales,
                                     int rows, int ffn_dim, int padded_rows);
 
 // Fused zero-centered RMSNorm ((1 + norm_w) * rmsnorm(x)) + ConvRot256 +
 // row-wise INT8 quantization (used by Qwen3.5-9B).
-void fused_rmsnorm_add1_convrot256_quant_i8(
+void fused_rmsnorm_add1_convrot256_quant(
     cudaStream_t stream, const __nv_bfloat16 *x_bf16,
     const __nv_bfloat16 *norm_w, std::int8_t *out_i8, float *out_row_scales,
     int rows, int cols, float eps, int padded_rows);
 
 // Fused split SwiGLU (silu(gate) * up) + ConvRot256 + row-wise INT8 quant
 // (used by Qwen3.5-9B MLP down_proj).
-void fused_swiglu_split_convrot256_quant_i8(
+void fused_swiglu_split_convrot256_quant(
     cudaStream_t stream, const __nv_bfloat16 *gate_bf16,
     const __nv_bfloat16 *up_bf16, std::int8_t *out_i8, float *out_row_scales,
     int rows, int cols, int padded_rows);
@@ -65,14 +65,14 @@ void unpack_w4a8_asym_to_i8(cudaStream_t stream, const std::int8_t *qdata,
 
 // Row-wise INT8 dequantize -> FP32 (for load-time ConvRot256 LoRA merge):
 //   out_f32[r, c] = float(w_i8[r, c]) * w_scale[r]   (K % 4 == 0).
-void dequant_i8_rowwise_to_f32(cudaStream_t stream, const std::int8_t *w_i8,
+void dequant_i8_rowwise(cudaStream_t stream, const std::int8_t *w_i8,
                                const float *w_scale, float *out_f32, int n,
                                int k);
 
 // Row-wise symmetric FP32 -> INT8 quantize (range [-127, 127], K % 4 == 0):
 //   out_scale[r] = max(amax(in_f32[r, :]) / 127.0F, 1e-30F)
 //   out_i8[r, c] = clamp(-127, 127, rint(in_f32[r, c] / out_scale[r]))
-void quant_f32_rowwise_to_i8(cudaStream_t stream, const float *in_f32,
+void quant_rowwise_to_i8(cudaStream_t stream, const float *in_f32,
                              std::int8_t *out_i8, float *out_scale, int n,
                              int k);
 
@@ -83,7 +83,7 @@ void quant_f32_rowwise_to_i8(cudaStream_t stream, const float *in_f32,
 //   out_bf16[m, n] = residual[m, n] + (res_gate ? res_gate[n] : 1) * val
 // Supports in-place `out_bf16 == residual`.
 // Requirements: K % 64 == 0, N % 16 == 0, A_i8 has at least padded rows.
-void int8_gemm_bf16(cudaStream_t stream, const std::int8_t *a_i8,
+void int8_gemm(cudaStream_t stream, const std::int8_t *a_i8,
                     const float *a_scales, const std::int8_t *w_i8,
                     const float *w_scales, const __nv_bfloat16 *bias,
                     const __nv_bfloat16 *residual,

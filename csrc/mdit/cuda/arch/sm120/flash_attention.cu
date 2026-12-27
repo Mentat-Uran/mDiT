@@ -11,7 +11,7 @@
 #include <stdexcept>
 
 namespace mdit::gpu {
-namespace {
+namespace sm120 {
 
 constexpr float LOG2_E = 1.4426950408889634F;
 constexpr float QK_FP8_RANGE = 8.0F;
@@ -60,7 +60,7 @@ template <auto KernelFn> void ensure_max_shared_carveout() {
 //     256 threads/CTA: 16 threads x uint4 (8 BF16s) across D=128, 16 token
 //     lanes per CTA over contiguous token chunks + BF16x2 vector max.
 // ============================================================================
-__global__ void reduce_v_head_scale_sm120_kernel(
+__global__ void reduce_v_head_scale_kernel(
     const __nv_bfloat16 *__restrict__ V, float *__restrict__ V_sc,
     int kv_tokens, int num_kv_heads) {
   constexpr int D = 128;
@@ -123,7 +123,7 @@ __global__ void reduce_v_head_scale_sm120_kernel(
 //     + 4-lane warp shuffle transpose -> 100% coalesced uint4 stores.
 // ============================================================================
 template <bool DO_K>
-__global__ void prequant_kv_fp8_sm120_kernel(
+__global__ void prequant_kv_fp8_kernel(
     const __nv_bfloat16 *__restrict__ K, const __nv_bfloat16 *__restrict__ V,
     std::uint8_t *__restrict__ K_fp8, float *__restrict__ K_sc,
     std::uint8_t *__restrict__ V_fp8_t, const float *__restrict__ V_sc,
@@ -352,7 +352,7 @@ __global__ void prequant_kv_fp8_sm120_kernel(
 //      into the Q prolog, eliminating the standalone Q-RoPE kernel & HBM pass.
 // ============================================================================
 template <GateMode GATE, bool CAUSAL, bool KV_ALIGNED, bool FUSED_Q_ROPE = false>
-__global__ __launch_bounds__(256, 2) void flash_attention_fp8_d128_sm120_kernel(
+__global__ __launch_bounds__(256, 2) void flash_attention_fp8_d128_kernel(
     const __nv_bfloat16 *__restrict__ Q, const std::uint8_t *__restrict__ K_fp8,
     const float *__restrict__ K_sc, const std::uint8_t *__restrict__ V_fp8_t,
     const float *__restrict__ V_sc,
@@ -807,7 +807,7 @@ __global__ __launch_bounds__(256, 2) void flash_attention_fp8_d128_sm120_kernel(
 }
 
 template <GateMode GATE, bool CAUSAL, bool FUSED_Q_ROPE = false>
-void launch_fa2_sm120(const __nv_bfloat16 *q_bf16,
+void launch_fa2(const __nv_bfloat16 *q_bf16,
                       const __nv_bfloat16 *gate_logits, __nv_bfloat16 *out_bf16,
                       const AttentionWorkspace &ws, int batch, int q_tokens,
                       int kv_tokens, int num_heads, int num_kv_heads,
@@ -821,9 +821,9 @@ void launch_fa2_sm120(const __nv_bfloat16 *q_bf16,
                   static_cast<unsigned>(num_heads),
                   static_cast<unsigned>(batch));
   constexpr auto fn_aligned =
-      flash_attention_fp8_d128_sm120_kernel<GATE, CAUSAL, true, FUSED_Q_ROPE>;
+      flash_attention_fp8_d128_kernel<GATE, CAUSAL, true, FUSED_Q_ROPE>;
   constexpr auto fn_unaligned =
-      flash_attention_fp8_d128_sm120_kernel<GATE, CAUSAL, false, FUSED_Q_ROPE>;
+      flash_attention_fp8_d128_kernel<GATE, CAUSAL, false, FUSED_Q_ROPE>;
   ensure_max_shared_carveout<fn_aligned>();
   ensure_max_shared_carveout<fn_unaligned>();
   if ((kv_tokens & 63) == 0) {
@@ -840,11 +840,11 @@ void launch_fa2_sm120(const __nv_bfloat16 *q_bf16,
   check_cuda(cudaPeekAtLastError(), "Launch SM120 FP8 FlashAttention-2");
 }
 
-void compute_v_head_scales_sm120(const __nv_bfloat16 *v_bf16, float *v_sc,
+void compute_v_head_scales(const __nv_bfloat16 *v_bf16, float *v_sc,
                                  int batch, int kv_tokens, int num_kv_heads,
                                  cudaStream_t stream) {
-  const std::size_t sc_bytes =
-      AttentionWorkspace::v_sc_bytes(batch, kv_tokens, num_kv_heads);
+  const std::size_t sc_bytes = AttentionWorkspace::v_sc_bytes(
+      batch, kv_tokens, num_kv_heads, GpuArch::SM120);
   check_cuda(cudaMemsetAsync(v_sc, 0, sc_bytes, stream),
              "Zero V_head_sc before reduction");
   const int chunks = (kv_tokens + 63) / 64;
@@ -852,43 +852,51 @@ void compute_v_head_scales_sm120(const __nv_bfloat16 *v_bf16, float *v_sc,
   const dim3 grid(static_cast<unsigned>(red_blocks),
                   static_cast<unsigned>(num_kv_heads),
                   static_cast<unsigned>(batch));
-  reduce_v_head_scale_sm120_kernel<<<grid, 256, 0, stream>>>(
+  reduce_v_head_scale_kernel<<<grid, 256, 0, stream>>>(
       v_bf16, v_sc, kv_tokens, num_kv_heads);
-  check_cuda(cudaPeekAtLastError(), "Launch reduce_v_head_scale_sm120_kernel");
+  check_cuda(cudaPeekAtLastError(), "Launch reduce_v_head_scale_kernel");
 }
 
-} // namespace
+} // namespace sm120
+
+using namespace sm120;
 
 template <>
 void prequant_kv_fp8_arch<GpuArch::SM120>(
     const __nv_bfloat16 *k_bf16, const __nv_bfloat16 *v_bf16,
     const AttentionWorkspace &ws, int batch, int kv_tokens, int num_kv_heads,
     cudaStream_t stream) {
-  compute_v_head_scales_sm120(v_bf16, ws.v_sc, batch, kv_tokens, num_kv_heads,
+  compute_v_head_scales(v_bf16, ws.v_sc, batch, kv_tokens, num_kv_heads,
                               stream);
   const int num_kv_tiles = (kv_tokens + 63) / 64;
   const dim3 grid(static_cast<unsigned>(num_kv_tiles),
                   static_cast<unsigned>(num_kv_heads),
                   static_cast<unsigned>(batch));
-  prequant_kv_fp8_sm120_kernel<true><<<grid, 128, 0, stream>>>(
+  prequant_kv_fp8_kernel<true><<<grid, 128, 0, stream>>>(
       k_bf16, v_bf16, ws.k_fp8, ws.k_sc, ws.v_fp8_t, ws.v_sc, kv_tokens,
       num_kv_heads);
   check_cuda(cudaPeekAtLastError(), "Launch SM120 prequant_kv_fp8");
 }
 
 template <>
-void prequant_v_fp8_arch<GpuArch::SM120>(const __nv_bfloat16 *v_bf16,
-                                         const AttentionWorkspace &ws,
-                                         int batch, int kv_tokens,
-                                         int num_kv_heads,
-                                         cudaStream_t stream) {
-  compute_v_head_scales_sm120(v_bf16, ws.v_sc, batch, kv_tokens, num_kv_heads,
+std::size_t attention_v_sc_bytes_arch<GpuArch::SM120>(int batch,
+                                                      int /*kv_tokens*/,
+                                                      int num_kv_heads) {
+  return static_cast<std::size_t>(batch) *
+         static_cast<std::size_t>(num_kv_heads) * 128U * sizeof(float);
+}
+
+static void prequant_v_fp8_local(const __nv_bfloat16 *v_bf16,
+                                 const AttentionWorkspace &ws, int batch,
+                                 int kv_tokens, int num_kv_heads,
+                                 cudaStream_t stream) {
+  compute_v_head_scales(v_bf16, ws.v_sc, batch, kv_tokens, num_kv_heads,
                               stream);
   const int num_kv_tiles = (kv_tokens + 63) / 64;
   const dim3 grid(static_cast<unsigned>(num_kv_tiles),
                   static_cast<unsigned>(num_kv_heads),
                   static_cast<unsigned>(batch));
-  prequant_kv_fp8_sm120_kernel<false><<<grid, 128, 0, stream>>>(
+  prequant_kv_fp8_kernel<false><<<grid, 128, 0, stream>>>(
       nullptr, v_bf16, ws.k_fp8, ws.k_sc, ws.v_fp8_t, ws.v_sc, kv_tokens,
       num_kv_heads);
   check_cuda(cudaPeekAtLastError(), "Launch SM120 prequant_v_fp8");
@@ -911,35 +919,54 @@ void flash_attention_d128_arch<GpuArch::SM120>(
                                          num_kv_heads, stream);
   }
   if (causal) {
-    launch_fa2_sm120<GateMode::NONE, true>(
+    launch_fa2<GateMode::NONE, true>(
         q_bf16, gate_logits, out_bf16, ws, batch, q_tokens, kv_tokens,
         num_heads, num_kv_heads, stream);
   } else if (gate_mode == GateMode::PER_ELEMENT) {
-    launch_fa2_sm120<GateMode::PER_ELEMENT, false>(
+    launch_fa2<GateMode::PER_ELEMENT, false>(
         q_bf16, gate_logits, out_bf16, ws, batch, q_tokens, kv_tokens,
         num_heads, num_kv_heads, stream);
   } else {
-    launch_fa2_sm120<GateMode::NONE, false>(
+    launch_fa2<GateMode::NONE, false>(
         q_bf16, gate_logits, out_bf16, ws, batch, q_tokens, kv_tokens,
         num_heads, num_kv_heads, stream);
   }
 }
 
-void flash_attention_d128_rope_sm120(
-    const __nv_bfloat16 *q_bf16, const __nv_bfloat16 *q_norm,
+template <>
+void flash_attention_d128_qk_rope_arch<GpuArch::SM120>(
+    __nv_bfloat16 *q_bf16, __nv_bfloat16 *k_bf16, const __nv_bfloat16 *v_bf16,
+    const __nv_bfloat16 *q_norm, const __nv_bfloat16 *k_norm,
     const float *rope_cos, const float *rope_sin, float norm_eps,
-    const __nv_bfloat16 *gate_logits, __nv_bfloat16 *out_bf16,
-    const AttentionWorkspace &ws, int batch, int q_tokens, int kv_tokens,
-    int num_heads, int num_kv_heads, GateMode gate_mode, cudaStream_t stream) {
-  if (gate_mode == GateMode::PER_ELEMENT) {
-    launch_fa2_sm120<GateMode::PER_ELEMENT, false, true>(
-        q_bf16, gate_logits, out_bf16, ws, batch, q_tokens, kv_tokens,
-        num_heads, num_kv_heads, stream, q_norm, rope_cos, rope_sin, norm_eps);
-  } else {
-    launch_fa2_sm120<GateMode::NONE, false, true>(
-        q_bf16, gate_logits, out_bf16, ws, batch, q_tokens, kv_tokens,
-        num_heads, num_kv_heads, stream, q_norm, rope_cos, rope_sin, norm_eps);
+    RopeLayout rope_layout, const __nv_bfloat16 *gate_logits,
+    __nv_bfloat16 *out_bf16, const AttentionWorkspace &ws, int batch,
+    int q_tokens, int kv_tokens, int num_heads, int num_kv_heads,
+    GateMode gate_mode, bool causal, cudaStream_t stream) {
+  per_head_rmsnorm_rope_to_fp8_k(stream, k_bf16, k_norm, rope_cos, rope_sin,
+                                 ws.k_fp8, ws.k_sc, kv_tokens, num_kv_heads,
+                                 128, norm_eps, rope_layout);
+  prequant_v_fp8_local(v_bf16, ws, batch, kv_tokens, num_kv_heads, stream);
+  if (!causal && rope_layout == RopeLayout::INTERLEAVED) {
+    if (gate_mode == GateMode::PER_ELEMENT) {
+      launch_fa2<GateMode::PER_ELEMENT, false, true>(
+          q_bf16, gate_logits, out_bf16, ws, batch, q_tokens, kv_tokens,
+          num_heads, num_kv_heads, stream, q_norm, rope_cos, rope_sin,
+          norm_eps);
+    } else {
+      launch_fa2<GateMode::NONE, false, true>(
+          q_bf16, gate_logits, out_bf16, ws, batch, q_tokens, kv_tokens,
+          num_heads, num_kv_heads, stream, q_norm, rope_cos, rope_sin,
+          norm_eps);
+    }
+    return;
   }
+  per_head_rmsnorm_rope_inplace(stream, q_bf16, q_norm, rope_cos, rope_sin,
+                                q_tokens, num_heads, 128, norm_eps,
+                                rope_layout);
+  flash_attention_d128_arch<GpuArch::SM120>(
+      q_bf16, nullptr, nullptr, gate_logits, out_bf16, ws, batch, q_tokens,
+      kv_tokens, num_heads, num_kv_heads, gate_mode, causal,
+      /*prequantized_kv=*/true, stream);
 }
 
 } // namespace mdit::gpu

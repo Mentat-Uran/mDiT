@@ -8,22 +8,22 @@
 #include <stdexcept>
 
 namespace mdit::gpu {
-namespace {
+namespace sm86 {
 
 constexpr float LOG2_E = 1.4426950408889634F;
 constexpr float LOG2_255 = 7.994353436858858F;
 constexpr int SAGE_MIN_KV_TOKENS = 256;
 
-__device__ __forceinline__ float fast_sigmoid_sm86(float x) {
+__device__ __forceinline__ float fast_sigmoid(float x) {
   return 1.0F / (1.0F + __expf(-x));
 }
 
-__device__ __forceinline__ std::uint32_t pack_bf162_sm86(float lo, float hi) {
+__device__ __forceinline__ std::uint32_t pack_bf162(float lo, float hi) {
   const __nv_bfloat162 pair = __floats2bfloat162_rn(lo, hi);
   return *reinterpret_cast<const std::uint32_t *>(&pair);
 }
 
-__device__ __forceinline__ std::uint32_t pack_s8x4_sm86(float a, float b,
+__device__ __forceinline__ std::uint32_t pack_s8x4(float a, float b,
                                                         float c, float d) {
   const int ia = max(-127, min(127, __float2int_rn(a)));
   const int ib = max(-127, min(127, __float2int_rn(b)));
@@ -35,7 +35,7 @@ __device__ __forceinline__ std::uint32_t pack_s8x4_sm86(float a, float b,
          ((static_cast<std::uint32_t>(id) & 0xFFU) << 24);
 }
 
-__device__ __forceinline__ std::uint16_t pack_u8x2_sm86(float a, float b) {
+__device__ __forceinline__ std::uint16_t pack_u8x2(float a, float b) {
   std::uint32_t ua = 0U;
   std::uint32_t ub = 0U;
   asm("cvt.rni.sat.u8.f32 %0, %1;" : "=r"(ua) : "f"(a));
@@ -45,7 +45,7 @@ __device__ __forceinline__ std::uint16_t pack_u8x2_sm86(float a, float b) {
 
 // Pack 4 saturated u8 floats into 1 uint32 via PRMT (0 IMAD.SHL.U32).
 __device__ __forceinline__ std::uint32_t
-pack_u8x4_cvt_prmt_sm86(float a, float b, float c, float d) {
+pack_u8x4_cvt_prmt(float a, float b, float c, float d) {
   std::uint32_t ua = 0U, ub = 0U, uc = 0U, ud = 0U;
   asm("cvt.rni.sat.u8.f32 %0, %1;" : "=r"(ua) : "f"(a));
   asm("cvt.rni.sat.u8.f32 %0, %1;" : "=r"(ub) : "f"(b));
@@ -56,21 +56,21 @@ pack_u8x4_cvt_prmt_sm86(float a, float b, float c, float d) {
   return __byte_perm(ab, cd, 0x5410U);
 }
 
-__device__ __forceinline__ int read_tid_s2r_sm86() {
+__device__ __forceinline__ int read_tid_s2r() {
   int t;
   asm volatile("mov.u32 %0, %%tid.x;" : "=r"(t));
   return t;
 }
 
-__device__ __forceinline__ int swiz128_sm86(int row, int chunk16) {
+__device__ __forceinline__ int swiz128(int row, int chunk16) {
   return chunk16 ^ (row & 7);
 }
 
-__device__ __forceinline__ int swiz64_sm86(int row, int chunk16) {
+__device__ __forceinline__ int swiz64(int row, int chunk16) {
   return chunk16 ^ ((row >> 1) & 3);
 }
 
-template <auto KernelFn> void ensure_max_shared_carveout_sm86() {
+template <auto KernelFn> void ensure_max_shared_carveout() {
   static std::atomic<int> configured_mask{0};
   int device = 0;
   check_cuda(cudaGetDevice(&device), "Query CUDA device for SM86 FA2 SMEM");
@@ -100,7 +100,7 @@ template <auto KernelFn> void ensure_max_shared_carveout_sm86() {
 constexpr int KV_STATS_SPLIT_T = 8;
 
 template <bool FUSE_K_ROPE>
-__global__ void compute_kv_stats_split_sm86_kernel(
+__global__ void compute_kv_stats_split_kernel(
     __nv_bfloat16 *__restrict__ K, const __nv_bfloat16 *__restrict__ V,
     const __nv_bfloat16 *__restrict__ k_norm,
     const float *__restrict__ rope_cos, const float *__restrict__ rope_sin,
@@ -187,8 +187,8 @@ __global__ void compute_kv_stats_split_sm86_kernel(
         const float r1x = p1x * cs0.y - p1y * sn0.y;
         const float r1y = p1x * sn0.y + p1y * cs0.y;
         uint2 packed;
-        packed.x = pack_bf162_sm86(r0x, r0y);
-        packed.y = pack_bf162_sm86(r1x, r1y);
+        packed.x = pack_bf162(r0x, r0y);
+        packed.y = pack_bf162(r1x, r1y);
         *reinterpret_cast<uint2 *>(k_base + t_off) = packed;
         f0 = __bfloat1622float2(
             *reinterpret_cast<const __nv_bfloat162 *>(&packed.x));
@@ -258,7 +258,7 @@ __global__ void compute_kv_stats_split_sm86_kernel(
   }
 }
 
-__global__ void reduce_kv_stats_sm86_kernel(
+__global__ void reduce_kv_stats_kernel(
     const float *__restrict__ partial_buf, float *__restrict__ V_sc,
     float *__restrict__ K_mean, float *__restrict__ V_mean, int kv_tokens,
     int num_kv_heads) {
@@ -300,7 +300,7 @@ __global__ void reduce_kv_stats_sm86_kernel(
   V_sc[out_off] = fmaxf(amax, 1.0e-8F) * (1.0F / 127.0F);
 }
 
-__global__ void prequant_kv_sage_sm86_kernel(
+__global__ void prequant_kv_sage_kernel(
     const __nv_bfloat16 *__restrict__ K, const __nv_bfloat16 *__restrict__ V,
     const float *__restrict__ V_sc, const float *__restrict__ K_mean,
     const float *__restrict__ V_mean, std::int8_t *__restrict__ K_i8,
@@ -413,19 +413,19 @@ __global__ void prequant_kv_sage_sm86_kernel(
             *reinterpret_cast<const __nv_bfloat162 *>(&r1.z));
         const float2 b3 = __bfloat1622float2(
             *reinterpret_cast<const __nv_bfloat162 *>(&r1.w));
-        out_v.x = pack_s8x4_sm86((a0.x - s_k_mean[c0 + 0]) * inv_k,
+        out_v.x = pack_s8x4((a0.x - s_k_mean[c0 + 0]) * inv_k,
                                  (a0.y - s_k_mean[c0 + 1]) * inv_k,
                                  (a1.x - s_k_mean[c0 + 2]) * inv_k,
                                  (a1.y - s_k_mean[c0 + 3]) * inv_k);
-        out_v.y = pack_s8x4_sm86((a2.x - s_k_mean[c0 + 4]) * inv_k,
+        out_v.y = pack_s8x4((a2.x - s_k_mean[c0 + 4]) * inv_k,
                                  (a2.y - s_k_mean[c0 + 5]) * inv_k,
                                  (a3.x - s_k_mean[c0 + 6]) * inv_k,
                                  (a3.y - s_k_mean[c0 + 7]) * inv_k);
-        out_v.z = pack_s8x4_sm86((b0.x - s_k_mean[c0 + 8]) * inv_k,
+        out_v.z = pack_s8x4((b0.x - s_k_mean[c0 + 8]) * inv_k,
                                  (b0.y - s_k_mean[c0 + 9]) * inv_k,
                                  (b1.x - s_k_mean[c0 + 10]) * inv_k,
                                  (b1.y - s_k_mean[c0 + 11]) * inv_k);
-        out_v.w = pack_s8x4_sm86((b2.x - s_k_mean[c0 + 12]) * inv_k,
+        out_v.w = pack_s8x4((b2.x - s_k_mean[c0 + 12]) * inv_k,
                                  (b2.y - s_k_mean[c0 + 13]) * inv_k,
                                  (b3.x - s_k_mean[c0 + 14]) * inv_k,
                                  (b3.y - s_k_mean[c0 + 15]) * inv_k);
@@ -469,10 +469,10 @@ __global__ void prequant_kv_sage_sm86_kernel(
       const float4 b = load_v_scaled(r1);
       const float4 c = load_v_scaled(r2);
       const float4 d = load_v_scaled(r3);
-      const std::uint32_t w0 = pack_s8x4_sm86(a.x, b.x, c.x, d.x);
-      const std::uint32_t w1 = pack_s8x4_sm86(a.y, b.y, c.y, d.y);
-      const std::uint32_t w2 = pack_s8x4_sm86(a.z, b.z, c.z, d.z);
-      const std::uint32_t w3 = pack_s8x4_sm86(a.w, b.w, c.w, d.w);
+      const std::uint32_t w0 = pack_s8x4(a.x, b.x, c.x, d.x);
+      const std::uint32_t w1 = pack_s8x4(a.y, b.y, c.y, d.y);
+      const std::uint32_t w2 = pack_s8x4(a.z, b.z, c.z, d.z);
+      const std::uint32_t w3 = pack_s8x4(a.w, b.w, c.w, d.w);
       if (widx == 0) {
         out_c[0].x = w0;
         out_c[1].x = w1;
@@ -508,7 +508,7 @@ __global__ void prequant_kv_sage_sm86_kernel(
 }
 
 template <GateMode GATE, bool CAUSAL, bool KV_ALIGNED, bool FUSED_Q_ROPE = false>
-__global__ __launch_bounds__(128, 3) void gated_sage_attention_d128_sm86_kernel(
+__global__ __launch_bounds__(128, 3) void gated_sage_attention_d128_kernel(
     const __nv_bfloat16 *__restrict__ Q, const std::int8_t *__restrict__ K_i8,
     const float *__restrict__ K_tile_sc, const std::int8_t *__restrict__ V_i8_t,
     const float *__restrict__ V_sc, const float *__restrict__ V_mean,
@@ -618,8 +618,8 @@ __global__ __launch_bounds__(128, 3) void gated_sage_attention_d128_sm86_kernel(
       }
       const int q_r = warp_q_row + r;
       reinterpret_cast<std::uint32_t *>(
-          &sQ_flat[q_r][swiz128_sm86(q_r, lane >> 2)])[lane & 3] =
-          pack_s8x4_sm86(vals[0] * inv, vals[1] * inv, vals[2] * inv,
+          &sQ_flat[q_r][swiz128(q_r, lane >> 2)])[lane & 3] =
+          pack_s8x4(vals[0] * inv, vals[1] * inv, vals[2] * inv,
                          vals[3] * inv);
     }
   }
@@ -633,7 +633,7 @@ __global__ __launch_bounds__(128, 3) void gated_sage_attention_d128_sm86_kernel(
 #pragma unroll
     for (int ks = 0; ks < 4; ++ks) {
       ldmatrix_x4(q_reg[ks][0], q_reg[ks][1], q_reg[ks][2], q_reg[ks][3],
-                  &sQ_flat[qr][swiz128_sm86(qr, ks * 2 + la_c)]);
+                  &sQ_flat[qr][swiz128(qr, ks * 2 + la_c)]);
     }
   }
   __syncthreads();
@@ -657,7 +657,7 @@ __global__ __launch_bounds__(128, 3) void gated_sage_attention_d128_sm86_kernel(
 #pragma unroll
     for (int p = 0; p < 4; ++p) {
       const int kr = k_r0 + p * 16;
-      cp_async_cg_16(&sK[st][kr][swiz128_sm86(kr, k_c)],
+      cp_async_cg_16(&sK[st][kr][swiz128(kr, k_c)],
                      kp + kr * D + k_c * 16);
     }
     cp_async_commit();
@@ -670,7 +670,7 @@ __global__ __launch_bounds__(128, 3) void gated_sage_attention_d128_sm86_kernel(
 #pragma unroll
     for (int p = 0; p < 4; ++p) {
       const int vr = v_r0 + p * 32;
-      cp_async_cg_16(&sV[st][vr][swiz64_sm86(vr, v_c)],
+      cp_async_cg_16(&sV[st][vr][swiz64(vr, v_c)],
                      vp + vr * BC + v_c * 16);
     }
     cp_async_commit();
@@ -721,7 +721,7 @@ __global__ __launch_bounds__(128, 3) void gated_sage_attention_d128_sm86_kernel(
         const int kr = n2 * 8 + lb_r;
         std::uint32_t b0_0, b1_0, b0_1, b1_1;
         ldmatrix_x4(b0_0, b1_0, b0_1, b1_1,
-                    &sK[cur][kr][swiz128_sm86(kr, ks * 2 + lb_c)]);
+                    &sK[cur][kr][swiz128(kr, ks * 2 + lb_c)]);
         mma_m16n8k32_s8_s32(s_i32[n2][0], s_i32[n2][1], s_i32[n2][2],
                             s_i32[n2][3], q_reg[ks][0], q_reg[ks][1],
                             q_reg[ks][2], q_reg[ks][3], b0_0, b1_0);
@@ -883,8 +883,8 @@ __global__ __launch_bounds__(128, 3) void gated_sage_attention_d128_sm86_kernel(
           }
           tile_l0 += p0 + p1;
           tile_l1 += p2 + p3;
-          lo[j] = pack_u8x2_sm86(p0, p1);
-          hi[j] = pack_u8x2_sm86(p2, p3);
+          lo[j] = pack_u8x2(p0, p1);
+          hi[j] = pack_u8x2(p2, p3);
         }
         pa_out[0] = static_cast<std::uint32_t>(lo[0]) |
                     (static_cast<std::uint32_t>(lo[1]) << 16);
@@ -923,9 +923,9 @@ __global__ __launch_bounds__(128, 3) void gated_sage_attention_d128_sm86_kernel(
     std::uint32_t vb0[4];
     std::uint32_t vb1[4];
     ldmatrix_x4(vb0[0], vb0[1], vb0[2], vb0[3],
-                &sV[cur][lb_r][swiz64_sm86(lb_r, lb_c)]);
+                &sV[cur][lb_r][swiz64(lb_r, lb_c)]);
     ldmatrix_x4(vb1[0], vb1[1], vb1[2], vb1[3],
-                &sV[cur][lb_r][swiz64_sm86(lb_r, 2 + lb_c)]);
+                &sV[cur][lb_r][swiz64(lb_r, 2 + lb_c)]);
 
 #pragma unroll
     for (int n2 = 0; n2 < 16; n2 += 2) {
@@ -939,7 +939,7 @@ __global__ __launch_bounds__(128, 3) void gated_sage_attention_d128_sm86_kernel(
       if (n2 + 2 < 16) {
         const int vr_nxt = (n2 + 2) * 8 + lb_r;
         ldmatrix_x4(vb0[0], vb0[1], vb0[2], vb0[3],
-                    &sV[cur][vr_nxt][swiz64_sm86(vr_nxt, lb_c)]);
+                    &sV[cur][vr_nxt][swiz64(vr_nxt, lb_c)]);
       }
       mma_m16n8k32_u8_s8_s32(ot[0][0], ot[0][1], ot[0][2], ot[0][3], pa1[0],
                              pa1[1], pa1[2], pa1[3], vb1[0], vb1[1]);
@@ -948,7 +948,7 @@ __global__ __launch_bounds__(128, 3) void gated_sage_attention_d128_sm86_kernel(
       if (n2 + 2 < 16) {
         const int vr_nxt = (n2 + 2) * 8 + lb_r;
         ldmatrix_x4(vb1[0], vb1[1], vb1[2], vb1[3],
-                    &sV[cur][vr_nxt][swiz64_sm86(vr_nxt, 2 + lb_c)]);
+                    &sV[cur][vr_nxt][swiz64(vr_nxt, 2 + lb_c)]);
       }
       o_acc[n2 + 0][0] =
           __fmaf_rn(__int2float_rn(ot[0][0]), w0, o_acc[n2 + 0][0]);
@@ -1018,8 +1018,8 @@ __global__ __launch_bounds__(128, 3) void gated_sage_attention_d128_sm86_kernel(
       if constexpr (GATE == GateMode::PER_ELEMENT) {
         const float2 g01 = __bfloat1622float2(
             *reinterpret_cast<const __nv_bfloat162 *>(gate_row + d));
-        y0 *= fast_sigmoid_sm86(g01.x);
-        y1 *= fast_sigmoid_sm86(g01.y);
+        y0 *= fast_sigmoid(g01.x);
+        y1 *= fast_sigmoid(g01.y);
       }
       *reinterpret_cast<__nv_bfloat162 *>(dst + d) =
           __floats2bfloat162_rn(y0, y1);
@@ -1039,7 +1039,7 @@ __global__ __launch_bounds__(128, 3) void gated_sage_attention_d128_sm86_kernel(
 //     Overflow-safe for all kv_tokens <= 65536 (65536 * 255 * 127 < 2^31 - 1).
 // ============================================================================
 template <GateMode GATE, bool KV_ALIGNED, bool FUSED_Q_ROPE = false>
-__global__ __launch_bounds__(256, 2) void gated_sage_attention_br128_sm86_kernel(
+__global__ __launch_bounds__(256, 2) void gated_sage_attention_br128_kernel(
     const __nv_bfloat16 *__restrict__ Q, const std::int8_t *__restrict__ K_i8,
     const float *__restrict__ K_tile_sc, const std::int8_t *__restrict__ V_i8_t,
     const float *__restrict__ V_sc, const float *__restrict__ V_mean,
@@ -1060,7 +1060,7 @@ __global__ __launch_bounds__(256, 2) void gated_sage_attention_br128_sm86_kernel
 
   // Prolog: quantize Q tile [128, 128] via sK -> q_reg[4][4].
   {
-    const int tid = read_tid_s2r_sm86();
+    const int tid = read_tid_s2r();
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int q_block_row = static_cast<int>(blockIdx.x) * BR;
@@ -1136,8 +1136,8 @@ __global__ __launch_bounds__(256, 2) void gated_sage_attention_br128_sm86_kernel
         s_q_sc[q_r] = sc * INV_SQRT_D_LOG2E;
       }
       reinterpret_cast<std::uint32_t *>(
-          &sQ_flat[q_r][swiz128_sm86(q_r, lane >> 2)])[lane & 3] =
-          pack_s8x4_sm86(vals[0] * inv, vals[1] * inv, vals[2] * inv,
+          &sQ_flat[q_r][swiz128(q_r, lane >> 2)])[lane & 3] =
+          pack_s8x4(vals[0] * inv, vals[1] * inv, vals[2] * inv,
                          vals[3] * inv);
     }
   }
@@ -1145,7 +1145,7 @@ __global__ __launch_bounds__(256, 2) void gated_sage_attention_br128_sm86_kernel
 
   std::uint32_t q_reg[4][4];
   {
-    const int tid = read_tid_s2r_sm86();
+    const int tid = read_tid_s2r();
     const int warp = tid >> 5;
     const int lane = tid & 31;
     auto *sQ_flat = reinterpret_cast<uint4(*)[8]>(sK);
@@ -1154,7 +1154,7 @@ __global__ __launch_bounds__(256, 2) void gated_sage_attention_br128_sm86_kernel
 #pragma unroll
     for (int ks = 0; ks < 4; ++ks) {
       ldmatrix_x4(q_reg[ks][0], q_reg[ks][1], q_reg[ks][2], q_reg[ks][3],
-                  &sQ_flat[qr][swiz128_sm86(qr, ks * 2 + la_c)]);
+                  &sQ_flat[qr][swiz128(qr, ks * 2 + la_c)]);
     }
   }
   __syncthreads();
@@ -1167,22 +1167,22 @@ __global__ __launch_bounds__(256, 2) void gated_sage_attention_br128_sm86_kernel
   const int head_tile_base = batch_kv_head * total_kv_tiles;
 
   auto issue_kv = [&](int st, int kv_tile) {
-    const int tid = read_tid_s2r_sm86();
+    const int tid = read_tid_s2r();
     const std::size_t tidx =
         static_cast<std::size_t>(head_tile_base + kv_tile);
     const std::int8_t *kp = K_i8 + tidx * (BC * D);
     const int k_r0 = tid >> 3;
     const int k_c = tid & 7;
-    cp_async_cg_16(&sK[st][k_r0][swiz128_sm86(k_r0, k_c)],
+    cp_async_cg_16(&sK[st][k_r0][swiz128(k_r0, k_c)],
                    kp + k_r0 * D + k_c * 16);
-    cp_async_cg_16(&sK[st][k_r0 + 32][swiz128_sm86(k_r0 + 32, k_c)],
+    cp_async_cg_16(&sK[st][k_r0 + 32][swiz128(k_r0 + 32, k_c)],
                    kp + (k_r0 + 32) * D + k_c * 16);
     const std::int8_t *vp = V_i8_t + tidx * (D * BC);
     const int v_r0 = tid >> 2;
     const int v_c = tid & 3;
-    cp_async_cg_16(&sV[st][v_r0][swiz64_sm86(v_r0, v_c)],
+    cp_async_cg_16(&sV[st][v_r0][swiz64(v_r0, v_c)],
                    vp + v_r0 * BC + v_c * 16);
-    cp_async_cg_16(&sV[st][v_r0 + 64][swiz64_sm86(v_r0 + 64, v_c)],
+    cp_async_cg_16(&sV[st][v_r0 + 64][swiz64(v_r0 + 64, v_c)],
                    vp + (v_r0 + 64) * BC + v_c * 16);
     cp_async_commit();
   };
@@ -1208,7 +1208,7 @@ __global__ __launch_bounds__(256, 2) void gated_sage_attention_br128_sm86_kernel
   // keeps !KV_ALIGNED strictly 0 spills).
   auto run_pv_tail = [&](int cur, const std::uint32_t pa0[4],
                          const std::uint32_t pa1[4]) {
-    const int lane = read_tid_s2r_sm86() & 31;
+    const int lane = read_tid_s2r() & 31;
     const int lb_r = (lane & 7) + ((lane >> 4) * 8);
     const int lb_c = (lane >> 3) & 1;
     std::uint32_t vb[4];
@@ -1216,7 +1216,7 @@ __global__ __launch_bounds__(256, 2) void gated_sage_attention_br128_sm86_kernel
     for (int n2 = 0; n2 < 16; n2 += 2) {
       const int vr = n2 * 8 + lb_r;
       ldmatrix_x4(vb[0], vb[1], vb[2], vb[3],
-                  &sV[cur][vr][swiz64_sm86(vr, lb_c)]);
+                  &sV[cur][vr][swiz64(vr, lb_c)]);
       mma_m16n8k32_u8_s8_s32(o_i32[n2 + 0][0], o_i32[n2 + 0][1],
                              o_i32[n2 + 0][2], o_i32[n2 + 0][3], pa0[0],
                              pa0[1], pa0[2], pa0[3], vb[0], vb[1]);
@@ -1224,7 +1224,7 @@ __global__ __launch_bounds__(256, 2) void gated_sage_attention_br128_sm86_kernel
                              o_i32[n2 + 1][2], o_i32[n2 + 1][3], pa0[0],
                              pa0[1], pa0[2], pa0[3], vb[2], vb[3]);
       ldmatrix_x4(vb[0], vb[1], vb[2], vb[3],
-                  &sV[cur][vr][swiz64_sm86(vr, 2 + lb_c)]);
+                  &sV[cur][vr][swiz64(vr, 2 + lb_c)]);
       mma_m16n8k32_u8_s8_s32(o_i32[n2 + 0][0], o_i32[n2 + 0][1],
                              o_i32[n2 + 0][2], o_i32[n2 + 0][3], pa1[0],
                              pa1[1], pa1[2], pa1[3], vb[0], vb[1]);
@@ -1253,12 +1253,12 @@ __global__ __launch_bounds__(256, 2) void gated_sage_attention_br128_sm86_kernel
     }
 
     {
-      const int lane = read_tid_s2r_sm86() & 31;
+      const int lane = read_tid_s2r() & 31;
       const int lb_r = (lane & 7) + ((lane >> 4) * 8);
       const int lb_c = (lane >> 3) & 1;
       std::uint32_t kb[2][4];
       ldmatrix_x4(kb[0][0], kb[0][1], kb[0][2], kb[0][3],
-                  &sK[cur][lb_r][swiz128_sm86(lb_r, lb_c)]);
+                  &sK[cur][lb_r][swiz128(lb_r, lb_c)]);
 #pragma unroll
       for (int ks = 0; ks < 4; ++ks) {
 #pragma unroll
@@ -1271,7 +1271,7 @@ __global__ __launch_bounds__(256, 2) void gated_sage_attention_br128_sm86_kernel
             const int n_ks = n_step >> 2;
             const int n_kr = (n_step & 3) * 16 + lb_r;
             ldmatrix_x4(kb[n_idx][0], kb[n_idx][1], kb[n_idx][2], kb[n_idx][3],
-                        &sK[cur][n_kr][swiz128_sm86(n_kr, n_ks * 2 + lb_c)]);
+                        &sK[cur][n_kr][swiz128(n_kr, n_ks * 2 + lb_c)]);
           }
           mma_m16n8k32_s8_s32(s_i32[n2][0], s_i32[n2][1], s_i32[n2][2],
                               s_i32[n2][3], q_reg[ks][0], q_reg[ks][1],
@@ -1285,7 +1285,7 @@ __global__ __launch_bounds__(256, 2) void gated_sage_attention_br128_sm86_kernel
       }
     }
 
-    const int tid_row = read_tid_s2r_sm86();
+    const int tid_row = read_tid_s2r();
     const int row_base = (tid_row >> 5) * 16 + ((tid_row & 31) >> 2);
     const float k_sc = K_tile_sc[head_tile_base + kv_tile];
     const float sc0 = s_q_sc[row_base] * k_sc;
@@ -1347,8 +1347,8 @@ __global__ __launch_bounds__(256, 2) void gated_sage_attention_br128_sm86_kernel
           fast_exp2f(__fmaf_rn(__int2float_rn(s_i32[n_b][3]), sc1, bias1));
       tile_l0 += (a0 + a1) + (b0 + b1);
       tile_l1 += (a2 + a3) + (b2 + b3);
-      pa_lo = pack_u8x4_cvt_prmt_sm86(a0, a1, b0, b1);
-      pa_hi = pack_u8x4_cvt_prmt_sm86(a2, a3, b2, b3);
+      pa_lo = pack_u8x4_cvt_prmt(a0, a1, b0, b1);
+      pa_hi = pack_u8x4_cvt_prmt(a2, a3, b2, b3);
     };
 
     std::uint32_t pa0[4];
@@ -1361,13 +1361,13 @@ __global__ __launch_bounds__(256, 2) void gated_sage_attention_br128_sm86_kernel
     // Overlap eval_pair(4..7 -> pa1) + tile_l reduction WITH pa0 @ V_lo so
     // 16 MUFU.EX2 + F2IP + SHFL execute in parallel with Tensor Core IMMAs.
     {
-      const int lane = read_tid_s2r_sm86() & 31;
+      const int lane = read_tid_s2r() & 31;
       const int lb_r = (lane & 7) + ((lane >> 4) * 8);
       const int lb_c = (lane >> 3) & 1;
       std::uint32_t vb[2][4];
       std::uint32_t pa1[4];
       ldmatrix_x4(vb[0][0], vb[0][1], vb[0][2], vb[0][3],
-                  &sV[cur][lb_r][swiz64_sm86(lb_r, lb_c)]);
+                  &sV[cur][lb_r][swiz64(lb_r, lb_c)]);
 #pragma unroll
       for (int n2 = 0; n2 < 16; n2 += 2) {
         const int cb = (n2 >> 1) & 1;
@@ -1375,10 +1375,10 @@ __global__ __launch_bounds__(256, 2) void gated_sage_attention_br128_sm86_kernel
         if (n2 + 2 < 16) {
           const int vr_nxt = (n2 + 2) * 8 + lb_r;
           ldmatrix_x4(vb[nb][0], vb[nb][1], vb[nb][2], vb[nb][3],
-                      &sV[cur][vr_nxt][swiz64_sm86(vr_nxt, lb_c)]);
+                      &sV[cur][vr_nxt][swiz64(vr_nxt, lb_c)]);
         } else {
           ldmatrix_x4(vb[nb][0], vb[nb][1], vb[nb][2], vb[nb][3],
-                      &sV[cur][lb_r][swiz64_sm86(lb_r, 2 + lb_c)]);
+                      &sV[cur][lb_r][swiz64(lb_r, 2 + lb_c)]);
         }
         mma_m16n8k32_u8_s8_s32(o_i32[n2 + 0][0], o_i32[n2 + 0][1],
                                o_i32[n2 + 0][2], o_i32[n2 + 0][3], pa0[0],
@@ -1406,7 +1406,7 @@ __global__ __launch_bounds__(256, 2) void gated_sage_attention_br128_sm86_kernel
         if (n2 + 2 < 16) {
           const int vr_nxt = (n2 + 2) * 8 + lb_r;
           ldmatrix_x4(vb[nb][0], vb[nb][1], vb[nb][2], vb[nb][3],
-                      &sV[cur][vr_nxt][swiz64_sm86(vr_nxt, 2 + lb_c)]);
+                      &sV[cur][vr_nxt][swiz64(vr_nxt, 2 + lb_c)]);
         }
         mma_m16n8k32_u8_s8_s32(o_i32[n2 + 0][0], o_i32[n2 + 0][1],
                                o_i32[n2 + 0][2], o_i32[n2 + 0][3], pa1[0],
@@ -1428,7 +1428,7 @@ __global__ __launch_bounds__(256, 2) void gated_sage_attention_br128_sm86_kernel
     if (full_kv_tiles < total_kv_tiles) {
       const int kv_tile = full_kv_tiles;
       const int cur = kv_tile & 1;
-      const int tid_t = read_tid_s2r_sm86();
+      const int tid_t = read_tid_s2r();
       const int lane = tid_t & 31;
       const int lb_r = (lane & 7) + ((lane >> 4) * 8);
       const int lb_c = (lane >> 3) & 1;
@@ -1449,7 +1449,7 @@ __global__ __launch_bounds__(256, 2) void gated_sage_attention_br128_sm86_kernel
           const int kr = n2 * 8 + lb_r;
           std::uint32_t b0_0, b1_0, b0_1, b1_1;
           ldmatrix_x4(b0_0, b1_0, b0_1, b1_1,
-                      &sK[cur][kr][swiz128_sm86(kr, ks * 2 + lb_c)]);
+                      &sK[cur][kr][swiz128(kr, ks * 2 + lb_c)]);
           mma_m16n8k32_s8_s32(s_i32[n2][0], s_i32[n2][1], s_i32[n2][2],
                               s_i32[n2][3], q_reg[ks][0], q_reg[ks][1],
                               q_reg[ks][2], q_reg[ks][3], b0_0, b1_0);
@@ -1532,8 +1532,8 @@ __global__ __launch_bounds__(256, 2) void gated_sage_attention_br128_sm86_kernel
         eval_col(n_b, b0, b1, b2, b3);
         tile_l0 += (a0 + a1) + (b0 + b1);
         tile_l1 += (a2 + a3) + (b2 + b3);
-        pa_lo = pack_u8x4_cvt_prmt_sm86(a0, a1, b0, b1);
-        pa_hi = pack_u8x4_cvt_prmt_sm86(a2, a3, b2, b3);
+        pa_lo = pack_u8x4_cvt_prmt(a0, a1, b0, b1);
+        pa_hi = pack_u8x4_cvt_prmt(a2, a3, b2, b3);
       };
       std::uint32_t pa0[4];
       std::uint32_t pa1[4];
@@ -1561,7 +1561,7 @@ __global__ __launch_bounds__(256, 2) void gated_sage_attention_br128_sm86_kernel
   int ep_by = static_cast<int>(blockIdx.y);
   int ep_bz = static_cast<int>(blockIdx.z);
   asm volatile("" : "+r"(ep_bx), "+r"(ep_by), "+r"(ep_bz) :: "memory");
-  const int tid = read_tid_s2r_sm86();
+  const int tid = read_tid_s2r();
   auto *s_epilogue_v = reinterpret_cast<float(*)[D]>(sK);
   const std::size_t stats_off =
       static_cast<std::size_t>(ep_bz * num_kv_heads + ep_by / gqa_ratio) * D;
@@ -1607,8 +1607,8 @@ __global__ __launch_bounds__(256, 2) void gated_sage_attention_br128_sm86_kernel
       if constexpr (GATE == GateMode::PER_ELEMENT) {
         const float2 g01 = __bfloat1622float2(
             *reinterpret_cast<const __nv_bfloat162 *>(gate_row + d));
-        y0 *= fast_sigmoid_sm86(g01.x);
-        y1 *= fast_sigmoid_sm86(g01.y);
+        y0 *= fast_sigmoid(g01.x);
+        y1 *= fast_sigmoid(g01.y);
       }
       *reinterpret_cast<__nv_bfloat162 *>(dst + d) =
           __floats2bfloat162_rn(y0, y1);
@@ -1625,7 +1625,7 @@ __global__ __launch_bounds__(256, 2) void gated_sage_attention_br128_sm86_kernel
 // ============================================================================
 template <GateMode GATE, bool CAUSAL>
 __global__
-__launch_bounds__(128, 3) void gated_flash_attention_d128_bf16_sm86_kernel(
+__launch_bounds__(128, 3) void gated_flash_attention_d128_bf16_kernel(
     const __nv_bfloat16 *__restrict__ Q, const __nv_bfloat16 *__restrict__ K,
     const __nv_bfloat16 *__restrict__ V,
     const __nv_bfloat16 *__restrict__ gate_logits,
@@ -1861,8 +1861,8 @@ __launch_bounds__(128, 3) void gated_flash_attention_d128_bf16_sm86_kernel(
       }
       tile_l0 += p0 + p1;
       tile_l1 += p2 + p3;
-      s[n][0].u32 = pack_bf162_sm86(p0, p1);
-      s[n][1].u32 = pack_bf162_sm86(p2, p3);
+      s[n][0].u32 = pack_bf162(p0, p1);
+      s[n][1].u32 = pack_bf162(p2, p3);
     }
     tile_l0 += __shfl_xor_sync(0xFFFFFFFFU, tile_l0, 1);
     tile_l0 += __shfl_xor_sync(0xFFFFFFFFU, tile_l0, 2);
@@ -1923,8 +1923,8 @@ __launch_bounds__(128, 3) void gated_flash_attention_d128_bf16_sm86_kernel(
       if constexpr (GATE == GateMode::PER_ELEMENT) {
         const float2 g01 = __bfloat1622float2(
             *reinterpret_cast<const __nv_bfloat162 *>(gate_row + d));
-        v0 *= fast_sigmoid_sm86(g01.x);
-        v1 *= fast_sigmoid_sm86(g01.y);
+        v0 *= fast_sigmoid(g01.x);
+        v1 *= fast_sigmoid(g01.y);
       }
       *reinterpret_cast<__nv_bfloat162 *>(dst + d) =
           __floats2bfloat162_rn(v0, v1);
@@ -1935,7 +1935,7 @@ __launch_bounds__(128, 3) void gated_flash_attention_d128_bf16_sm86_kernel(
 }
 
 template <GateMode GATE, bool CAUSAL, bool FUSED_Q_ROPE = false>
-void launch_sage_sm86(const __nv_bfloat16 *q_bf16,
+void launch_sage(const __nv_bfloat16 *q_bf16,
                       const __nv_bfloat16 *gate_logits, __nv_bfloat16 *out_bf16,
                       const AttentionWorkspace &ws, int batch, int q_tokens,
                       int kv_tokens, int num_heads, int num_kv_heads,
@@ -1959,11 +1959,11 @@ void launch_sage_sm86(const __nv_bfloat16 *q_bf16,
                       static_cast<unsigned>(num_heads),
                       static_cast<unsigned>(batch));
       constexpr auto fn_aligned =
-          gated_sage_attention_br128_sm86_kernel<GATE, true, FUSED_Q_ROPE>;
+          gated_sage_attention_br128_kernel<GATE, true, FUSED_Q_ROPE>;
       constexpr auto fn_unaligned =
-          gated_sage_attention_br128_sm86_kernel<GATE, false, FUSED_Q_ROPE>;
-      ensure_max_shared_carveout_sm86<fn_aligned>();
-      ensure_max_shared_carveout_sm86<fn_unaligned>();
+          gated_sage_attention_br128_kernel<GATE, false, FUSED_Q_ROPE>;
+      ensure_max_shared_carveout<fn_aligned>();
+      ensure_max_shared_carveout<fn_unaligned>();
       if ((kv_tokens & 63) == 0) {
         fn_aligned<<<grid, 256, 0, stream>>>(
             q_bf16, k_i8, ws.k_sc, v_i8_t, v_sc, v_mean, gate_logits, out_bf16,
@@ -1985,11 +1985,11 @@ void launch_sage_sm86(const __nv_bfloat16 *q_bf16,
                   static_cast<unsigned>(num_heads),
                   static_cast<unsigned>(batch));
   constexpr auto fn_aligned =
-      gated_sage_attention_d128_sm86_kernel<GATE, CAUSAL, true, FUSED_Q_ROPE>;
+      gated_sage_attention_d128_kernel<GATE, CAUSAL, true, FUSED_Q_ROPE>;
   constexpr auto fn_unaligned =
-      gated_sage_attention_d128_sm86_kernel<GATE, CAUSAL, false, FUSED_Q_ROPE>;
-  ensure_max_shared_carveout_sm86<fn_aligned>();
-  ensure_max_shared_carveout_sm86<fn_unaligned>();
+      gated_sage_attention_d128_kernel<GATE, CAUSAL, false, FUSED_Q_ROPE>;
+  ensure_max_shared_carveout<fn_aligned>();
+  ensure_max_shared_carveout<fn_unaligned>();
   if ((kv_tokens & 63) == 0) {
     fn_aligned<<<grid, 128, 0, stream>>>(
         q_bf16, k_i8, ws.k_sc, v_i8_t, v_sc, v_mean, gate_logits, out_bf16,
@@ -2005,7 +2005,7 @@ void launch_sage_sm86(const __nv_bfloat16 *q_bf16,
 }
 
 template <GateMode GATE, bool CAUSAL>
-void launch_bf16_fa2_sm86(const __nv_bfloat16 *q_bf16,
+void launch_bf16_fa2(const __nv_bfloat16 *q_bf16,
                           const __nv_bfloat16 *k_bf16,
                           const __nv_bfloat16 *v_bf16,
                           const __nv_bfloat16 *gate_logits,
@@ -2016,15 +2016,17 @@ void launch_bf16_fa2_sm86(const __nv_bfloat16 *q_bf16,
   const dim3 grid(static_cast<unsigned>((q_tokens + 63) / 64),
                   static_cast<unsigned>(num_heads),
                   static_cast<unsigned>(batch));
-  constexpr auto fn = gated_flash_attention_d128_bf16_sm86_kernel<GATE, CAUSAL>;
-  ensure_max_shared_carveout_sm86<fn>();
+  constexpr auto fn = gated_flash_attention_d128_bf16_kernel<GATE, CAUSAL>;
+  ensure_max_shared_carveout<fn>();
   fn<<<grid, 128, 0, stream>>>(q_bf16, k_bf16, v_bf16, gate_logits, out_bf16,
                                q_tokens, kv_tokens, num_heads, num_kv_heads,
                                gqa_ratio);
   check_cuda(cudaPeekAtLastError(), "Launch SM86 BF16 FlashAttention-2");
 }
 
-} // namespace
+} // namespace sm86
+
+using namespace sm86;
 
 template <>
 void prequant_kv_fp8_arch<GpuArch::SM86>(
@@ -2040,7 +2042,7 @@ void prequant_kv_fp8_arch<GpuArch::SM86>(
   auto *v_i8_t = reinterpret_cast<std::int8_t *>(ws.v_fp8_t);
 
   float *partial_buf = reinterpret_cast<float *>(ws.k_fp8);
-  compute_kv_stats_split_sm86_kernel<false><<<
+  compute_kv_stats_split_kernel<false><<<
       dim3(static_cast<unsigned>(num_kv_heads),
            static_cast<unsigned>(2 * KV_STATS_SPLIT_T),
            static_cast<unsigned>(batch)),
@@ -2048,7 +2050,7 @@ void prequant_kv_fp8_arch<GpuArch::SM86>(
                         nullptr, nullptr, 0.0F, partial_buf, kv_tokens,
                         num_kv_heads);
   check_cuda(cudaPeekAtLastError(), "Launch SM86 SageAttention KV stats split");
-  reduce_kv_stats_sm86_kernel<<<
+  reduce_kv_stats_kernel<<<
       dim3(static_cast<unsigned>(num_kv_heads), static_cast<unsigned>(batch)),
       128, 0, stream>>>(partial_buf, v_sc, k_mean, v_mean, kv_tokens,
                         num_kv_heads);
@@ -2056,7 +2058,7 @@ void prequant_kv_fp8_arch<GpuArch::SM86>(
              "Launch SM86 SageAttention KV stats reduce");
 
   const int num_kv_tiles = (kv_tokens + 63) / 64;
-  prequant_kv_sage_sm86_kernel<<<
+  prequant_kv_sage_kernel<<<
       dim3(static_cast<unsigned>(num_kv_tiles),
            static_cast<unsigned>(num_kv_heads), static_cast<unsigned>(batch)),
       128, 0, stream>>>(k_bf16, v_bf16, v_sc, k_mean, v_mean, k_i8, ws.k_sc,
@@ -2065,14 +2067,13 @@ void prequant_kv_fp8_arch<GpuArch::SM86>(
 }
 
 template <>
-void prequant_v_fp8_arch<GpuArch::SM86>(const __nv_bfloat16 * /*v_bf16*/,
-                                        const AttentionWorkspace & /*ws*/,
-                                        int /*batch*/, int /*kv_tokens*/,
-                                        int /*num_kv_heads*/,
-                                        cudaStream_t /*stream*/) {
-  throw std::invalid_argument(
-      "SM 86 SageAttention prequantizes K and V jointly via "
-      "prequant_kv_fp8_arch (pass prequantized_kv=false).");
+std::size_t attention_v_sc_bytes_arch<GpuArch::SM86>(int batch,
+                                                     int /*kv_tokens*/,
+                                                     int num_kv_heads) {
+  // SM86 SageAttention packs V_sc + K_mean + V_mean (3x [B*H_kv, 128]).
+  constexpr std::size_t SAGE_V_SC_VECS = 3U;
+  return SAGE_V_SC_VECS * static_cast<std::size_t>(batch) *
+         static_cast<std::size_t>(num_kv_heads) * 128U * sizeof(float);
 }
 
 template <>
@@ -2092,15 +2093,15 @@ void flash_attention_d128_arch<GpuArch::SM86>(
   // run exact BF16->FP32 Tensor Core FA2 directly without prequant overhead.
   if (!prequantized_kv && kv_tokens < SAGE_MIN_KV_TOKENS) {
     if (causal) {
-      launch_bf16_fa2_sm86<GateMode::NONE, true>(
+      launch_bf16_fa2<GateMode::NONE, true>(
           q_bf16, k_bf16, v_bf16, gate_logits, out_bf16, batch, q_tokens,
           kv_tokens, num_heads, num_kv_heads, stream);
     } else if (gate_mode == GateMode::PER_ELEMENT) {
-      launch_bf16_fa2_sm86<GateMode::PER_ELEMENT, false>(
+      launch_bf16_fa2<GateMode::PER_ELEMENT, false>(
           q_bf16, k_bf16, v_bf16, gate_logits, out_bf16, batch, q_tokens,
           kv_tokens, num_heads, num_kv_heads, stream);
     } else {
-      launch_bf16_fa2_sm86<GateMode::NONE, false>(
+      launch_bf16_fa2<GateMode::NONE, false>(
           q_bf16, k_bf16, v_bf16, gate_logits, out_bf16, batch, q_tokens,
           kv_tokens, num_heads, num_kv_heads, stream);
     }
@@ -2113,72 +2114,87 @@ void flash_attention_d128_arch<GpuArch::SM86>(
   }
 
   if (causal) {
-    launch_sage_sm86<GateMode::NONE, true>(q_bf16, gate_logits, out_bf16, ws,
+    launch_sage<GateMode::NONE, true>(q_bf16, gate_logits, out_bf16, ws,
                                            batch, q_tokens, kv_tokens,
                                            num_heads, num_kv_heads, stream);
   } else if (gate_mode == GateMode::PER_ELEMENT) {
-    launch_sage_sm86<GateMode::PER_ELEMENT, false>(
+    launch_sage<GateMode::PER_ELEMENT, false>(
         q_bf16, gate_logits, out_bf16, ws, batch, q_tokens, kv_tokens,
         num_heads, num_kv_heads, stream);
   } else {
-    launch_sage_sm86<GateMode::NONE, false>(q_bf16, gate_logits, out_bf16, ws,
+    launch_sage<GateMode::NONE, false>(q_bf16, gate_logits, out_bf16, ws,
                                             batch, q_tokens, kv_tokens,
                                             num_heads, num_kv_heads, stream);
   }
 }
 
-void flash_attention_d128_rope_sm86(
-    const __nv_bfloat16 *q_bf16, __nv_bfloat16 *k_bf16,
-    const __nv_bfloat16 *v_bf16, const __nv_bfloat16 *q_norm,
-    const __nv_bfloat16 *k_norm, const float *rope_cos, const float *rope_sin,
-    float norm_eps, const __nv_bfloat16 *gate_logits, __nv_bfloat16 *out_bf16,
-    const AttentionWorkspace &ws, int batch, int q_tokens, int kv_tokens,
-    int num_heads, int num_kv_heads, GateMode gate_mode, cudaStream_t stream) {
-  if (kv_tokens < SAGE_MIN_KV_TOKENS) {
-    throw std::invalid_argument(
-        "flash_attention_d128_rope_sm86 requires kv_tokens >= 256");
+template <>
+void flash_attention_d128_qk_rope_arch<GpuArch::SM86>(
+    __nv_bfloat16 *q_bf16, __nv_bfloat16 *k_bf16, const __nv_bfloat16 *v_bf16,
+    const __nv_bfloat16 *q_norm, const __nv_bfloat16 *k_norm,
+    const float *rope_cos, const float *rope_sin, float norm_eps,
+    RopeLayout rope_layout, const __nv_bfloat16 *gate_logits,
+    __nv_bfloat16 *out_bf16, const AttentionWorkspace &ws, int batch,
+    int q_tokens, int kv_tokens, int num_heads, int num_kv_heads,
+    GateMode gate_mode, bool causal, cudaStream_t stream) {
+  if (!causal && kv_tokens >= SAGE_MIN_KV_TOKENS &&
+      rope_layout == RopeLayout::INTERLEAVED) {
+    const std::size_t bh = static_cast<std::size_t>(batch) *
+                           static_cast<std::size_t>(num_kv_heads);
+    float *v_sc = ws.v_sc;
+    float *k_mean = ws.v_sc + bh * 128U;
+    float *v_mean = ws.v_sc + 2U * bh * 128U;
+    auto *k_i8 = reinterpret_cast<std::int8_t *>(ws.k_fp8);
+    auto *v_i8_t = reinterpret_cast<std::int8_t *>(ws.v_fp8_t);
+
+    float *partial_buf = reinterpret_cast<float *>(ws.k_fp8);
+    compute_kv_stats_split_kernel<true><<<
+        dim3(static_cast<unsigned>(num_kv_heads),
+             static_cast<unsigned>(2 * KV_STATS_SPLIT_T),
+             static_cast<unsigned>(batch)),
+        256, 0, stream>>>(k_bf16, v_bf16, k_norm, rope_cos, rope_sin, norm_eps,
+                          partial_buf, kv_tokens, num_kv_heads);
+    check_cuda(cudaPeekAtLastError(),
+               "Launch SM86 SageAttention fused K-RoPE KV stats split");
+    reduce_kv_stats_kernel<<<
+        dim3(static_cast<unsigned>(num_kv_heads), static_cast<unsigned>(batch)),
+        128, 0, stream>>>(partial_buf, v_sc, k_mean, v_mean, kv_tokens,
+                          num_kv_heads);
+    check_cuda(cudaPeekAtLastError(),
+               "Launch SM86 SageAttention fused K-RoPE KV stats reduce");
+
+    const int num_kv_tiles = (kv_tokens + 63) / 64;
+    prequant_kv_sage_kernel<<<
+        dim3(static_cast<unsigned>(num_kv_tiles),
+             static_cast<unsigned>(num_kv_heads), static_cast<unsigned>(batch)),
+        128, 0, stream>>>(k_bf16, v_bf16, v_sc, k_mean, v_mean, k_i8, ws.k_sc,
+                          v_i8_t, kv_tokens, num_kv_heads);
+    check_cuda(cudaPeekAtLastError(), "Launch SM86 SageAttention KV prequant");
+
+    if (gate_mode == GateMode::PER_ELEMENT) {
+      launch_sage<GateMode::PER_ELEMENT, false, true>(
+          q_bf16, gate_logits, out_bf16, ws, batch, q_tokens, kv_tokens,
+          num_heads, num_kv_heads, stream, q_norm, rope_cos, rope_sin,
+          norm_eps);
+    } else {
+      launch_sage<GateMode::NONE, false, true>(
+          q_bf16, gate_logits, out_bf16, ws, batch, q_tokens, kv_tokens,
+          num_heads, num_kv_heads, stream, q_norm, rope_cos, rope_sin,
+          norm_eps);
+    }
+    return;
   }
-  const std::size_t bh = static_cast<std::size_t>(batch) *
-                         static_cast<std::size_t>(num_kv_heads);
-  float *v_sc = ws.v_sc;
-  float *k_mean = ws.v_sc + bh * 128U;
-  float *v_mean = ws.v_sc + 2U * bh * 128U;
-  auto *k_i8 = reinterpret_cast<std::int8_t *>(ws.k_fp8);
-  auto *v_i8_t = reinterpret_cast<std::int8_t *>(ws.v_fp8_t);
 
-  float *partial_buf = reinterpret_cast<float *>(ws.k_fp8);
-  compute_kv_stats_split_sm86_kernel<true><<<
-      dim3(static_cast<unsigned>(num_kv_heads),
-           static_cast<unsigned>(2 * KV_STATS_SPLIT_T),
-           static_cast<unsigned>(batch)),
-      256, 0, stream>>>(k_bf16, v_bf16, k_norm, rope_cos, rope_sin, norm_eps,
-                        partial_buf, kv_tokens, num_kv_heads);
-  check_cuda(cudaPeekAtLastError(),
-             "Launch SM86 SageAttention fused K-RoPE KV stats split");
-  reduce_kv_stats_sm86_kernel<<<
-      dim3(static_cast<unsigned>(num_kv_heads), static_cast<unsigned>(batch)),
-      128, 0, stream>>>(partial_buf, v_sc, k_mean, v_mean, kv_tokens,
-                        num_kv_heads);
-  check_cuda(cudaPeekAtLastError(),
-             "Launch SM86 SageAttention fused K-RoPE KV stats reduce");
-
-  const int num_kv_tiles = (kv_tokens + 63) / 64;
-  prequant_kv_sage_sm86_kernel<<<
-      dim3(static_cast<unsigned>(num_kv_tiles),
-           static_cast<unsigned>(num_kv_heads), static_cast<unsigned>(batch)),
-      128, 0, stream>>>(k_bf16, v_bf16, v_sc, k_mean, v_mean, k_i8, ws.k_sc,
-                        v_i8_t, kv_tokens, num_kv_heads);
-  check_cuda(cudaPeekAtLastError(), "Launch SM86 SageAttention KV prequant");
-
-  if (gate_mode == GateMode::PER_ELEMENT) {
-    launch_sage_sm86<GateMode::PER_ELEMENT, false, true>(
-        q_bf16, gate_logits, out_bf16, ws, batch, q_tokens, kv_tokens,
-        num_heads, num_kv_heads, stream, q_norm, rope_cos, rope_sin, norm_eps);
-  } else {
-    launch_sage_sm86<GateMode::NONE, false, true>(
-        q_bf16, gate_logits, out_bf16, ws, batch, q_tokens, kv_tokens,
-        num_heads, num_kv_heads, stream, q_norm, rope_cos, rope_sin, norm_eps);
-  }
+  per_head_rmsnorm_rope_inplace(stream, q_bf16, q_norm, rope_cos, rope_sin,
+                                q_tokens, num_heads, 128, norm_eps,
+                                rope_layout);
+  per_head_rmsnorm_rope_inplace(stream, k_bf16, k_norm, rope_cos, rope_sin,
+                                kv_tokens, num_kv_heads, 128, norm_eps,
+                                rope_layout);
+  flash_attention_d128_arch<GpuArch::SM86>(
+      q_bf16, k_bf16, v_bf16, gate_logits, out_bf16, ws, batch, q_tokens,
+      kv_tokens, num_heads, num_kv_heads, gate_mode, causal,
+      /*prequantized_kv=*/false, stream);
 }
 
 } // namespace mdit::gpu

@@ -7,7 +7,7 @@
 
 #include <cstdint>
 
-namespace mdit::gpu {
+namespace mdit::gpu::sm86 {
 
 // SM 80+ signed INT8 Tensor Core MMA (INT32 accumulate):
 // D[16x8] = A[16x32] * B[32x8] + C[16x8].
@@ -41,7 +41,7 @@ mma_m16n8k32_u8_s8_s32(std::int32_t &d0, std::int32_t &d1, std::int32_t &d2,
 // encodings including +/-0.0 and subnormals map exactly without rounding error;
 // multiply epilogue accumulator by `w_scale * 256.0F` once).
 __device__ __forceinline__ std::uint32_t
-decode_e4m3_pair_to_bf16x2_x2m8_sm86(std::uint16_t pair2) {
+decode_e4m3_pair_to_bf16x2_x2m8(std::uint16_t pair2) {
   const std::uint32_t b0 = static_cast<std::uint32_t>(pair2 & 0xFFU);
   const std::uint32_t b1 = static_cast<std::uint32_t>(pair2 >> 8);
   const std::uint32_t h0 = ((b0 & 0x80U) << 8) | ((b0 & 0x7FU) << 7);
@@ -53,4 +53,4 @@ decode_e4m3_pair_to_bf16x2_x2m8_sm86(std::uint16_t pair2) {
   return *reinterpret_cast<const std::uint32_t *>(&bf2);
 }
 
-} // namespace mdit::gpu
+} // namespace mdit::gpu::sm86

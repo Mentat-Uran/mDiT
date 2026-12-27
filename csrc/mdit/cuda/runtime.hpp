@@ -1,6 +1,5 @@
 #pragma once
 
-#include "cuda/buffer.hpp"
 #include "types.hpp"
 
 #include <cublas_v2.h>
@@ -12,6 +11,10 @@
 #include <utility>
 
 namespace mdit::gpu {
+
+constexpr std::size_t align_up_256(std::size_t bytes) noexcept {
+  return (bytes + 255U) & ~static_cast<std::size_t>(255U);
+}
 
 inline int cuda_device_count() {
   int count = 0;
@@ -432,5 +435,19 @@ private:
   DeviceId device_;
   cudaGraphExec_t exec_;
 };
+
+// Maximum single-graph execution duration (ms) permitted when the GPU runs
+// under a display kernel-execution watchdog (e.g. Windows WDDM 2s TDR).
+constexpr double KERNEL_TIMEOUT_CUDA_GRAPH_MAX_MS = 1000.0;
+
+// True when `device` has a kernel-execution timeout watchdog enabled (Windows
+// WDDM TDR or display-attached X11 GPU); false on headless Linux and TCC mode.
+inline bool device_has_kernel_timeout(DeviceId device) {
+  int has_timeout = 0;
+  check_cuda(cudaDeviceGetAttribute(&has_timeout, cudaDevAttrKernelExecTimeout,
+                                    static_cast<int>(device)),
+             "Query cudaDevAttrKernelExecTimeout");
+  return has_timeout != 0;
+}
 
 } // namespace mdit::gpu

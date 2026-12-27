@@ -6,7 +6,7 @@
 
 #include <cstdint>
 
-namespace mdit::gpu {
+namespace mdit::gpu::sm120 {
 
 // Single-word lane-interleaved SM 120a unpack:
 // `w01` packs 4 bytes = {b0_lo, b0_hi, b1_lo, b1_hi} for one lane's
@@ -155,4 +155,4 @@ __device__ __forceinline__ void mma_m16n8k64_e2m1_ue4m3_f32(
 #endif
 }
 
-} // namespace mdit::gpu
+} // namespace mdit::gpu::sm120
