@@ -21,7 +21,7 @@ void layernorm_adaln_spans(
     __nv_bfloat16 *out_bf16, int rows, int hidden_dim, float eps,
     int split_row2 = -1, const __nv_bfloat16 *prev_gate_c = nullptr,
     const __nv_bfloat16 *scale_c = nullptr,
-    const __nv_bfloat16 *shift_c = nullptr);
+    const __nv_bfloat16 *shift_c = nullptr, int seq_len = 0);
 
 // Same as `layernorm_adaln_spans`, fused directly into dynamic activation
 // quantization (`ActFormat::NVFP4`, `ActFormat::FP8`, or `ActFormat::INT8`).
@@ -34,7 +34,7 @@ void fused_layernorm_adaln_quant_spans(
     int hidden_dim, float eps, int split_row2 = -1,
     const __nv_bfloat16 *prev_gate_c = nullptr,
     const __nv_bfloat16 *scale_c = nullptr,
-    const __nv_bfloat16 *shift_c = nullptr);
+    const __nv_bfloat16 *shift_c = nullptr, int seq_len = 0);
 
 // Precompute FLUX.3 4D RoPE (cos, sin) [lat_h * lat_w + text_len, 64] FP32
 // on GPU (axes [32,32,32,32], image first with row/col*image_rope_scale, then text on axis 3).

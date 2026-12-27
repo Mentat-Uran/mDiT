@@ -223,7 +223,7 @@ void flash_attention_d128_qkv(
     const __nv_bfloat16 *k_norm, const float *rope_cos, const float *rope_sin,
     float norm_eps, RopeLayout rope_layout, __nv_bfloat16 *out_bf16,
     void *scratch, const AttentionKVCache *ref_cache, int ref_layer, int tokens,
-    int num_heads, cudaStream_t stream);
+    int num_heads, cudaStream_t stream, int batch = 1);
 
 // Arch-specific packed-QKV + reference KV cache hooks (`arch/sm{86,89,120}/`).
 template <GpuArch Arch>

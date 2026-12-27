@@ -61,6 +61,7 @@ struct MossRefKV {
 struct MossDiTWorkspace {
   int max_img_tokens = 0;
   int max_total_tokens = 0;
+  int max_batch_size = 1;
   int padded_total_tokens = 0;
   int max_ref_tokens = 0;
   int max_kv_tokens = 0;
@@ -105,7 +106,8 @@ public:
   MossImageDiT &operator=(const MossImageDiT &) = delete;
 
   MossDiTWorkspace allocate_workspace(int max_txt_len, int lat_h, int lat_w,
-                                      int max_ref_tokens = 0) const;
+                                      int max_ref_tokens = 0,
+                                      int max_batch_size = 1) const;
 
   // Precompute 4D split-half RoPE and run text_embedder (proj + 2 BF16 TextBlocks)
   // once per prompt (independent of timestep and noisy latent).
@@ -129,7 +131,8 @@ public:
                         const float *d_timestep_x1000,
                         const MossConditioning &cond, MossDiTWorkspace &ws,
                         float *velocity_out_f32, int skip_layer = -1,
-                        const MossRefKV *ref_kv = nullptr) const;
+                        const MossRefKV *ref_kv = nullptr,
+                        int batch_size = 1) const;
 
   const MossDiTConfig &config() const { return cfg_; }
   std::size_t weight_bytes() const { return total_weight_bytes_; }
@@ -176,7 +179,8 @@ private:
 
   MossDiTWorkspace allocate_workspace_tokens(int max_total_tokens,
                                              int max_img_tokens,
-                                             int max_ref_tokens) const;
+                                             int max_ref_tokens,
+                                             int max_batch_size = 1) const;
 
   DeviceId dev_;
   MossDiTConfig cfg_;

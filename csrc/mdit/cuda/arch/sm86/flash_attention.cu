@@ -2186,11 +2186,11 @@ void flash_attention_d128_qk_rope_arch<GpuArch::SM86>(
   }
 
   per_head_rmsnorm_rope_inplace(stream, q_bf16, q_norm, rope_cos, rope_sin,
-                                q_tokens, num_heads, 128, norm_eps,
-                                rope_layout);
+                                q_tokens, num_heads, 128, norm_eps, rope_layout,
+                                batch);
   per_head_rmsnorm_rope_inplace(stream, k_bf16, k_norm, rope_cos, rope_sin,
                                 kv_tokens, num_kv_heads, 128, norm_eps,
-                                rope_layout);
+                                rope_layout, batch);
   flash_attention_d128_arch<GpuArch::SM86>(
       q_bf16, k_bf16, v_bf16, gate_logits, out_bf16, ws, batch, q_tokens,
       kv_tokens, num_heads, num_kv_heads, gate_mode, causal,

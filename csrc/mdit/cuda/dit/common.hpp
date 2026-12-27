@@ -42,7 +42,8 @@ void fused_residual_rmsnorm_adaln_quant(
     int hidden_dim, float eps, int split_row = -1,
     const __nv_bfloat16 *prev_gate_b = nullptr,
     const __nv_bfloat16 *mod_scale_b = nullptr,
-    const __nv_bfloat16 *mod_shift_b = nullptr);
+    const __nv_bfloat16 *mod_shift_b = nullptr, int seq_len = 0,
+    int row_offset = 0);
 
 // Weighted RMSNorm + dynamic activation quantization (for Qwen3-VL / TextFusion).
 void fused_rmsnorm_quant(cudaStream_t stream, ActFormat format,
@@ -87,17 +88,19 @@ void per_head_rmsnorm_rope_inplace(cudaStream_t stream, __nv_bfloat16 *x,
                                    const __nv_bfloat16 *weight,
                                    const float *rope_cos, const float *rope_sin,
                                    int tokens, int num_heads, int head_dim,
-                                   float eps, RopeLayout layout);
+                                   float eps, RopeLayout layout,
+                                   int batch = 1);
 
-// Single-pass per-head RMSNorm + RoPE directly into SM120 FA2 FP8 K layout:
-// `k_fp8` [num_kv_heads, padded_kv, 128] and `k_sc` [num_kv_heads, padded_kv].
+// Single-pass per-head RMSNorm + RoPE directly into SM89/SM120 FA2 FP8 K layout:
+// `k_fp8` [batch * num_kv_heads, padded_kv, 128] and `k_sc` [batch * num_kv_heads, num_kv_tiles].
 void per_head_rmsnorm_rope_to_fp8_k(cudaStream_t stream,
                                     const __nv_bfloat16 *k_bf16,
                                     const __nv_bfloat16 *weight,
                                     const float *rope_cos,
                                     const float *rope_sin, std::uint8_t *k_fp8,
                                     float *k_sc, int tokens, int num_kv_heads,
-                                    int head_dim, float eps, RopeLayout layout);
+                                    int head_dim, float eps, RopeLayout layout,
+                                    int batch = 1);
 
 // Krea 2 LastLayer norm+modulation: y = (1 + scale) * rmsnorm(x, w) + shift.
 void rmsnorm_modulate(cudaStream_t stream, const __nv_bfloat16 *x,

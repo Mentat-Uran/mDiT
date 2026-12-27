@@ -192,19 +192,17 @@ T2IResult T2IRecipe::generate(const T2IRequest &req,
   }
 
   // -------------------------------------------------------------------------
-  // Stage 2: Krea 2 DiT NVFP4 + Per-Step CUDA Graph Denoising (+ optional CFG)
+  // Stage 2: Krea 2 DiT NVFP4 + Parallel Batched CUDA Graph Denoising
   // -------------------------------------------------------------------------
   const std::size_t latent_elems =
       static_cast<std::size_t>(16) * lat_h * lat_w;
-  gpu::DeviceBuffer<float> latent_f32(dev_, latent_elems);
-  gpu::DeviceBuffer<float> velocity_pos_f32(dev_, latent_elems);
+  const std::size_t batch_latent_elems =
+      static_cast<std::size_t>(batch_size) * latent_elems;
+  gpu::DeviceBuffer<float> latent_f32(dev_, batch_latent_elems);
+  gpu::DeviceBuffer<float> velocity_pos_f32(dev_, batch_latent_elems);
   gpu::DeviceBuffer<float> velocity_neg_f32;
   if (use_cfg) {
-    velocity_neg_f32 = gpu::DeviceBuffer<float>(dev_, latent_elems);
-  }
-  std::vector<std::vector<float>> finished_latents;
-  if (batch_size > 1) {
-    finished_latents.resize(static_cast<std::size_t>(batch_size));
+    velocity_neg_f32 = gpu::DeviceBuffer<float>(dev_, batch_latent_elems);
   }
 
   {
@@ -240,144 +238,111 @@ T2IResult T2IRecipe::generate(const T2IRequest &req,
                   result.timings.prepare_cond_ms, t_total0, 0.06, 0,
                   batch_size);
 
-    auto ws = dit_ptr->allocate_workspace(max_txt_len, lat_h, lat_w);
+    auto ws = dit_ptr->allocate_workspace(max_txt_len, lat_h, lat_w,
+                                          /*max_ref_tokens=*/0, batch_size);
     const std::vector<float> sigmas =
         compute_flux_simple_sigmas(req.steps, req.shift);
 
-    auto emit_one_step = [&](cudaStream_t s, int step) {
+    // Device-parameterized step params: [sigma * 1000.0, 0.0, dt]
+    gpu::DeviceBuffer<float> d_step_params(dev_, 3);
+    gpu::PinnedBuffer<float> h_step_params(3);
+
+    auto upload_step_params = [&](int step) {
       const float sigma = sigmas[static_cast<std::size_t>(step)];
       const float sigma_next = sigmas[static_cast<std::size_t>(step + 1)];
-      const float dt = sigma_next - sigma;
-      dit_ptr->forward_step(blas_.get(), s, latent_f32.data(), sigma, cond_pos,
-                            ws, velocity_pos_f32.data());
+      h_step_params.data()[0] = sigma * 1000.0F;
+      h_step_params.data()[1] = 0.0F;
+      h_step_params.data()[2] = sigma_next - sigma;
+      gpu::check_cuda(
+          cudaMemcpyAsync(d_step_params.data(), h_step_params.data(),
+                          3U * sizeof(float), cudaMemcpyHostToDevice,
+                          stream_.get()),
+          "Upload Krea2 T2I step params");
+    };
+
+    auto run_step_ops = [&]() {
+      dit_ptr->forward_step_ptr(blas_.get(), stream_.get(), latent_f32.data(),
+                                d_step_params.data(), cond_pos, ws,
+                                velocity_pos_f32.data(), batch_size);
       if (use_cfg) {
-        dit_ptr->forward_step(blas_.get(), s, latent_f32.data(), sigma,
-                              cond_neg, ws, velocity_neg_f32.data());
-        gpu::flow_euler_cfg_step(s, latent_f32.data(),
-                                     velocity_pos_f32.data(),
-                                     velocity_neg_f32.data(), latent_elems,
-                                     req.cfg_scale, dt);
+        dit_ptr->forward_step_ptr(blas_.get(), stream_.get(), latent_f32.data(),
+                                  d_step_params.data(), cond_neg, ws,
+                                  velocity_neg_f32.data(), batch_size);
+        gpu::flow_euler_cfg_step_ptr(
+            stream_.get(), latent_f32.data(), velocity_pos_f32.data(),
+            velocity_neg_f32.data(), batch_latent_elems, req.cfg_scale,
+            d_step_params.data() + 2);
       } else {
-        gpu::flow_euler_step(s, latent_f32.data(), velocity_pos_f32.data(),
-                                 latent_elems, dt);
+        gpu::flow_euler_step_ptr(stream_.get(), latent_f32.data(),
+                                 velocity_pos_f32.data(), batch_latent_elems,
+                                 d_step_params.data() + 2);
       }
     };
 
-    const int total_denoise_steps = batch_size * req.steps;
+    const bool has_kernel_timeout = gpu::device_has_kernel_timeout(dev_);
+    bool use_graph = req.use_cuda_graph && (req.steps >= 2);
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t graph_exec = nullptr;
+    struct GraphGuard {
+      cudaGraph_t &g;
+      cudaGraphExec_t &ge;
+      ~GraphGuard() {
+        if (ge != nullptr) cudaGraphExecDestroy(ge);
+        if (g != nullptr) cudaGraphDestroy(g);
+      }
+    } graph_guard{graph, graph_exec};
 
-    if (req.use_cuda_graph) {
-      // Capture one CUDA Graph per step once and reuse across all batch items.
-      std::vector<cudaGraph_t> graphs(static_cast<std::size_t>(req.steps),
-                                      nullptr);
-      std::vector<cudaGraphExec_t> execs(static_cast<std::size_t>(req.steps),
-                                         nullptr);
-      auto cleanup_graphs = [&]() noexcept {
-        for (cudaGraphExec_t e : execs) {
-          if (e != nullptr) cudaGraphExecDestroy(e);
-        }
-        for (cudaGraph_t g : graphs) {
-          if (g != nullptr) cudaGraphDestroy(g);
-        }
-      };
+    {
+      NvtxScope s2_run("Stage2::DenoiseLoop");
+      const auto t_denoise0 = Clock::now();
+      for (int bi = 0; bi < batch_size; ++bi) {
+        gpu::fill_seeded_normal(
+            stream_.get(),
+            latent_f32.data() + static_cast<std::size_t>(bi) * latent_elems,
+            latent_elems, active_seeds[static_cast<std::size_t>(bi)]);
+      }
+      stream_.synchronize();
 
-      try {
-        {
-          NvtxScope s2_cap("Stage2::CapturePerStepCudaGraphs");
-          const auto t0 = Clock::now();
-          for (int step = 0; step < req.steps; ++step) {
-            check_cancel(stream_, is_cancelled, "during graph capture");
+      for (int step = 0; step < req.steps; ++step) {
+        check_cancel(stream_, is_cancelled, "before denoise step");
+        const auto t_step0 = Clock::now();
+        upload_step_params(step);
+
+        const bool warmup_step = (step == 0);
+        if (warmup_step || !use_graph) {
+          run_step_ops();
+          stream_.synchronize();
+        } else {
+          if (graph_exec == nullptr) {
+            const auto tc0 = Clock::now();
             gpu::check_cuda(
                 cudaStreamBeginCapture(stream_.get(),
                                        cudaStreamCaptureModeThreadLocal),
-                "Begin per-step CUDA Graph capture");
-            emit_one_step(stream_.get(), step);
+                "Begin Krea2 T2I CUDA Graph capture");
+            run_step_ops();
+            gpu::check_cuda(cudaStreamEndCapture(stream_.get(), &graph),
+                            "End Krea2 T2I CUDA Graph capture");
             gpu::check_cuda(
-                cudaStreamEndCapture(stream_.get(),
-                                     &graphs[static_cast<std::size_t>(step)]),
-                "End per-step CUDA Graph capture");
-            gpu::check_cuda(
-                cudaGraphInstantiate(&execs[static_cast<std::size_t>(step)],
-                                     graphs[static_cast<std::size_t>(step)],
-                                     nullptr, nullptr, 0),
-                "Instantiate per-step CUDA Graph");
+                cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0),
+                "Instantiate Krea2 T2I CUDA Graph");
+            result.timings.graph_capture_ms = elapsed_ms(tc0, Clock::now());
           }
-          result.timings.graph_capture_ms = elapsed_ms(t0, Clock::now());
-        }
-        {
-          NvtxScope s2_run("Stage2::DenoiseGraphLoop");
-          const auto t_denoise0 = Clock::now();
-          for (int bi = 0; bi < batch_size; ++bi) {
-            check_cancel(stream_, is_cancelled, "before batch item denoise");
-            gpu::fill_seeded_normal(stream_.get(), latent_f32.data(),
-                                    latent_elems,
-                                    active_seeds[static_cast<std::size_t>(bi)]);
-            stream_.synchronize();
-            for (int step = 0; step < req.steps; ++step) {
-              check_cancel(stream_, is_cancelled, "before denoise step");
-              const auto t_step0 = Clock::now();
-              gpu::check_cuda(
-                  cudaGraphLaunch(execs[static_cast<std::size_t>(step)],
-                                  stream_.get()),
-                  "Launch step CUDA Graph");
-              stream_.synchronize();
-              check_cancel(stream_, is_cancelled, "after denoise step");
-              const double step_ms = elapsed_ms(t_step0, Clock::now());
-              const int done_steps = bi * req.steps + step + 1;
-              const double frac =
-                  0.06 + 0.86 * static_cast<double>(done_steps) /
-                             static_cast<double>(total_denoise_steps);
-              emit_progress(on_progress, "denoise", step + 1, req.steps,
-                            step_ms, t_total0, frac, bi, batch_size);
-            }
-            if (batch_size > 1) {
-              auto &dst = finished_latents[static_cast<std::size_t>(bi)];
-              dst.resize(latent_elems);
-              gpu::check_cuda(
-                  cudaMemcpyAsync(dst.data(), latent_f32.data(),
-                                  latent_f32.bytes(), cudaMemcpyDeviceToHost,
-                                  stream_.get()),
-                  "Copy finished Krea2 latent to host");
-              stream_.synchronize();
-            }
-          }
-          result.timings.denoise_ms = elapsed_ms(t_denoise0, Clock::now());
-        }
-      } catch (...) {
-        cleanup_graphs();
-        throw;
-      }
-      cleanup_graphs();
-    } else {
-      NvtxScope s2_run("Stage2::DenoiseEager");
-      const auto t_denoise0 = Clock::now();
-      for (int bi = 0; bi < batch_size; ++bi) {
-        check_cancel(stream_, is_cancelled, "before eager batch item");
-        gpu::fill_seeded_normal(stream_.get(), latent_f32.data(), latent_elems,
-                                active_seeds[static_cast<std::size_t>(bi)]);
-        stream_.synchronize();
-        for (int step = 0; step < req.steps; ++step) {
-          check_cancel(stream_, is_cancelled, "before eager denoise step");
-          const auto t_step0 = Clock::now();
-          emit_one_step(stream_.get(), step);
-          stream_.synchronize();
-          check_cancel(stream_, is_cancelled, "after eager denoise step");
-          const double step_ms = elapsed_ms(t_step0, Clock::now());
-          const int done_steps = bi * req.steps + step + 1;
-          const double frac =
-              0.06 + 0.86 * static_cast<double>(done_steps) /
-                         static_cast<double>(total_denoise_steps);
-          emit_progress(on_progress, "denoise", step + 1, req.steps, step_ms,
-                        t_total0, frac, bi, batch_size);
-        }
-        if (batch_size > 1) {
-          auto &dst = finished_latents[static_cast<std::size_t>(bi)];
-          dst.resize(latent_elems);
-          gpu::check_cuda(
-              cudaMemcpyAsync(dst.data(), latent_f32.data(), latent_f32.bytes(),
-                              cudaMemcpyDeviceToHost, stream_.get()),
-              "Copy finished Krea2 latent to host");
+          gpu::check_cuda(cudaGraphLaunch(graph_exec, stream_.get()),
+                          "Launch Krea2 T2I CUDA Graph");
           stream_.synchronize();
         }
+
+        check_cancel(stream_, is_cancelled, "after denoise step");
+        const double step_ms = elapsed_ms(t_step0, Clock::now());
+        if (warmup_step && use_graph && has_kernel_timeout &&
+            step_ms >= gpu::KERNEL_TIMEOUT_CUDA_GRAPH_MAX_MS) {
+          use_graph = false;
+        }
+        const double frac =
+            0.06 + 0.86 * static_cast<double>(step + 1) /
+                       static_cast<double>(req.steps);
+        emit_progress(on_progress, "denoise", step + 1, req.steps, step_ms,
+                      t_total0, frac, 0, batch_size);
       }
       result.timings.denoise_ms = elapsed_ms(t_denoise0, Clock::now());
     }
@@ -411,17 +376,11 @@ T2IResult T2IRecipe::generate(const T2IRequest &req,
                            static_cast<double>(batch_size));
         emit_progress(on_progress, "vae_decode", bi + 1, batch_size, 0.0,
                       t_total0, frac, bi, batch_size);
-        if (batch_size > 1) {
-          const auto &src = finished_latents[static_cast<std::size_t>(bi)];
-          gpu::check_cuda(
-              cudaMemcpyAsync(latent_f32.data(), src.data(), latent_f32.bytes(),
-                              cudaMemcpyHostToDevice, stream_.get()),
-              "Upload Krea2 latent for VAE decode");
-          stream_.synchronize();
-        }
         auto rgb = vae_ptr->decode_tiled_to_rgb_u8(
-            blas_.get(), stream_.get(), latent_f32.data(), lat_h, lat_w,
-            req.vae_tile_size, req.vae_tile_overlap, is_cancelled);
+            blas_.get(), stream_.get(),
+            latent_f32.data() + static_cast<std::size_t>(bi) * latent_elems,
+            lat_h, lat_w, req.vae_tile_size, req.vae_tile_overlap,
+            is_cancelled);
         if (on_image) {
           on_image(bi, active_seeds[static_cast<std::size_t>(bi)], req.width,
                    req.height, std::move(rgb));

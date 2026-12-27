@@ -17,7 +17,8 @@ void fused_residual_rmsnorm_adaln_quant_dual(
     int hidden_dim, float eps, int split_row = -1,
     const __nv_bfloat16 *prev_gate_b = nullptr,
     const __nv_bfloat16 *mod_scale_b = nullptr,
-    const __nv_bfloat16 *mod_shift_b = nullptr);
+    const __nv_bfloat16 *mod_shift_b = nullptr, int seq_len = 0,
+    int row_offset = 0);
 
 // Weighted sum along axis 1: out[b, d] = sum_{k=0..n-1} x[b, k, d] * w[k].
 void weighted_sum_axis1(cudaStream_t stream, const __nv_bfloat16 *x,

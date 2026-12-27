@@ -264,13 +264,11 @@ I2IResult I2IRecipe::generate(const I2IRequest &req,
                 timings.encode_text_ms, t_total0, 0.10, 0, batch_size);
 
   // ==========================================================================
-  // Stage 2: Flux3DiT (image + image_cond + txt) + Single Static CUDA Graph
+  // Stage 2: Flux3DiT (image + image_cond + txt) + Parallel Batched CUDA Graph
   // ==========================================================================
-  gpu::DeviceBuffer<float> latent(dev_, latent_elems);
-  std::vector<std::vector<float>> finished_latents;
-  if (batch_size > 1) {
-    finished_latents.resize(static_cast<std::size_t>(batch_size));
-  }
+  const std::size_t batch_latent_elems =
+      static_cast<std::size_t>(batch_size) * latent_elems;
+  gpu::DeviceBuffer<float> latent(dev_, batch_latent_elems);
   {
     NvtxScope nvtx("stage2_flux3_dit_i2i");
     std::unique_ptr<models::Flux3DiT> local_dit;
@@ -301,8 +299,8 @@ I2IResult I2IRecipe::generate(const I2IRequest &req,
     ref_latents.clear();
 
     auto ws = dit_ptr->allocate_workspace(txt_len, lat_h, lat_w,
-                                          cond.ref_tokens);
-    gpu::DeviceBuffer<float> velocity(dev_, latent_elems);
+                                          cond.ref_tokens, batch_size);
+    gpu::DeviceBuffer<float> velocity(dev_, batch_latent_elems);
     gpu::DeviceBuffer<float> d_step_params(dev_, 4);
     gpu::PinnedBuffer<float> h_step_params(4);
     stream_.synchronize();
@@ -312,7 +310,7 @@ I2IResult I2IRecipe::generate(const I2IRequest &req,
         compute_flux3_sigmas_denoise(req.steps, req.alpha, req.denoise);
 
     const bool has_kernel_timeout = gpu::device_has_kernel_timeout(dev_);
-    bool use_graph = req.use_cuda_graph && (req.steps >= 2 || batch_size >= 2);
+    bool use_graph = req.use_cuda_graph && (req.steps >= 2);
 
     auto upload_step_params = [&](int step_idx) {
       const float sigma = sigmas[static_cast<std::size_t>(step_idx)];
@@ -331,9 +329,9 @@ I2IResult I2IRecipe::generate(const I2IRequest &req,
     auto run_step_ops = [&]() {
       dit_ptr->forward_step_ptr(blas_.get(), stream_.get(), latent.data(),
                                 d_step_params.data(), cond, ws,
-                                velocity.data());
+                                velocity.data(), batch_size);
       gpu::flow_euler_step_ptr(stream_.get(), latent.data(),
-                                   velocity.data(), latent_elems,
+                                   velocity.data(), batch_latent_elems,
                                    d_step_params.data() + 3);
     };
 
@@ -348,78 +346,68 @@ I2IResult I2IRecipe::generate(const I2IRequest &req,
       }
     } graph_guard{graph, graph_exec};
 
-    const int total_denoise_steps = batch_size * req.steps;
     const auto t_den0 = Clock::now();
     for (int bi = 0; bi < batch_size; ++bi) {
-      check_cancel_i2i(stream_, is_cancelled, "before batch item denoise");
+      float *lat_b =
+          latent.data() + static_cast<std::size_t>(bi) * latent_elems;
+      float *vel_b =
+          velocity.data() + static_cast<std::size_t>(bi) * latent_elems;
       const std::uint64_t cur_seed =
           active_seeds[static_cast<std::size_t>(bi)];
       if (need_sdedit) {
         gpu::check_cuda(
-            cudaMemcpyAsync(latent.data(), init_latent.data(), latent.bytes(),
+            cudaMemcpyAsync(lat_b, init_latent.data(),
+                            latent_elems * sizeof(float),
                             cudaMemcpyDeviceToDevice, stream_.get()),
             "Copy FLUX.3 init_latent");
-        gpu::fill_seeded_normal(stream_.get(), velocity.data(), latent_elems,
-                                cur_seed);
-        gpu::flow_init_sdedit(stream_.get(), latent.data(), velocity.data(),
-                              latent_elems, sigmas[0]);
+        gpu::fill_seeded_normal(stream_.get(), vel_b, latent_elems, cur_seed);
+        gpu::flow_init_sdedit(stream_.get(), lat_b, vel_b, latent_elems,
+                              sigmas[0]);
       } else {
-        gpu::fill_seeded_normal(stream_.get(), latent.data(), latent_elems,
-                                cur_seed);
+        gpu::fill_seeded_normal(stream_.get(), lat_b, latent_elems, cur_seed);
       }
-      stream_.synchronize();
+    }
+    stream_.synchronize();
 
-      for (int s = 0; s < req.steps; ++s) {
-        check_cancel_i2i(stream_, is_cancelled, "during denoise");
-        const auto ts0 = Clock::now();
-        upload_step_params(s);
+    for (int s = 0; s < req.steps; ++s) {
+      check_cancel_i2i(stream_, is_cancelled, "during denoise");
+      const auto ts0 = Clock::now();
+      upload_step_params(s);
 
-        const bool warmup_step = (bi == 0 && s == 0);
-        if (warmup_step || !use_graph) {
+      const bool warmup_step = (s == 0);
+      if (warmup_step || !use_graph) {
+        run_step_ops();
+        stream_.synchronize();
+      } else {
+        if (graph_exec == nullptr) {
+          const auto tc0 = Clock::now();
+          gpu::check_cuda(
+              cudaStreamBeginCapture(stream_.get(),
+                                     cudaStreamCaptureModeThreadLocal),
+              "Begin FLUX.3 I2I CUDA Graph capture");
           run_step_ops();
-          stream_.synchronize();
-        } else {
-          if (graph_exec == nullptr) {
-            const auto tc0 = Clock::now();
-            gpu::check_cuda(
-                cudaStreamBeginCapture(stream_.get(),
-                                       cudaStreamCaptureModeThreadLocal),
-                "Begin FLUX.3 I2I CUDA Graph capture");
-            run_step_ops();
-            gpu::check_cuda(cudaStreamEndCapture(stream_.get(), &graph),
-                            "End FLUX.3 I2I CUDA Graph capture");
-            gpu::check_cuda(
-                cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0),
-                "Instantiate FLUX.3 I2I CUDA Graph");
-            timings.graph_capture_ms = elapsed_ms(tc0, Clock::now());
-          }
-          gpu::check_cuda(cudaGraphLaunch(graph_exec, stream_.get()),
-                          "Launch FLUX.3 I2I CUDA Graph");
-          stream_.synchronize();
+          gpu::check_cuda(cudaStreamEndCapture(stream_.get(), &graph),
+                          "End FLUX.3 I2I CUDA Graph capture");
+          gpu::check_cuda(
+              cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0),
+              "Instantiate FLUX.3 I2I CUDA Graph");
+          timings.graph_capture_ms = elapsed_ms(tc0, Clock::now());
         }
-
-        const double step_ms = elapsed_ms(ts0, Clock::now());
-        if (warmup_step && use_graph && has_kernel_timeout &&
-            step_ms >= gpu::KERNEL_TIMEOUT_CUDA_GRAPH_MAX_MS) {
-          use_graph = false;
-        }
-        const int done_steps = bi * req.steps + s + 1;
-        const double prog =
-            0.12 + 0.80 * (static_cast<double>(done_steps) /
-                           static_cast<double>(total_denoise_steps));
-        emit_progress(on_progress, "denoise", s + 1, req.steps, step_ms,
-                      t_total0, prog, bi, batch_size);
-      }
-
-      if (batch_size > 1) {
-        auto &dst = finished_latents[static_cast<std::size_t>(bi)];
-        dst.resize(latent_elems);
-        gpu::check_cuda(
-            cudaMemcpyAsync(dst.data(), latent.data(), latent.bytes(),
-                            cudaMemcpyDeviceToHost, stream_.get()),
-            "Copy finished FLUX.3 I2I latent to host");
+        gpu::check_cuda(cudaGraphLaunch(graph_exec, stream_.get()),
+                        "Launch FLUX.3 I2I CUDA Graph");
         stream_.synchronize();
       }
+
+      const double step_ms = elapsed_ms(ts0, Clock::now());
+      if (warmup_step && use_graph && has_kernel_timeout &&
+          step_ms >= gpu::KERNEL_TIMEOUT_CUDA_GRAPH_MAX_MS) {
+        use_graph = false;
+      }
+      const double prog =
+          0.12 + 0.80 * (static_cast<double>(s + 1) /
+                         static_cast<double>(req.steps));
+      emit_progress(on_progress, "denoise", s + 1, req.steps, step_ms,
+                    t_total0, prog, 0, batch_size);
     }
     timings.denoise_ms = elapsed_ms(t_den0, Clock::now());
   }
@@ -451,17 +439,10 @@ I2IResult I2IRecipe::generate(const I2IRequest &req,
                          static_cast<double>(batch_size));
       emit_progress(on_progress, "vae_decode", bi + 1, batch_size, 0.0,
                     t_total0, frac, bi, batch_size);
-      if (batch_size > 1) {
-        const auto &src = finished_latents[static_cast<std::size_t>(bi)];
-        gpu::check_cuda(
-            cudaMemcpyAsync(latent.data(), src.data(), latent.bytes(),
-                            cudaMemcpyHostToDevice, stream_.get()),
-            "Upload FLUX.3 I2I latent for VAE decode");
-        stream_.synchronize();
-      }
       auto rgb = vae_ptr->decode_tiled_to_rgb_u8(
-          blas_.get(), stream_.get(), latent.data(), lat_h, lat_w,
-          req.vae_tile_size, req.vae_tile_overlap, is_cancelled);
+          blas_.get(), stream_.get(),
+          latent.data() + static_cast<std::size_t>(bi) * latent_elems, lat_h,
+          lat_w, req.vae_tile_size, req.vae_tile_overlap, is_cancelled);
       if (on_image) {
         on_image(bi, active_seeds[static_cast<std::size_t>(bi)], req.width,
                  req.height, std::move(rgb));

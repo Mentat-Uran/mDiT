@@ -527,45 +527,51 @@ MossImageDiT::MossImageDiT(DeviceId dev, cudaStream_t stream,
 }
 
 MossDiTWorkspace MossImageDiT::allocate_workspace_tokens(
-    int max_total_tokens, int max_img_tokens, int max_ref_tokens) const {
+    int max_total_tokens, int max_img_tokens, int max_ref_tokens,
+    int max_batch_size) const {
   gpu::DeviceGuard guard(dev_);
+  if (max_batch_size <= 0) {
+    throw std::invalid_argument("MossImageDiT requires max_batch_size >= 1");
+  }
   MossDiTWorkspace ws;
   const int total_tokens = max_total_tokens;
-  const int padded_tokens = (total_tokens + 127) & ~127;
+  const int total_rows = total_tokens * max_batch_size;
+  const int padded_rows = (total_rows + 127) & ~127;
   const int kv_tokens = total_tokens + std::max(0, max_ref_tokens);
   const int D = cfg_.dim;
   const int F = cfg_.ffn_dim;
 
   ws.max_img_tokens = max_img_tokens;
   ws.max_total_tokens = total_tokens;
-  ws.padded_total_tokens = padded_tokens;
+  ws.max_batch_size = max_batch_size;
+  ws.padded_total_tokens = padded_rows;
   ws.max_ref_tokens = std::max(0, max_ref_tokens);
   ws.max_kv_tokens = kv_tokens;
 
   ws.joint = gpu::DeviceBuffer<__nv_bfloat16>(
-      dev_, static_cast<std::size_t>(total_tokens) * D);
+      dev_, static_cast<std::size_t>(total_rows) * D);
   ws.attn_out = gpu::DeviceBuffer<__nv_bfloat16>(
-      dev_, static_cast<std::size_t>(total_tokens) * D);
+      dev_, static_cast<std::size_t>(total_rows) * D);
   ws.lat_io = gpu::DeviceBuffer<__nv_bfloat16>(
       dev_, static_cast<std::size_t>(max_img_tokens) * cfg_.latent_channels);
 
   ws.act_i8 = gpu::DeviceBuffer<std::int8_t>(
-      dev_, static_cast<std::size_t>(padded_tokens) * F);
+      dev_, static_cast<std::size_t>(padded_rows) * F);
   ws.act_scales =
-      gpu::DeviceBuffer<float>(dev_, static_cast<std::size_t>(padded_tokens));
+      gpu::DeviceBuffer<float>(dev_, static_cast<std::size_t>(padded_rows));
 
   // Shared phase scratch:
-  //   Attention phase: qkv_buf [total_tokens, 3*D] + arch attention scratch
-  //   MLP phase:       up_gate_buf [total_tokens, 2*F] BF16 (aliases attention)
+  //   Attention phase: qkv_buf [total_rows, 3*D] + 1x per-item arch attention scratch
+  //   MLP phase:       up_gate_buf [total_rows, 2*F] BF16 (aliases attention)
   const std::size_t qkv_bytes = gpu::align_up_256(
-      static_cast<std::size_t>(total_tokens) * (3U * D) *
+      static_cast<std::size_t>(total_rows) * (3U * D) *
       sizeof(__nv_bfloat16));
   const std::size_t attn_scratch_bytes = gpu::align_up_256(
       gpu::flash_attention_d128_qkv_scratch_bytes(
           total_tokens, ws.max_ref_tokens, cfg_.num_heads, arch_));
   const std::size_t attn_total_bytes = qkv_bytes + attn_scratch_bytes;
   const std::size_t mlp_total_bytes = gpu::align_up_256(
-      static_cast<std::size_t>(total_tokens) * (2U * F) *
+      static_cast<std::size_t>(total_rows) * (2U * F) *
       sizeof(__nv_bfloat16));
 
   ws.shared_scratch = gpu::DeviceBuffer<std::byte>(
@@ -592,10 +598,11 @@ MossDiTWorkspace MossImageDiT::allocate_workspace_tokens(
 
 MossDiTWorkspace MossImageDiT::allocate_workspace(int max_txt_len, int lat_h,
                                                   int lat_w,
-                                                  int max_ref_tokens) const {
+                                                  int max_ref_tokens,
+                                                  int max_batch_size) const {
   const int img_tokens = lat_h * lat_w;
   return allocate_workspace_tokens(img_tokens + max_txt_len, img_tokens,
-                                   max_ref_tokens);
+                                   max_ref_tokens, max_batch_size);
 }
 
 MossConditioning MossImageDiT::prepare_conditioning(
@@ -818,20 +825,25 @@ void MossImageDiT::forward_step_ptr(cublasHandle_t blas, cudaStream_t stream,
                                     const MossConditioning &cond,
                                     MossDiTWorkspace &ws,
                                     float *velocity_out_f32, int skip_layer,
-                                    const MossRefKV *ref_kv) const {
+                                    const MossRefKV *ref_kv,
+                                    int batch_size) const {
   const int D = cfg_.dim;
   const int F = cfg_.ffn_dim;
   const int img_tokens = cond.lat_h * cond.lat_w;
   const int txt_len = cond.txt_len;
   const int total_tokens = img_tokens + txt_len;
-  const int padded_tokens = (total_tokens + 127) & ~127;
+  const int total_rows = total_tokens * batch_size;
+  const int padded_rows = (total_rows + 127) & ~127;
   const int ref_tokens = (ref_kv != nullptr) ? ref_kv->ref_tokens : 0;
   const int kv_tokens = total_tokens + ref_tokens;
 
-  if (total_tokens > ws.max_total_tokens || img_tokens > ws.max_img_tokens ||
-      padded_tokens > ws.padded_total_tokens || kv_tokens > ws.max_kv_tokens) {
+  if (batch_size <= 0 || batch_size > ws.max_batch_size ||
+      total_tokens > ws.max_total_tokens || img_tokens > ws.max_img_tokens ||
+      padded_rows > ws.padded_total_tokens || kv_tokens > ws.max_kv_tokens) {
     throw std::invalid_argument("MossDiTWorkspace too small for sequence");
   }
+  const std::size_t latent_elems =
+      static_cast<std::size_t>(cfg_.latent_channels) * cond.lat_h * cond.lat_w;
   if (ref_tokens > 0 &&
       (ref_kv->num_layers != cfg_.num_layers || ref_kv->dim != D ||
        ref_kv->cache.empty())) {
@@ -861,19 +873,24 @@ void MossImageDiT::forward_step_ptr(cublasHandle_t blas, cudaStream_t stream,
   const __nv_bfloat16 *head_shift = ws.head_mod.data() + 0 * D;
   const __nv_bfloat16 *head_scale = ws.head_mod.data() + 1 * D;
 
-  // 2. Embed noisy latent [128, H, W] -> [H*W, 3072] and concat precomputed text tokens.
-  gpu::nchw_to_nhwc(stream, latent_in_f32, ws.lat_io.data(),
-                             cfg_.latent_channels, cond.lat_h, cond.lat_w);
-  gpu::bf16_linear(blas, stream, ws.lat_io.data(), video_embedder_w_.data(),
-                   video_embedder_b_.data(), ws.joint.data(), img_tokens,
-                   cfg_.latent_channels, D);
-  gpu::check_cuda(
-      cudaMemcpyAsync(ws.joint.data() + static_cast<std::size_t>(img_tokens) * D,
-                      cond.txt_emb.data(),
-                      static_cast<std::size_t>(txt_len) * D *
-                          sizeof(__nv_bfloat16),
-                      cudaMemcpyDeviceToDevice, stream),
-      "Concat text embeddings into MOSS joint sequence");
+  // 2. Embed noisy latents [B, 128, H, W] -> [B, H*W, 3072] and concat precomputed text tokens.
+  for (int b = 0; b < batch_size; ++b) {
+    __nv_bfloat16 *dst_b =
+        ws.joint.data() + static_cast<std::size_t>(b) * total_tokens * D;
+    gpu::nchw_to_nhwc(
+        stream, latent_in_f32 + static_cast<std::size_t>(b) * latent_elems,
+        ws.lat_io.data(), cfg_.latent_channels, cond.lat_h, cond.lat_w);
+    gpu::bf16_linear(blas, stream, ws.lat_io.data(), video_embedder_w_.data(),
+                     video_embedder_b_.data(), dst_b, img_tokens,
+                     cfg_.latent_channels, D);
+    gpu::check_cuda(
+        cudaMemcpyAsync(dst_b + static_cast<std::size_t>(img_tokens) * D,
+                        cond.txt_emb.data(),
+                        static_cast<std::size_t>(txt_len) * D *
+                            sizeof(__nv_bfloat16),
+                        cudaMemcpyDeviceToDevice, stream),
+        "Concat text embeddings into MOSS joint sequence");
+  }
 
   // 3. 42 single-stream DiT blocks (INT8 ConvRot256 + FlashAttention/SageAttention D=128).
   const gpu::AttentionKVCache *ref_cache =
@@ -887,51 +904,57 @@ void MossImageDiT::forward_step_ptr(cublasHandle_t blas, cudaStream_t stream,
     // Attention sub-block
     gpu::fused_rmsnorm_adaln_convrot256_quant(
         stream, ws.joint.data(), blk.norm1.data(), scale1, shift1,
-        ws.act_i8.data(), ws.act_scales.data(), total_tokens, D, cfg_.norm_eps,
-        padded_tokens);
+        ws.act_i8.data(), ws.act_scales.data(), total_rows, D, cfg_.norm_eps,
+        padded_rows);
     gpu::int8_gemm(stream, ws.act_i8.data(), ws.act_scales.data(),
                         blk.qkv.weight.data(), blk.qkv.scale.data(), nullptr,
-                        nullptr, nullptr, ws.qkv_buf, total_tokens, 3 * D, D);
+                        nullptr, nullptr, ws.qkv_buf, total_rows, 3 * D, D);
     gpu::flash_attention_d128_qkv(
         ws.qkv_buf, blk.q_norm.data(), blk.k_norm.data(), cond.rope_cos.data(),
         cond.rope_sin.data(), cfg_.norm_eps, gpu::RopeLayout::SPLIT_HALF,
         ws.attn_out.data(), ws.attn_scratch, ref_cache, i, total_tokens,
-        cfg_.num_heads, stream);
+        cfg_.num_heads, stream, batch_size);
     gpu::convrot256_quant_rows(stream, ws.attn_out.data(), ws.act_i8.data(),
-                                  ws.act_scales.data(), total_tokens, D,
-                                  padded_tokens);
+                                  ws.act_scales.data(), total_rows, D,
+                                  padded_rows);
     gpu::int8_gemm(stream, ws.act_i8.data(), ws.act_scales.data(),
                         blk.o.weight.data(), blk.o.scale.data(), nullptr,
-                        ws.joint.data(), gate1, ws.joint.data(), total_tokens,
+                        ws.joint.data(), gate1, ws.joint.data(), total_rows,
                         D, D);
 
     // SiTU FFN sub-block
     gpu::fused_rmsnorm_adaln_convrot256_quant(
         stream, ws.joint.data(), blk.norm2.data(), scale2, shift2,
-        ws.act_i8.data(), ws.act_scales.data(), total_tokens, D, cfg_.norm_eps,
-        padded_tokens);
+        ws.act_i8.data(), ws.act_scales.data(), total_rows, D, cfg_.norm_eps,
+        padded_rows);
     gpu::int8_gemm(stream, ws.act_i8.data(), ws.act_scales.data(),
                         blk.ffn_up_gate.weight.data(),
                         blk.ffn_up_gate.scale.data(), nullptr, nullptr, nullptr,
-                        ws.up_gate_buf, total_tokens, 2 * F, D);
+                        ws.up_gate_buf, total_rows, 2 * F, D);
     gpu::fused_situ_convrot256_quant(stream, ws.up_gate_buf,
                                         ws.act_i8.data(), ws.act_scales.data(),
-                                        total_tokens, F, padded_tokens);
+                                        total_rows, F, padded_rows);
     gpu::int8_gemm(stream, ws.act_i8.data(), ws.act_scales.data(),
                         blk.ffn_down.weight.data(), blk.ffn_down.scale.data(),
                         nullptr, ws.joint.data(), gate2, ws.joint.data(),
-                        total_tokens, D, F);
+                        total_rows, D, F);
   }
 
-  // 4. Final video head (image tokens 0..img_tokens-1 only).
-  gpu::rmsnorm_modulate(stream, ws.joint.data(), final_norm_w_.data(),
-                             head_scale, head_shift, ws.attn_out.data(),
-                             img_tokens, D, cfg_.norm_eps);
-  gpu::bf16_linear(blas, stream, ws.attn_out.data(), final_linear_w_.data(),
-                   nullptr, ws.lat_io.data(), img_tokens, D,
-                   cfg_.latent_channels);
-  gpu::nhwc_to_nchw(stream, ws.lat_io.data(), velocity_out_f32,
-                             cfg_.latent_channels, cond.lat_h, cond.lat_w);
+  // 4. Final video head (image tokens 0..img_tokens-1 only, per batch item).
+  for (int b = 0; b < batch_size; ++b) {
+    const __nv_bfloat16 *img_b =
+        ws.joint.data() + static_cast<std::size_t>(b) * total_tokens * D;
+    gpu::rmsnorm_modulate(stream, img_b, final_norm_w_.data(), head_scale,
+                          head_shift, ws.attn_out.data(), img_tokens, D,
+                          cfg_.norm_eps);
+    gpu::bf16_linear(blas, stream, ws.attn_out.data(), final_linear_w_.data(),
+                     nullptr, ws.lat_io.data(), img_tokens, D,
+                     cfg_.latent_channels);
+    gpu::nhwc_to_nchw(
+        stream, ws.lat_io.data(),
+        velocity_out_f32 + static_cast<std::size_t>(b) * latent_elems,
+        cfg_.latent_channels, cond.lat_h, cond.lat_w);
+  }
 }
 
 } // namespace mdit::models

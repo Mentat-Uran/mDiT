@@ -65,6 +65,7 @@ struct Krea2DiTWorkspace {
   int max_txt_len = 0;
   int max_img_tokens = 0;
   int max_total_tokens = 0;
+  int max_batch_size = 1;
   int mlp_chunk_size = 0;
 
   // Main residual stream & aliased scratch (attention vs 2-chunk MLP)
@@ -132,7 +133,8 @@ public:
   Krea2DiT &operator=(const Krea2DiT &) = delete;
 
   Krea2DiTWorkspace allocate_workspace(int max_txt_len, int lat_h, int lat_w,
-                                       int max_ref_tokens = 0) const;
+                                       int max_ref_tokens = 0,
+                                       int max_batch_size = 1) const;
 
   // Stage 1.5 (runs ONCE per prompt before sampling): run txtfusion + txtmlp
   // on Qwen3-VL taps [txt_len, 12, 2560] BF16, optionally embed reference
@@ -143,11 +145,12 @@ public:
       const std::vector<Krea2RefLatentView> &refs = {}) const;
 
   // Single denoising forward pass (100% CUDA Graph capturable, zero allocations):
-  // Consumes latent_in [16, lat_h, lat_w] FP32 and writes velocity_out [16, lat_h, lat_w] FP32.
+  // Consumes latent_in [batch_size, 16, lat_h, lat_w] FP32 and writes
+  // velocity_out [batch_size, 16, lat_h, lat_w] FP32.
   void forward_step(cublasHandle_t blas, cudaStream_t stream,
                     const float *latent_in_f32, float timestep,
                     const Krea2Conditioning &cond, Krea2DiTWorkspace &ws,
-                    float *velocity_out_f32) const;
+                    float *velocity_out_f32, int batch_size = 1) const;
 
   // Device-parameterized single denoising forward pass for single-graph reuse:
   //   d_step_params[0] = timestep * 1000.0F
@@ -155,7 +158,7 @@ public:
   void forward_step_ptr(cublasHandle_t blas, cudaStream_t stream,
                         const float *latent_in_f32, const float *d_step_params,
                         const Krea2Conditioning &cond, Krea2DiTWorkspace &ws,
-                        float *velocity_out_f32) const;
+                        float *velocity_out_f32, int batch_size = 1) const;
 
   const Krea2DiTConfig &config() const { return cfg_; }
   std::size_t weight_bytes() const { return total_weight_bytes_; }
@@ -215,7 +218,7 @@ private:
   void run_forward_core(cublasHandle_t blas, cudaStream_t stream,
                         const float *latent_in_f32, const Krea2Conditioning &cond,
                         Krea2DiTWorkspace &ws, float *velocity_out_f32,
-                        bool has_ref_zero) const;
+                        bool has_ref_zero, int batch_size) const;
 
   DeviceId dev_;
   Krea2DiTConfig cfg_;

@@ -1372,7 +1372,7 @@ void flash_attention_d128_qk_rope_arch<GpuArch::SM89>(
     GateMode gate_mode, bool causal, cudaStream_t stream) {
   per_head_rmsnorm_rope_to_fp8_k(stream, k_bf16, k_norm, rope_cos, rope_sin,
                                  ws.k_fp8, ws.k_sc, kv_tokens, num_kv_heads,
-                                 128, norm_eps, rope_layout);
+                                 128, norm_eps, rope_layout, batch);
   prequant_v_fp8_local(v_bf16, ws, batch, kv_tokens, num_kv_heads, stream);
   if (!causal && rope_layout == RopeLayout::INTERLEAVED) {
     if (gate_mode == GateMode::PER_ELEMENT) {
@@ -1389,8 +1389,8 @@ void flash_attention_d128_qk_rope_arch<GpuArch::SM89>(
     return;
   }
   per_head_rmsnorm_rope_inplace(stream, q_bf16, q_norm, rope_cos, rope_sin,
-                                q_tokens, num_heads, 128, norm_eps,
-                                rope_layout);
+                                q_tokens, num_heads, 128, norm_eps, rope_layout,
+                                batch);
   flash_attention_d128_arch<GpuArch::SM89>(
       q_bf16, nullptr, nullptr, gate_logits, out_bf16, ws, batch, q_tokens,
       kv_tokens, num_heads, num_kv_heads, gate_mode, causal,

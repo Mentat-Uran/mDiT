@@ -40,9 +40,9 @@ void flash_attention_d128_qk_rope(
     __nv_bfloat16 *out_bf16, const AttentionWorkspace &ws, int batch,
     int q_tokens, int kv_tokens, int num_heads, int num_kv_heads,
     GateMode gate_mode, bool causal, cudaStream_t stream) {
-  if (batch != 1) {
+  if (batch <= 0) {
     throw std::invalid_argument(
-        "flash_attention_d128_qk_rope currently requires batch == 1");
+        "flash_attention_d128_qk_rope requires batch >= 1");
   }
   if (num_heads <= 0 || num_kv_heads <= 0 || (num_heads % num_kv_heads) != 0) {
     throw std::invalid_argument(
@@ -112,14 +112,15 @@ void flash_attention_d128_qkv(
     const __nv_bfloat16 *k_norm, const float *rope_cos, const float *rope_sin,
     float norm_eps, RopeLayout rope_layout, __nv_bfloat16 *out_bf16,
     void *scratch, const AttentionKVCache *ref_cache, int ref_layer, int tokens,
-    int num_heads, cudaStream_t stream) {
+    int num_heads, cudaStream_t stream, int batch) {
   if (rope_layout != RopeLayout::SPLIT_HALF) {
     throw std::invalid_argument(
         "flash_attention_d128_qkv currently requires RopeLayout::SPLIT_HALF");
   }
-  if (tokens <= 0 || num_heads <= 0) {
+  if (tokens <= 0 || num_heads <= 0 || batch <= 0) {
     throw std::invalid_argument(
-        "flash_attention_d128_qkv requires positive tokens and num_heads");
+        "flash_attention_d128_qkv requires positive tokens, num_heads, and "
+        "batch");
   }
   const AttentionKVCache *active_ref =
       (ref_cache != nullptr && !ref_cache->empty()) ? ref_cache : nullptr;
@@ -129,10 +130,18 @@ void flash_attention_d128_qkv(
     throw std::invalid_argument(
         "flash_attention_d128_qkv: reference AttentionKVCache shape mismatch");
   }
+  const std::size_t H = static_cast<std::size_t>(num_heads) * 128U;
+  const std::size_t qkv_batch_elems =
+      static_cast<std::size_t>(tokens) * 3U * H;
+  const std::size_t out_batch_elems = static_cast<std::size_t>(tokens) * H;
   dispatch_gpu_arch(current_device_arch(), [&]<GpuArch Arch>() {
-    flash_attention_d128_qkv_arch<Arch>(
-        qkv_bf16, q_norm, k_norm, rope_cos, rope_sin, norm_eps, rope_layout,
-        out_bf16, scratch, active_ref, ref_layer, tokens, num_heads, stream);
+    for (int b = 0; b < batch; ++b) {
+      flash_attention_d128_qkv_arch<Arch>(
+          qkv_bf16 + static_cast<std::size_t>(b) * qkv_batch_elems, q_norm,
+          k_norm, rope_cos, rope_sin, norm_eps, rope_layout,
+          out_bf16 + static_cast<std::size_t>(b) * out_batch_elems, scratch,
+          active_ref, ref_layer, tokens, num_heads, stream);
+    }
   });
 }
 

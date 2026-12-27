@@ -28,7 +28,7 @@ __global__ void fused_rmsnorm_adaln_quant_dual_kernel(
     std::uint8_t *__restrict__ out_nv4_block_scales,
     float *__restrict__ out_nv4_row_scales, void *__restrict__ out_fp8_data,
     float *__restrict__ out_fp8_row_scales, int rows, int hidden_dim,
-    float eps) {
+    float eps, int seq_len, int row_offset) {
   extern __shared__ uint2 s_staged[];
   using BlockReduce = cub::BlockReduce<float, THREADS>;
   __shared__ BlockReduce::TempStorage reduction;
@@ -38,8 +38,10 @@ __global__ void fused_rmsnorm_adaln_quant_dual_kernel(
 
   const int vec_cols = hidden_dim >> 2;
   const std::size_t row = blockIdx.x;
-  const bool use_b =
-      (split_row >= 0) && (static_cast<int>(row) >= split_row);
+  const int eff_row =
+      (seq_len > 0) ? ((static_cast<int>(row) + row_offset) % seq_len)
+                    : static_cast<int>(row);
+  const bool use_b = (split_row >= 0) && (eff_row >= split_row);
   auto *x_v = reinterpret_cast<uint2 *>(x) + row * vec_cols;
   const auto *res_v =
       HAS_RESIDUAL ? (reinterpret_cast<const uint2 *>(residual) + row * vec_cols)
@@ -317,7 +319,7 @@ void fused_residual_rmsnorm_adaln_quant_dual(
     QuantizedActView out_nvfp4, QuantizedActView out_fp8, int rows,
     int hidden_dim, float eps, int split_row,
     const __nv_bfloat16 *prev_gate_b, const __nv_bfloat16 *mod_scale_b,
-    const __nv_bfloat16 *mod_shift_b) {
+    const __nv_bfloat16 *mod_shift_b, int seq_len, int row_offset) {
   const std::size_t smem_bytes =
       static_cast<std::size_t>(hidden_dim) * sizeof(__nv_bfloat16);
   auto *nv4_blk = static_cast<std::uint8_t *>(out_nvfp4.block_scales);
@@ -327,14 +329,14 @@ void fused_residual_rmsnorm_adaln_quant_dual(
             x, residual, prev_gate, norm_weight, mod_scale, mod_shift,
             split_row, prev_gate_b, mod_scale_b, mod_shift_b, out_nvfp4.data,
             nv4_blk, out_nvfp4.row_scales, out_fp8.data, out_fp8.row_scales,
-            rows, hidden_dim, eps);
+            rows, hidden_dim, eps, seq_len, row_offset);
   } else {
     fused_rmsnorm_adaln_quant_dual_kernel<false>
         <<<rows, THREADS, smem_bytes, stream>>>(
             x, nullptr, nullptr, norm_weight, mod_scale, mod_shift, split_row,
             nullptr, mod_scale_b, mod_shift_b, out_nvfp4.data, nv4_blk,
             out_nvfp4.row_scales, out_fp8.data, out_fp8.row_scales, rows,
-            hidden_dim, eps);
+            hidden_dim, eps, seq_len, row_offset);
   }
   check_cuda(cudaPeekAtLastError(),
              "Launch fused_rmsnorm_adaln_quant_dual_kernel");

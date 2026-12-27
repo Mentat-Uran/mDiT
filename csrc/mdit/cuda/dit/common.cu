@@ -333,7 +333,8 @@ __global__ void fused_rmsnorm_adaln_quant_kernel(
     const __nv_bfloat16 *__restrict__ mod_scale_b,
     const __nv_bfloat16 *__restrict__ mod_shift_b, void *__restrict__ out_data,
     std::uint8_t *__restrict__ out_block_scales,
-    float *__restrict__ out_row_scales, int rows, int hidden_dim, float eps) {
+    float *__restrict__ out_row_scales, int rows, int hidden_dim, float eps,
+    int seq_len, int row_offset) {
   extern __shared__ uint2 s_staged[];
   using BlockReduce = cub::BlockReduce<float, THREADS>;
   __shared__ BlockReduce::TempStorage reduction;
@@ -342,8 +343,10 @@ __global__ void fused_rmsnorm_adaln_quant_kernel(
 
   const int vec_cols = hidden_dim >> 2;
   const std::size_t row = blockIdx.x;
-  const bool use_b =
-      (split_row >= 0) && (static_cast<int>(row) >= split_row);
+  const int eff_row =
+      (seq_len > 0) ? ((static_cast<int>(row) + row_offset) % seq_len)
+                    : static_cast<int>(row);
+  const bool use_b = (split_row >= 0) && (eff_row >= split_row);
   auto *x_v = reinterpret_cast<uint2 *>(x) + row * vec_cols;
   const auto *res_v =
       HAS_RESIDUAL ? (reinterpret_cast<const uint2 *>(residual) + row * vec_cols)
@@ -695,10 +698,13 @@ __global__ void per_head_rmsnorm_rope_128_kernel(
   if (warp_id >= total_heads) {
     return;
   }
+  const int batch_idx = static_cast<int>(blockIdx.y);
   const int tok = warp_id / num_heads;
   const int head = warp_id % num_heads;
   __nv_bfloat16 *ptr =
-      x + (static_cast<std::size_t>(tok) * num_heads + head) * 128;
+      x + ((static_cast<std::size_t>(batch_idx) * tokens + tok) * num_heads +
+           head) *
+              128;
 
   if constexpr (LAYOUT == RopeLayout::SPLIT_HALF) {
     // Lane l handles indices (l, l+32) in first half and (l+64, l+96) in second half.
@@ -785,6 +791,9 @@ __global__ void per_head_rmsnorm_rope_to_fp8_k_128_kernel(
 
   const int kv_tile = static_cast<int>(blockIdx.x);
   const int head = static_cast<int>(blockIdx.y);
+  const int batch_idx = static_cast<int>(blockIdx.z);
+  const std::size_t batch_head =
+      static_cast<std::size_t>(batch_idx) * num_kv_heads + head;
   const int num_kv_tiles = static_cast<int>(gridDim.x);
   const int kv_base = kv_tile * BC;
   const int warp = static_cast<int>(threadIdx.x) >> 5;
@@ -827,7 +836,10 @@ __global__ void per_head_rmsnorm_rope_to_fp8_k_128_kernel(
     }
 
     const __nv_bfloat16 *ptr =
-        k_bf16 + (static_cast<std::size_t>(tok) * num_kv_heads + head) * 128;
+        k_bf16 +
+        ((static_cast<std::size_t>(batch_idx) * tokens + tok) * num_kv_heads +
+         head) *
+            128;
 
     if constexpr (USE_SMEM_STAGING) {
       const int i0 = lane;
@@ -914,14 +926,14 @@ __global__ void per_head_rmsnorm_rope_to_fp8_k_128_kernel(
   const float sc = fmaxf(tile_max, 1.0e-8F) * (1.0F / QK_FP8_RANGE);
   const float inv_sc = 1.0F / sc;
   if (threadIdx.x == 0) {
-    k_sc[static_cast<std::size_t>(head) * num_kv_tiles + kv_tile] = sc;
+    k_sc[batch_head * num_kv_tiles + kv_tile] = sc;
   }
 
 #pragma unroll
   for (int r_in = 0; r_in < 8; ++r_in) {
     const int r = warp * 8 + r_in;
     const std::size_t dst_row =
-        static_cast<std::size_t>(head) * static_cast<std::size_t>(padded_kv) +
+        batch_head * static_cast<std::size_t>(padded_kv) +
         static_cast<std::size_t>(kv_base + r);
     float2 p0, p1;
     if constexpr (USE_SMEM_STAGING) {
@@ -1033,7 +1045,7 @@ void fused_residual_rmsnorm_adaln_quant(
     const __nv_bfloat16 *mod_shift, QuantizedActView out_act, int rows,
     int hidden_dim, float eps, int split_row,
     const __nv_bfloat16 *prev_gate_b, const __nv_bfloat16 *mod_scale_b,
-    const __nv_bfloat16 *mod_shift_b) {
+    const __nv_bfloat16 *mod_shift_b, int seq_len, int row_offset) {
   const std::size_t smem_bytes =
       static_cast<std::size_t>(hidden_dim) * sizeof(__nv_bfloat16);
   auto *blk = static_cast<std::uint8_t *>(out_act.block_scales);
@@ -1046,25 +1058,26 @@ void fused_residual_rmsnorm_adaln_quant(
           <<<rows, THREADS, smem_bytes, stream>>>(
               x, residual, prev_gate, norm_weight, mod_scale, mod_shift,
               split_row, prev_gate_b, mod_scale_b, mod_shift_b, out_act.data,
-              blk, out_act.row_scales, rows, hidden_dim, eps);
+              blk, out_act.row_scales, rows, hidden_dim, eps, seq_len,
+              row_offset);
     } else if (!has_res && has_adaln) {
       fused_rmsnorm_adaln_quant_kernel<F, false, true>
           <<<rows, THREADS, smem_bytes, stream>>>(
               x, nullptr, nullptr, norm_weight, mod_scale, mod_shift, split_row,
               nullptr, mod_scale_b, mod_shift_b, out_act.data, blk,
-              out_act.row_scales, rows, hidden_dim, eps);
+              out_act.row_scales, rows, hidden_dim, eps, seq_len, row_offset);
     } else if (has_res && !has_adaln) {
       fused_rmsnorm_adaln_quant_kernel<F, true, false>
           <<<rows, THREADS, smem_bytes, stream>>>(
               x, residual, prev_gate, norm_weight, nullptr, nullptr, split_row,
               prev_gate_b, nullptr, nullptr, out_act.data, blk,
-              out_act.row_scales, rows, hidden_dim, eps);
+              out_act.row_scales, rows, hidden_dim, eps, seq_len, row_offset);
     } else {
       fused_rmsnorm_adaln_quant_kernel<F, false, false>
           <<<rows, THREADS, smem_bytes, stream>>>(
               x, nullptr, nullptr, norm_weight, nullptr, nullptr, -1, nullptr,
               nullptr, nullptr, out_act.data, blk, out_act.row_scales, rows,
-              hidden_dim, eps);
+              hidden_dim, eps, 0, 0);
     }
   };
 
@@ -1130,13 +1143,15 @@ void per_head_rmsnorm_rope_inplace(cudaStream_t stream, __nv_bfloat16 *x,
                                    const __nv_bfloat16 *weight,
                                    const float *rope_cos, const float *rope_sin,
                                    int tokens, int num_heads, int head_dim,
-                                   float eps, RopeLayout layout) {
+                                   float eps, RopeLayout layout, int batch) {
   if (head_dim != 128) {
     throw std::invalid_argument("per_head_rmsnorm_rope requires head_dim=128.");
   }
   constexpr int WARPS_PER_CTA = THREADS / 32;
   const int total_warps = tokens * num_heads;
-  const int grid = (total_warps + WARPS_PER_CTA - 1) / WARPS_PER_CTA;
+  const dim3 grid(
+      static_cast<unsigned>((total_warps + WARPS_PER_CTA - 1) / WARPS_PER_CTA),
+      static_cast<unsigned>(batch));
   if (layout == RopeLayout::INTERLEAVED) {
     per_head_rmsnorm_rope_128_kernel<RopeLayout::INTERLEAVED>
         <<<grid, THREADS, 0, stream>>>(x, weight, rope_cos, rope_sin, tokens,
@@ -1160,7 +1175,7 @@ void per_head_rmsnorm_rope_to_fp8_k(cudaStream_t stream,
                                     const float *rope_sin, std::uint8_t *k_fp8,
                                     float *k_sc, int tokens, int num_kv_heads,
                                     int head_dim, float eps,
-                                    RopeLayout layout) {
+                                    RopeLayout layout, int batch) {
   if (head_dim != 128) {
     throw std::invalid_argument(
         "per_head_rmsnorm_rope_to_fp8_k requires head_dim=128.");
@@ -1168,7 +1183,8 @@ void per_head_rmsnorm_rope_to_fp8_k(cudaStream_t stream,
   const int num_kv_tiles = (tokens + 63) / 64;
   const int padded_kv = num_kv_tiles * 64;
   const dim3 grid(static_cast<unsigned>(num_kv_tiles),
-                  static_cast<unsigned>(num_kv_heads));
+                  static_cast<unsigned>(num_kv_heads),
+                  static_cast<unsigned>(batch));
   if (layout == RopeLayout::INTERLEAVED) {
     per_head_rmsnorm_rope_to_fp8_k_128_kernel<RopeLayout::INTERLEAVED>
         <<<grid, THREADS, 0, stream>>>(k_bf16, weight, rope_cos, rope_sin,

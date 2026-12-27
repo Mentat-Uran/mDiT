@@ -55,6 +55,7 @@ struct Flux3DiTWorkspace {
   int max_txt_len = 0;
   int max_img_tokens = 0;
   int max_total_tokens = 0;
+  int max_batch_size = 1;
 
   // Main joint sequence [image (0..img_tokens), text (img_tokens..total)]
   gpu::DeviceBuffer<__nv_bfloat16> joint;        // [max_total_tokens, 3072]
@@ -118,7 +119,8 @@ public:
   Flux3DiT &operator=(const Flux3DiT &) = delete;
 
   Flux3DiTWorkspace allocate_workspace(int max_txt_len, int lat_h, int lat_w,
-                                       int max_ref_tokens = 0) const;
+                                       int max_ref_tokens = 0,
+                                       int max_batch_size = 1) const;
 
   // Precompute txt_in(qwen_taps), optional emb_in.image_cond(refs), and 4D RoPE
   // tables once per request.
@@ -131,12 +133,13 @@ public:
   //   d_step_params[0] = sigma * 1000.0F
   //   d_step_params[1] = target_sigma * 1000.0F
   //   d_step_params[2] = 0.0F
-  // Consumes latent_in [128, lat_h, lat_w] FP32 and writes velocity_out [128, lat_h, lat_w] FP32.
+  // Consumes latent_in [batch_size, 128, lat_h, lat_w] FP32 and writes
+  // velocity_out [batch_size, 128, lat_h, lat_w] FP32.
   void forward_step_ptr(cublasHandle_t blas, cudaStream_t stream,
                         const float *latent_in_f32,
                         const float *d_step_params,
                         const Flux3Conditioning &cond, Flux3DiTWorkspace &ws,
-                        float *velocity_out_f32) const;
+                        float *velocity_out_f32, int batch_size = 1) const;
 
   const Flux3DiTConfig &config() const { return cfg_; }
   std::size_t weight_bytes() const { return total_weight_bytes_; }
@@ -177,11 +180,12 @@ private:
                  const __nv_bfloat16 *scale_a, const __nv_bfloat16 *shift_a,
                  int split_row, const __nv_bfloat16 *scale_b,
                  const __nv_bfloat16 *shift_b, const float *rope_cos,
-                 const float *rope_sin, int rows, Flux3DiTWorkspace &ws,
+                 const float *rope_sin, int seq_len, Flux3DiTWorkspace &ws,
                  int split_row2 = -1,
                  const __nv_bfloat16 *prev_gate_c = nullptr,
                  const __nv_bfloat16 *scale_c = nullptr,
-                 const __nv_bfloat16 *shift_c = nullptr) const;
+                 const __nv_bfloat16 *shift_c = nullptr,
+                 int batch = 1) const;
 
   DeviceId dev_;
   Flux3DiTConfig cfg_;

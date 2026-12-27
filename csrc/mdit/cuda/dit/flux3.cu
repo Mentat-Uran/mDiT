@@ -27,7 +27,8 @@ __global__ void layernorm_adaln_spans_bf16_kernel(
     const __nv_bfloat16 *__restrict__ prev_gate_c,
     const __nv_bfloat16 *__restrict__ scale_c,
     const __nv_bfloat16 *__restrict__ shift_c,
-    __nv_bfloat16 *__restrict__ out_bf16, int hidden_dim, float eps) {
+    __nv_bfloat16 *__restrict__ out_bf16, int hidden_dim, float eps,
+    int seq_len) {
   extern __shared__ uint2 s_staged[];
   using BlockReduce = cub::BlockReduce<float, THREADS>;
   __shared__ BlockReduce::TempStorage reduction;
@@ -36,10 +37,11 @@ __global__ void layernorm_adaln_spans_bf16_kernel(
 
   const int vec_cols = hidden_dim >> 2;
   const std::size_t row = blockIdx.x;
+  const int eff_row = (seq_len > 0) ? (static_cast<int>(row) % seq_len)
+                                    : static_cast<int>(row);
   const bool use_c =
-      (scale_c != nullptr) && (split_row2 >= 0) &&
-      (static_cast<int>(row) >= split_row2);
-  const bool use_b = !use_c && (static_cast<int>(row) >= split_row);
+      (scale_c != nullptr) && (split_row2 >= 0) && (eff_row >= split_row2);
+  const bool use_b = !use_c && (eff_row >= split_row);
   auto *x_v = reinterpret_cast<uint2 *>(x) + row * vec_cols;
   const auto *res_v =
       HAS_RESIDUAL ? (reinterpret_cast<const uint2 *>(residual) + row * vec_cols)
@@ -140,7 +142,8 @@ __global__ void fused_layernorm_adaln_quant_spans_kernel(
     const __nv_bfloat16 *__restrict__ scale_c,
     const __nv_bfloat16 *__restrict__ shift_c, void *__restrict__ out_data,
     std::uint8_t *__restrict__ out_block_scales,
-    float *__restrict__ out_row_scales, int rows, int hidden_dim, float eps) {
+    float *__restrict__ out_row_scales, int rows, int hidden_dim, float eps,
+    int seq_len) {
   extern __shared__ uint2 s_staged[];
   using BlockReduce = cub::BlockReduce<float, THREADS>;
   __shared__ BlockReduce::TempStorage reduction;
@@ -150,10 +153,11 @@ __global__ void fused_layernorm_adaln_quant_spans_kernel(
 
   const int vec_cols = hidden_dim >> 2;
   const std::size_t row = blockIdx.x;
+  const int eff_row = (seq_len > 0) ? (static_cast<int>(row) % seq_len)
+                                    : static_cast<int>(row);
   const bool use_c =
-      (scale_c != nullptr) && (split_row2 >= 0) &&
-      (static_cast<int>(row) >= split_row2);
-  const bool use_b = !use_c && (static_cast<int>(row) >= split_row);
+      (scale_c != nullptr) && (split_row2 >= 0) && (eff_row >= split_row2);
+  const bool use_b = !use_c && (eff_row >= split_row);
   auto *x_v = reinterpret_cast<uint2 *>(x) + row * vec_cols;
   const auto *res_v =
       HAS_RESIDUAL ? (reinterpret_cast<const uint2 *>(residual) + row * vec_cols)
@@ -409,7 +413,7 @@ void layernorm_adaln_spans(
     const __nv_bfloat16 *scale_b, const __nv_bfloat16 *shift_b,
     __nv_bfloat16 *out_bf16, int rows, int hidden_dim, float eps,
     int split_row2, const __nv_bfloat16 *prev_gate_c,
-    const __nv_bfloat16 *scale_c, const __nv_bfloat16 *shift_c) {
+    const __nv_bfloat16 *scale_c, const __nv_bfloat16 *shift_c, int seq_len) {
   const std::size_t smem_bytes =
       static_cast<std::size_t>(hidden_dim) * sizeof(__nv_bfloat16);
   if (residual != nullptr) {
@@ -417,13 +421,13 @@ void layernorm_adaln_spans(
         <<<rows, THREADS, smem_bytes, stream>>>(
             x, residual, prev_gate_a, prev_gate_b, scale_a, shift_a, split_row,
             scale_b, shift_b, split_row2, prev_gate_c, scale_c, shift_c,
-            out_bf16, hidden_dim, eps);
+            out_bf16, hidden_dim, eps, seq_len);
   } else {
     layernorm_adaln_spans_bf16_kernel<false>
         <<<rows, THREADS, smem_bytes, stream>>>(
             x, nullptr, nullptr, nullptr, scale_a, shift_a, split_row, scale_b,
             shift_b, split_row2, nullptr, scale_c, shift_c, out_bf16,
-            hidden_dim, eps);
+            hidden_dim, eps, seq_len);
   }
   check_cuda(cudaPeekAtLastError(), "Launch layernorm_adaln_spans_bf16_kernel");
 }
@@ -436,7 +440,7 @@ void fused_layernorm_adaln_quant_spans(
     const __nv_bfloat16 *shift_b, QuantizedActView out_act, int rows,
     int hidden_dim, float eps, int split_row2,
     const __nv_bfloat16 *prev_gate_c, const __nv_bfloat16 *scale_c,
-    const __nv_bfloat16 *shift_c) {
+    const __nv_bfloat16 *shift_c, int seq_len) {
   const std::size_t smem_bytes =
       static_cast<std::size_t>(hidden_dim) * sizeof(__nv_bfloat16);
   auto *blk = static_cast<std::uint8_t *>(out_act.block_scales);
@@ -448,13 +452,14 @@ void fused_layernorm_adaln_quant_spans(
               x, residual, prev_gate_a, prev_gate_b, scale_a, shift_a,
               split_row, scale_b, shift_b, split_row2, prev_gate_c, scale_c,
               shift_c, out_act.data, blk, out_act.row_scales, rows, hidden_dim,
-              eps);
+              eps, seq_len);
     } else {
       fused_layernorm_adaln_quant_spans_kernel<F, false>
           <<<rows, THREADS, smem_bytes, stream>>>(
               x, nullptr, nullptr, nullptr, scale_a, shift_a, split_row,
               scale_b, shift_b, split_row2, nullptr, scale_c, shift_c,
-              out_act.data, blk, out_act.row_scales, rows, hidden_dim, eps);
+              out_act.data, blk, out_act.row_scales, rows, hidden_dim, eps,
+              seq_len);
     }
   };
   dispatch_act_format(format, launch);
