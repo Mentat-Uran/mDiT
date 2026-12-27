@@ -1,5 +1,6 @@
 mod export;
 mod ffi;
+mod gallery_db;
 mod image_input;
 mod image_meta;
 mod prompt_assist;

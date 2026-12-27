@@ -1,4 +1,5 @@
 use crate::ffi::core::{ffi as core_ffi, SendLlmSessionHandle};
+use crate::gallery_db::{GalleryDb, ImageAnnotation};
 use crate::prompt_assist::{
     run_prompt_assist_session, run_prompt_assist_with, PromptAssistMode, PromptAssistOptions,
 };
@@ -410,6 +411,7 @@ pub struct ServerState {
     pub device_id: i32,
     pub models_dir: PathBuf,
     pub output_dir: Option<PathBuf>,
+    gallery_db: Option<StdMutex<GalleryDb>>,
     gpu_slot: AsyncMutex<Option<Arc<dyn LoadedRecipe>>>,
     cached_llm: StdMutex<Option<CachedLlm>>,
     snapshot: RwLock<Option<LoadedSnapshot>>,
@@ -436,6 +438,33 @@ impl ServerState {
             }
             None => None,
         };
+        let gallery_db = match output_dir {
+            Some(ref dir) => {
+                let mut db = GalleryDb::open(dir)?;
+                let mut existing = HashSet::new();
+                if let Ok(read_dir) = fs::read_dir(dir) {
+                    for entry in read_dir.flatten() {
+                        let p = entry.path();
+                        if p.is_file()
+                            && p.extension()
+                                .and_then(|e| e.to_str())
+                                .and_then(mime_for_image_ext)
+                                .is_some()
+                        {
+                            existing.insert(file_basename(&p));
+                        }
+                    }
+                }
+                let pruned = db.prune_missing(&existing).unwrap_or(0);
+                if pruned > 0 {
+                    println!(
+                        "[mdit-server] pruned {pruned} stale record(s) from rating.sqlite3"
+                    );
+                }
+                Some(StdMutex::new(db))
+            }
+            None => None,
+        };
         let models_dir = models_dir.canonicalize().unwrap_or(models_dir);
         let (ws_broadcast, _) = broadcast::channel(64);
         Ok(Self {
@@ -443,6 +472,7 @@ impl ServerState {
             device_id,
             models_dir,
             output_dir,
+            gallery_db,
             gpu_slot: AsyncMutex::new(None),
             cached_llm: StdMutex::new(None),
             snapshot: RwLock::new(None),
@@ -723,6 +753,13 @@ impl ServerState {
         }
         entries.sort_by(|a, b| b.0.cmp(&a.0));
 
+        let annotations: HashMap<String, ImageAnnotation> = self
+            .gallery_db
+            .as_ref()
+            .and_then(|m| m.lock().ok())
+            .and_then(|db| db.load_all().ok())
+            .unwrap_or_default();
+
         entries
             .into_iter()
             .map(|(mtime_ms, p, mime, size_bytes)| {
@@ -733,6 +770,7 @@ impl ServerState {
                         .ok()
                         .and_then(|s| serde_json::from_str(&s).ok())
                 });
+                let ann = annotations.get(&name).copied().unwrap_or_default();
                 let encoded = encode_url_segment(&name);
                 let mtime_u64 = mtime_ms as u64;
                 json!({
@@ -744,6 +782,8 @@ impl ServerState {
                     "width": dims.map(|d| d.0),
                     "height": dims.map(|d| d.1),
                     "modified_ms": mtime_u64,
+                    "favorite": ann.favorite,
+                    "rating": ann.rating,
                     "meta": meta,
                 })
             })
@@ -825,6 +865,11 @@ impl ServerState {
         if let Ok(mut cache) = self.thumb_cache.lock() {
             cache.remove_filename(&safe_name);
         }
+        if let Some(ref db_lock) = self.gallery_db {
+            if let Ok(mut db) = db_lock.lock() {
+                let _ = db.remove_filenames(std::slice::from_ref(&safe_name));
+            }
+        }
         let res = json!({ "deleted": true, "filename": safe_name });
         self.broadcast_outputs_changed();
         Ok(res)
@@ -867,11 +912,131 @@ impl ServerState {
             }
         }
         if !deleted.is_empty() {
+            if let Some(ref db_lock) = self.gallery_db {
+                if let Ok(mut db) = db_lock.lock() {
+                    let _ = db.remove_filenames(&deleted);
+                }
+            }
             self.broadcast_outputs_changed();
         }
         Ok(json!({
             "deleted_count": deleted.len(),
             "filenames": deleted,
+        }))
+    }
+
+    pub fn update_output_meta(
+        &self,
+        filename: &str,
+        favorite: Option<bool>,
+        rating: Option<u8>,
+    ) -> std::result::Result<Value, (StatusCode, String)> {
+        if favorite.is_none() && rating.is_none() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "At least one of 'favorite' or 'rating' must be provided.".into(),
+            ));
+        }
+        if let Some(r) = rating {
+            if r > 5 {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "'rating' must be between 0 and 5.".into(),
+                ));
+            }
+        }
+        let meta = self.resolve_output_file(filename)?;
+        let Some(ref db_lock) = self.gallery_db else {
+            return Err((
+                StatusCode::NOT_FOUND,
+                "Gallery database is unavailable.".into(),
+            ));
+        };
+        let updated = {
+            let mut db = db_lock.lock().map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Gallery database lock poisoned.".into(),
+                )
+            })?;
+            db.update_one(&meta.safe_name, favorite, rating)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format_err_chain(&e)))?
+        };
+        self.broadcast_outputs_changed();
+        Ok(json!({
+            "filename": meta.safe_name,
+            "favorite": updated.favorite,
+            "rating": updated.rating,
+        }))
+    }
+
+    pub fn update_outputs_meta_batch(
+        &self,
+        filenames: &[String],
+        favorite: Option<bool>,
+        rating: Option<u8>,
+    ) -> std::result::Result<Value, (StatusCode, String)> {
+        if favorite.is_none() && rating.is_none() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "At least one of 'favorite' or 'rating' must be provided.".into(),
+            ));
+        }
+        if let Some(r) = rating {
+            if r > 5 {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "'rating' must be between 0 and 5.".into(),
+                ));
+            }
+        }
+        if filenames.is_empty() {
+            return Ok(json!({
+                "updated_count": 0,
+                "filenames": [],
+                "favorite": favorite,
+                "rating": rating,
+            }));
+        }
+        let Some(ref dir) = self.output_dir else {
+            return Err((
+                StatusCode::NOT_FOUND,
+                "Output directory is not configured.".into(),
+            ));
+        };
+        let mut valid_names = Vec::with_capacity(filenames.len());
+        for filename in filenames {
+            let dest =
+                safe_output_path(dir, filename).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+            let ext = dest.extension().and_then(|e| e.to_str());
+            if ext.and_then(mime_for_image_ext).is_some() && dest.is_file() {
+                valid_names.push(file_basename(&dest));
+            }
+        }
+        let Some(ref db_lock) = self.gallery_db else {
+            return Err((
+                StatusCode::NOT_FOUND,
+                "Gallery database is unavailable.".into(),
+            ));
+        };
+        let count = {
+            let mut db = db_lock.lock().map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Gallery database lock poisoned.".into(),
+                )
+            })?;
+            db.update_batch(&valid_names, favorite, rating)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format_err_chain(&e)))?
+        };
+        if count > 0 {
+            self.broadcast_outputs_changed();
+        }
+        Ok(json!({
+            "updated_count": count,
+            "filenames": valid_names,
+            "favorite": favorite,
+            "rating": rating,
         }))
     }
 
@@ -1586,6 +1751,24 @@ enum WsClientMessage {
         id: Option<String>,
         filenames: Vec<String>,
     },
+    UpdateOutputMeta {
+        #[serde(default)]
+        id: Option<String>,
+        filename: String,
+        #[serde(default)]
+        favorite: Option<bool>,
+        #[serde(default)]
+        rating: Option<u8>,
+    },
+    UpdateOutputMetaBatch {
+        #[serde(default)]
+        id: Option<String>,
+        filenames: Vec<String>,
+        #[serde(default)]
+        favorite: Option<bool>,
+        #[serde(default)]
+        rating: Option<u8>,
+    },
     LoadRecipe {
         #[serde(default)]
         id: Option<String>,
@@ -1844,6 +2027,32 @@ fn handle_ws_text_message(
                 }
             }
         }
+        WsClientMessage::UpdateOutputMeta {
+            id,
+            filename,
+            favorite,
+            rating,
+        } => match st.update_output_meta(&filename, favorite, rating) {
+            Ok(val) => {
+                let _ = tx.send(ws_response_ok(id, val));
+            }
+            Err((_, msg)) => {
+                let _ = tx.send(ws_response_err(id, msg));
+            }
+        },
+        WsClientMessage::UpdateOutputMetaBatch {
+            id,
+            filenames,
+            favorite,
+            rating,
+        } => match st.update_outputs_meta_batch(&filenames, favorite, rating) {
+            Ok(val) => {
+                let _ = tx.send(ws_response_ok(id, val));
+            }
+            Err((_, msg)) => {
+                let _ = tx.send(ws_response_err(id, msg));
+            }
+        },
         WsClientMessage::LoadRecipe { id, payload } => {
             let st_c = Arc::clone(st);
             let tx_c = tx.clone();
@@ -2303,6 +2512,55 @@ struct DeleteBatchBody {
     filenames: Vec<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct UpdateOutputMetaBody {
+    #[serde(default)]
+    favorite: Option<bool>,
+    #[serde(default)]
+    rating: Option<u8>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateOutputMetaBatchBody {
+    filenames: Vec<String>,
+    #[serde(default)]
+    favorite: Option<bool>,
+    #[serde(default)]
+    rating: Option<u8>,
+}
+
+async fn handle_update_output_meta(
+    State(st): State<Arc<ServerState>>,
+    AxumPath(filename): AxumPath<String>,
+    body: std::result::Result<Json<UpdateOutputMetaBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Json(req) = match body {
+        Ok(b) => b,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, e.body_text()),
+    };
+    match st.update_output_meta(&filename, req.favorite, req.rating) {
+        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+        Err((status, msg)) => json_error(status, msg),
+    }
+}
+
+async fn handle_update_output_meta_batch(
+    State(st): State<Arc<ServerState>>,
+    body: std::result::Result<
+        Json<UpdateOutputMetaBatchBody>,
+        axum::extract::rejection::JsonRejection,
+    >,
+) -> Response {
+    let Json(req) = match body {
+        Ok(b) => b,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, e.body_text()),
+    };
+    match st.update_outputs_meta_batch(&req.filenames, req.favorite, req.rating) {
+        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+        Err((status, msg)) => json_error(status, msg),
+    }
+}
+
 async fn handle_delete_batch(
     State(st): State<Arc<ServerState>>,
     body: std::result::Result<Json<DeleteBatchBody>, axum::extract::rejection::JsonRejection>,
@@ -2483,9 +2741,14 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         .route("/v1/cancel_all", post(handle_cancel_all))
         .route("/v1/outputs", get(handle_list_outputs))
         .route("/v1/outputs/delete_batch", post(handle_delete_batch))
+        .route("/v1/outputs/meta_batch", post(handle_update_output_meta_batch))
         .route(
             "/v1/outputs/{filename}",
             get(handle_get_output).delete(handle_delete_output),
+        )
+        .route(
+            "/v1/outputs/{filename}/meta",
+            post(handle_update_output_meta),
         )
         .fallback(serve_embedded_ui)
         .layer(cors)
@@ -2806,6 +3069,72 @@ mod tests {
         let del_val: Value = serde_json::from_slice(&del_body).unwrap();
         assert_eq!(del_val["deleted_count"], 2);
         assert!(!f1.exists() && !f2.exists());
+
+        // 6d. Gallery rating & favorite endpoints persist in rating.sqlite3 & reject invalid inputs
+        let f3 = state.output_dir.as_ref().unwrap().join("rated.png");
+        fs::write(&f3, &png_bytes).unwrap();
+        let bad_rate = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/outputs/rated.png/meta")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({"rating": 6}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_rate.status(), StatusCode::BAD_REQUEST);
+
+        let ok_rate = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/outputs/rated.png/meta")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({"favorite": true, "rating": 4}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_rate.status(), StatusCode::OK);
+
+        let outs_rated = app
+            .clone()
+            .oneshot(Request::builder().uri("/v1/outputs").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let rated_json: Value = serde_json::from_slice(
+            &outs_rated.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        let rated_item = rated_json["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["filename"] == "rated.png")
+            .unwrap();
+        assert_eq!(rated_item["favorite"], true);
+        assert_eq!(rated_item["rating"], 4);
+
+        let batch_fav = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/outputs/meta_batch")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"filenames": ["rated.png"], "favorite": false}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(batch_fav.status(), StatusCode::OK);
+        let _ = fs::remove_file(&f3);
 
         // 6c. Envelope validation rejects out-of-range batch_count / batch_size
         let bad_gen = app
