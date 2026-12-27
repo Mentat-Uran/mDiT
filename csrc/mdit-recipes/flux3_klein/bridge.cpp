@@ -34,11 +34,17 @@ mdit::recipes::flux3_klein::ImageInput from_ffi_img(const ImageInputFfi &in) {
 
 mdit::recipes::flux3_klein::T2IRecipeConfig
 build_recipe_config(rust::Str qwen3vl_path, rust::Str dit_path,
-                    rust::Str vae_path, std::int32_t residency) {
+                    rust::Str vae_path, rust::Slice<const LoraSpecFfi> loras,
+                    std::int32_t residency) {
   mdit::recipes::flux3_klein::T2IRecipeConfig cfg;
   cfg.qwen3vl_path.assign(qwen3vl_path.data(), qwen3vl_path.size());
   cfg.dit_path.assign(dit_path.data(), dit_path.size());
   cfg.vae_path.assign(vae_path.data(), vae_path.size());
+  cfg.loras.reserve(loras.size());
+  for (const auto &l : loras) {
+    cfg.loras.push_back(mdit::models::LoraSpec{
+        std::string(l.path.data(), l.path.size()), l.strength});
+  }
   cfg.residency = parse_residency_i32(residency);
   return cfg;
 }
@@ -162,8 +168,10 @@ I2IResultFfi Flux3KleinI2IHandle::generate(const I2IRequestFfi &req_ffi,
 std::unique_ptr<Flux3KleinT2IHandle>
 create_flux3_klein_t2i(std::int32_t device_id, rust::Str qwen3vl_path,
                        rust::Str dit_path, rust::Str vae_path,
+                       rust::Slice<const LoraSpecFfi> loras,
                        std::int32_t residency) {
-  auto cfg = build_recipe_config(qwen3vl_path, dit_path, vae_path, residency);
+  auto cfg =
+      build_recipe_config(qwen3vl_path, dit_path, vae_path, loras, residency);
   auto inner = std::make_unique<mdit::recipes::flux3_klein::T2IRecipe>(
       mdit::gpu::device_from_ordinal(device_id), std::move(cfg));
   return std::make_unique<Flux3KleinT2IHandle>(std::move(inner));
@@ -172,8 +180,10 @@ create_flux3_klein_t2i(std::int32_t device_id, rust::Str qwen3vl_path,
 std::unique_ptr<Flux3KleinI2IHandle>
 create_flux3_klein_i2i(std::int32_t device_id, rust::Str qwen3vl_path,
                        rust::Str dit_path, rust::Str vae_path,
+                       rust::Slice<const LoraSpecFfi> loras,
                        std::int32_t residency) {
-  auto cfg = build_recipe_config(qwen3vl_path, dit_path, vae_path, residency);
+  auto cfg =
+      build_recipe_config(qwen3vl_path, dit_path, vae_path, loras, residency);
   auto inner = std::make_unique<mdit::recipes::flux3_klein::I2IRecipe>(
       mdit::gpu::device_from_ordinal(device_id), std::move(cfg));
   return std::make_unique<Flux3KleinI2IHandle>(std::move(inner));

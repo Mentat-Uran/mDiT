@@ -36,6 +36,20 @@ void fused_layernorm_adaln_quant_spans(
     const __nv_bfloat16 *scale_c = nullptr,
     const __nv_bfloat16 *shift_c = nullptr, int seq_len = 0);
 
+// Single-pass dual-output variant for SM120 hybrid W4A4 + W4A8 LoRA-A: emits
+// both NVFP4 (bit-exact with `fused_layernorm_adaln_quant_spans`) and FP8 in
+// one HBM read without a BF16 round-trip.
+void fused_layernorm_adaln_quant_spans_dual(
+    cudaStream_t stream, __nv_bfloat16 *x, const __nv_bfloat16 *residual,
+    const __nv_bfloat16 *prev_gate_a, const __nv_bfloat16 *prev_gate_b,
+    const __nv_bfloat16 *scale_a, const __nv_bfloat16 *shift_a, int split_row,
+    const __nv_bfloat16 *scale_b, const __nv_bfloat16 *shift_b,
+    QuantizedActView out_nv4, QuantizedActView out_fp8, int rows,
+    int hidden_dim, float eps, int split_row2 = -1,
+    const __nv_bfloat16 *prev_gate_c = nullptr,
+    const __nv_bfloat16 *scale_c = nullptr,
+    const __nv_bfloat16 *shift_c = nullptr, int seq_len = 0);
+
 // Precompute FLUX.3 4D RoPE (cos, sin) [lat_h * lat_w + text_len, 64] FP32
 // on GPU (axes [32,32,32,32], image first with row/col*image_rope_scale, then text on axis 3).
 void build_flux3_rope_tables(cudaStream_t stream, float *cos_out,

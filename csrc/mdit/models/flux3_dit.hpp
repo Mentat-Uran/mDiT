@@ -82,9 +82,18 @@ struct Flux3DiTWorkspace {
   __nv_bfloat16 *mlp_act_bf16 = nullptr; // [max_total_tokens, 9216] (BF16 blocks)
 
   // Quantized activation scratch for NVFP4 blocks
-  gpu::QuantizedActScratch act_hidden;   // [max_total_tokens, 3072] NVFP4 (SM120) / FP8 (SM89) / INT8 (SM86)
-  gpu::QuantizedActScratch act_out_attn; // [max_total_tokens, 3072] FP8 (SM89/120) / INT8 (SM86)
-  gpu::QuantizedActScratch act_out_mlp;  // [max_total_tokens, 9216] FP8 (SM89/120) / INT8 (SM86)
+  gpu::QuantizedActScratch act_hidden;      // [max_total_tokens, 3072] NVFP4 (SM120) / FP8 (SM89) / INT8 (SM86)
+  gpu::QuantizedActScratch act_hidden_w4a8; // [max_total_tokens, 3072] FP8 (SM120 only when LoRA active)
+  gpu::QuantizedActScratch act_out_attn;    // [max_total_tokens, 3072] FP8 (SM89/120) / INT8 (SM86)
+  gpu::QuantizedActScratch act_out_mlp;     // [max_total_tokens, 9216] FP8 (SM89/120) / INT8 (SM86)
+
+  // Independent balanced NVFP4 LoRA intermediate scratch (allocated only when LoRAs attached)
+  gpu::DeviceBuffer<__nv_bfloat16> lora_h_bf16;       // [max_total_rows, 4 * max_r]
+  gpu::DeviceBuffer<std::uint8_t> lora_h_fp8;         // [fp8_splits * max_total_rows, max_r]
+  gpu::DeviceBuffer<float> lora_h_fp8_scales;         // [fp8_splits * max_total_rows]
+  gpu::DeviceBuffer<std::uint8_t> lora_h_nv4_packed;  // [4 * max_total_rows, max_r/2] (SM120)
+  gpu::DeviceBuffer<std::uint8_t> lora_h_nv4_blk;     // [4 * (max_r/128) * rows_even * 8] (SM120)
+  gpu::DeviceBuffer<float> lora_h_nv4_row_scales;     // [4 * max_total_rows] (SM120)
 
   // Timestep & modulation vectors (all tiny, fixed size)
   gpu::DeviceBuffer<__nv_bfloat16> t_emb;          // [256]
@@ -112,7 +121,8 @@ class Flux3DiT {
 public:
   Flux3DiT(DeviceId dev, cublasHandle_t blas, cudaStream_t stream,
            const std::string &safetensors_path,
-           Flux3DiTConfig cfg = Flux3DiTConfig{});
+           Flux3DiTConfig cfg = Flux3DiTConfig{},
+           const std::vector<LoraSpec> &loras = {});
   ~Flux3DiT() = default;
 
   Flux3DiT(const Flux3DiT &) = delete;
@@ -166,11 +176,19 @@ private:
     gpu::Nvfp4PreparedWeight w_mlp_in;
     gpu::Nvfp4PreparedWeight w_attn_out;
     gpu::Nvfp4PreparedWeight w_mlp_out;
+
+    // Independent balanced NVFP4 LoRA bypasses (when is_nvfp4):
+    //   lora_qkv_mlp: [q_proj, k_proj, v_proj, mlp_in] sharing x_act
+    //   lora_attn_out: attn_out (W4A8)
+    //   lora_mlp_out:  mlp_out (W4A8)
+    Nvfp4LoraGroup<4> lora_qkv_mlp;
+    Nvfp4LoraLayer lora_attn_out;
+    Nvfp4LoraLayer lora_mlp_out;
   };
 
   BlockWeights load_block(cublasHandle_t blas, cudaStream_t stream,
                           const SafeTensorsFile &st, const std::string &prefix,
-                          WeightLoadScratch &scratch);
+                          const LoraIndex *loras, WeightLoadScratch &scratch);
 
   void run_block(cublasHandle_t blas, cudaStream_t stream,
                  const BlockWeights &blk, __nv_bfloat16 *x,
@@ -192,6 +210,7 @@ private:
   gpu::GpuArch arch_;
   gpu::ArchPrecisionPolicy policy_{};
   std::size_t total_weight_bytes_ = 0;
+  int max_lora_rank_ = 0;
 
   // Input / time / modulation / final projections (all BF16, bias=False)
   gpu::DeviceBuffer<__nv_bfloat16> emb_in_image_;       // [3072, 128]

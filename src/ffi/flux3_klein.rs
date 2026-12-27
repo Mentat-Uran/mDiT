@@ -74,6 +74,12 @@ fn extend_bytes(dst: &mut Vec<u8>, src: &[u8]) {
 #[cxx::bridge(namespace = "mdit::ffi::flux3_klein")]
 pub mod ffi {
     #[derive(Clone, Debug, Default)]
+    pub struct LoraSpecFfi {
+        pub path: String,
+        pub strength: f32,
+    }
+
+    #[derive(Clone, Debug, Default)]
     pub struct ImageInputFfi {
         pub width: i32,
         pub height: i32,
@@ -186,6 +192,7 @@ pub mod ffi {
             qwen3vl_path: &str,
             dit_path: &str,
             vae_path: &str,
+            loras: &[LoraSpecFfi],
             residency: i32,
         ) -> Result<UniquePtr<Flux3KleinT2IHandle>>;
 
@@ -202,6 +209,7 @@ pub mod ffi {
             qwen3vl_path: &str,
             dit_path: &str,
             vae_path: &str,
+            loras: &[LoraSpecFfi],
             residency: i32,
         ) -> Result<UniquePtr<Flux3KleinI2IHandle>>;
 

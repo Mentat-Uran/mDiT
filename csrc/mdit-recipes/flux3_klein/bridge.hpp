@@ -47,11 +47,13 @@ private:
 std::unique_ptr<Flux3KleinT2IHandle>
 create_flux3_klein_t2i(std::int32_t device_id, rust::Str qwen3vl_path,
                        rust::Str dit_path, rust::Str vae_path,
+                       rust::Slice<const LoraSpecFfi> loras,
                        std::int32_t residency);
 
 std::unique_ptr<Flux3KleinI2IHandle>
 create_flux3_klein_i2i(std::int32_t device_id, rust::Str qwen3vl_path,
                        rust::Str dit_path, rust::Str vae_path,
+                       rust::Slice<const LoraSpecFfi> loras,
                        std::int32_t residency);
 
 } // namespace mdit::ffi::flux3_klein

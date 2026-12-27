@@ -105,14 +105,14 @@ I2IRecipe::I2IRecipe(DeviceId dev, T2IRecipeConfig config)
         dev_, stream_.get(), cfg_.qwen3vl_path, flux3_qwen3vl_config());
     dit_ = std::make_unique<models::Flux3DiT>(
         dev_, blas_.get(), stream_.get(), cfg_.dit_path,
-        flux3_i2i_dit_config());
+        flux3_i2i_dit_config(), cfg_.loras);
     vae_ = std::make_unique<models::Flux2VAE>(
         dev_, stream_.get(), cfg_.vae_path, 1.0e-4F, std::nullopt,
         /*load_encoder=*/true);
   } else if (cfg_.residency == ResidencyMode::DIT_RESIDENT) {
     dit_ = std::make_unique<models::Flux3DiT>(
         dev_, blas_.get(), stream_.get(), cfg_.dit_path,
-        flux3_i2i_dit_config());
+        flux3_i2i_dit_config(), cfg_.loras);
     vae_ = std::make_unique<models::Flux2VAE>(
         dev_, stream_.get(), cfg_.vae_path, 1.0e-4F, std::nullopt,
         /*load_encoder=*/true);
@@ -277,7 +277,7 @@ I2IResult I2IRecipe::generate(const I2IRequest &req,
       const auto t0 = Clock::now();
       local_dit = std::make_unique<models::Flux3DiT>(
           dev_, blas_.get(), stream_.get(), cfg_.dit_path,
-          flux3_i2i_dit_config());
+          flux3_i2i_dit_config(), cfg_.loras);
       timings.load_dit_ms = elapsed_ms(t0, Clock::now());
       dit_ptr = local_dit.get();
     }

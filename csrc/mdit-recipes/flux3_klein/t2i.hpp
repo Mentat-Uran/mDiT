@@ -25,6 +25,7 @@ struct T2IRecipeConfig {
   std::string qwen3vl_path;
   std::string dit_path;
   std::string vae_path;
+  std::vector<models::LoraSpec> loras;
   ResidencyMode residency = ResidencyMode::DIT_RESIDENT;
 };
 

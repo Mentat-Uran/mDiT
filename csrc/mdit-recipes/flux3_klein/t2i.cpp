@@ -91,12 +91,14 @@ T2IRecipe::T2IRecipe(DeviceId dev, T2IRecipeConfig config)
     qwen_ = std::make_unique<models::Qwen3VLEncoder>(
         dev_, stream_.get(), cfg_.qwen3vl_path, flux3_qwen3vl_config());
     dit_ = std::make_unique<models::Flux3DiT>(
-        dev_, blas_.get(), stream_.get(), cfg_.dit_path);
+        dev_, blas_.get(), stream_.get(), cfg_.dit_path,
+        models::Flux3DiTConfig{}, cfg_.loras);
     vae_ = std::make_unique<models::Flux2VAE>(dev_, stream_.get(),
                                               cfg_.vae_path);
   } else if (cfg_.residency == ResidencyMode::DIT_RESIDENT) {
     dit_ = std::make_unique<models::Flux3DiT>(
-        dev_, blas_.get(), stream_.get(), cfg_.dit_path);
+        dev_, blas_.get(), stream_.get(), cfg_.dit_path,
+        models::Flux3DiTConfig{}, cfg_.loras);
     vae_ = std::make_unique<models::Flux2VAE>(dev_, stream_.get(),
                                               cfg_.vae_path);
   }
@@ -186,7 +188,8 @@ T2IResult T2IRecipe::generate(const T2IRequest &req,
     if (dit_ptr == nullptr) {
       const auto t0 = Clock::now();
       local_dit = std::make_unique<models::Flux3DiT>(
-          dev_, blas_.get(), stream_.get(), cfg_.dit_path);
+          dev_, blas_.get(), stream_.get(), cfg_.dit_path,
+          models::Flux3DiTConfig{}, cfg_.loras);
       timings.load_dit_ms = elapsed_ms(t0, Clock::now());
       dit_ptr = local_dit.get();
     }

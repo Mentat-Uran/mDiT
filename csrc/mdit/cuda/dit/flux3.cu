@@ -129,7 +129,7 @@ __global__ void layernorm_adaln_spans_bf16_kernel(
   }
 }
 
-template <ActFormat FORMAT, bool HAS_RESIDUAL>
+template <ActFormat FORMAT, bool HAS_RESIDUAL, bool DUAL_FP8 = false>
 __global__ void fused_layernorm_adaln_quant_spans_kernel(
     __nv_bfloat16 *__restrict__ x, const __nv_bfloat16 *__restrict__ residual,
     const __nv_bfloat16 *__restrict__ prev_gate_a,
@@ -142,7 +142,8 @@ __global__ void fused_layernorm_adaln_quant_spans_kernel(
     const __nv_bfloat16 *__restrict__ scale_c,
     const __nv_bfloat16 *__restrict__ shift_c, void *__restrict__ out_data,
     std::uint8_t *__restrict__ out_block_scales,
-    float *__restrict__ out_row_scales, int rows, int hidden_dim, float eps,
+    float *__restrict__ out_row_scales, void *__restrict__ out_fp8_data,
+    float *__restrict__ out_fp8_row_scales, int rows, int hidden_dim, float eps,
     int seq_len) {
   extern __shared__ uint2 s_staged[];
   using BlockReduce = cub::BlockReduce<float, THREADS>;
@@ -246,6 +247,12 @@ __global__ void fused_layernorm_adaln_quant_spans_kernel(
     maximum = fmaxf(maximum, fmaxf(fabsf(p1.x), fabsf(p1.y)));
   }
   const float row_max = BlockReduce(reduction).Reduce(maximum, Maximum{});
+  if constexpr (DUAL_FP8) {
+    quantize_staged_dual_nvfp4_fp8<THREADS>(
+        s_staged, row_max, row, rows, hidden_dim, out_data, out_block_scales,
+        out_row_scales, out_fp8_data, out_fp8_row_scales);
+    return;
+  }
   if (threadIdx.x == 0) {
     if constexpr (FORMAT == ActFormat::INT8) {
       row_scale_shared = fmaxf(row_max, 1.0e-8F) / 127.0F;
@@ -451,20 +458,51 @@ void fused_layernorm_adaln_quant_spans(
           <<<rows, THREADS, smem_bytes, stream>>>(
               x, residual, prev_gate_a, prev_gate_b, scale_a, shift_a,
               split_row, scale_b, shift_b, split_row2, prev_gate_c, scale_c,
-              shift_c, out_act.data, blk, out_act.row_scales, rows, hidden_dim,
-              eps, seq_len);
+              shift_c, out_act.data, blk, out_act.row_scales, nullptr, nullptr,
+              rows, hidden_dim, eps, seq_len);
     } else {
       fused_layernorm_adaln_quant_spans_kernel<F, false>
           <<<rows, THREADS, smem_bytes, stream>>>(
               x, nullptr, nullptr, nullptr, scale_a, shift_a, split_row,
               scale_b, shift_b, split_row2, nullptr, scale_c, shift_c,
-              out_act.data, blk, out_act.row_scales, rows, hidden_dim, eps,
-              seq_len);
+              out_act.data, blk, out_act.row_scales, nullptr, nullptr, rows,
+              hidden_dim, eps, seq_len);
     }
   };
   dispatch_act_format(format, launch);
   check_cuda(cudaPeekAtLastError(),
              "Launch fused_layernorm_adaln_quant_spans_kernel");
+}
+
+void fused_layernorm_adaln_quant_spans_dual(
+    cudaStream_t stream, __nv_bfloat16 *x, const __nv_bfloat16 *residual,
+    const __nv_bfloat16 *prev_gate_a, const __nv_bfloat16 *prev_gate_b,
+    const __nv_bfloat16 *scale_a, const __nv_bfloat16 *shift_a, int split_row,
+    const __nv_bfloat16 *scale_b, const __nv_bfloat16 *shift_b,
+    QuantizedActView out_nv4, QuantizedActView out_fp8, int rows,
+    int hidden_dim, float eps, int split_row2,
+    const __nv_bfloat16 *prev_gate_c, const __nv_bfloat16 *scale_c,
+    const __nv_bfloat16 *shift_c, int seq_len) {
+  const std::size_t smem_bytes =
+      static_cast<std::size_t>(hidden_dim) * sizeof(__nv_bfloat16);
+  auto *blk = static_cast<std::uint8_t *>(out_nv4.block_scales);
+  if (residual != nullptr) {
+    fused_layernorm_adaln_quant_spans_kernel<ActFormat::NVFP4, true, true>
+        <<<rows, THREADS, smem_bytes, stream>>>(
+            x, residual, prev_gate_a, prev_gate_b, scale_a, shift_a, split_row,
+            scale_b, shift_b, split_row2, prev_gate_c, scale_c, shift_c,
+            out_nv4.data, blk, out_nv4.row_scales, out_fp8.data,
+            out_fp8.row_scales, rows, hidden_dim, eps, seq_len);
+  } else {
+    fused_layernorm_adaln_quant_spans_kernel<ActFormat::NVFP4, false, true>
+        <<<rows, THREADS, smem_bytes, stream>>>(
+            x, nullptr, nullptr, nullptr, scale_a, shift_a, split_row, scale_b,
+            shift_b, split_row2, nullptr, scale_c, shift_c, out_nv4.data, blk,
+            out_nv4.row_scales, out_fp8.data, out_fp8.row_scales, rows,
+            hidden_dim, eps, seq_len);
+  }
+  check_cuda(cudaPeekAtLastError(),
+             "Launch fused_layernorm_adaln_quant_spans_dual_kernel");
 }
 
 void build_flux3_rope_tables(cudaStream_t stream, float *cos_out,
