@@ -57,4 +57,83 @@ void flash_attention_d128_qk_rope(
   });
 }
 
+AttentionKVCache allocate_attention_kv_cache(DeviceId device, int num_layers,
+                                             int kv_tokens, int num_kv_heads) {
+  if (num_layers <= 0 || kv_tokens <= 0 || num_kv_heads <= 0) {
+    throw std::invalid_argument(
+        "allocate_attention_kv_cache requires positive dimensions");
+  }
+  return dispatch_gpu_arch(
+      query_device_arch(device), [&]<GpuArch Arch>() -> AttentionKVCache {
+        return allocate_attention_kv_cache_arch<Arch>(device, num_layers,
+                                                      kv_tokens, num_kv_heads);
+      });
+}
+
+std::size_t flash_attention_d128_qkv_scratch_bytes(int max_tokens,
+                                                   int max_ref_tokens,
+                                                   int num_heads,
+                                                   GpuArch arch) {
+  if (max_tokens <= 0 || max_ref_tokens < 0 || num_heads <= 0) {
+    throw std::invalid_argument(
+        "flash_attention_d128_qkv_scratch_bytes requires valid dimensions");
+  }
+  return dispatch_gpu_arch(arch, [&]<GpuArch Arch>() -> std::size_t {
+    return flash_attention_d128_qkv_scratch_bytes_arch<Arch>(
+        max_tokens, max_ref_tokens, num_heads);
+  });
+}
+
+void cache_qkv_attention_layer_d128(
+    const __nv_bfloat16 *qkv_bf16, const __nv_bfloat16 *q_norm,
+    const __nv_bfloat16 *k_norm, const float *rope_cos, const float *rope_sin,
+    float norm_eps, RopeLayout rope_layout, AttentionKVCache &cache, int layer,
+    __nv_bfloat16 *self_attn_out, void *scratch, int tokens, int num_heads,
+    cudaStream_t stream) {
+  if (rope_layout != RopeLayout::SPLIT_HALF) {
+    throw std::invalid_argument(
+        "cache_qkv_attention_layer_d128 currently requires "
+        "RopeLayout::SPLIT_HALF");
+  }
+  if (cache.empty() || layer < 0 || layer >= cache.num_layers() ||
+      tokens != cache.kv_tokens() || num_heads != cache.num_kv_heads()) {
+    throw std::invalid_argument(
+        "cache_qkv_attention_layer_d128: AttentionKVCache shape mismatch");
+  }
+  dispatch_gpu_arch(current_device_arch(), [&]<GpuArch Arch>() {
+    cache_qkv_attention_layer_d128_arch<Arch>(
+        qkv_bf16, q_norm, k_norm, rope_cos, rope_sin, norm_eps, rope_layout,
+        cache, layer, self_attn_out, scratch, tokens, num_heads, stream);
+  });
+}
+
+void flash_attention_d128_qkv(
+    const __nv_bfloat16 *qkv_bf16, const __nv_bfloat16 *q_norm,
+    const __nv_bfloat16 *k_norm, const float *rope_cos, const float *rope_sin,
+    float norm_eps, RopeLayout rope_layout, __nv_bfloat16 *out_bf16,
+    void *scratch, const AttentionKVCache *ref_cache, int ref_layer, int tokens,
+    int num_heads, cudaStream_t stream) {
+  if (rope_layout != RopeLayout::SPLIT_HALF) {
+    throw std::invalid_argument(
+        "flash_attention_d128_qkv currently requires RopeLayout::SPLIT_HALF");
+  }
+  if (tokens <= 0 || num_heads <= 0) {
+    throw std::invalid_argument(
+        "flash_attention_d128_qkv requires positive tokens and num_heads");
+  }
+  const AttentionKVCache *active_ref =
+      (ref_cache != nullptr && !ref_cache->empty()) ? ref_cache : nullptr;
+  if (active_ref != nullptr &&
+      (ref_layer < 0 || ref_layer >= active_ref->num_layers() ||
+       num_heads != active_ref->num_kv_heads())) {
+    throw std::invalid_argument(
+        "flash_attention_d128_qkv: reference AttentionKVCache shape mismatch");
+  }
+  dispatch_gpu_arch(current_device_arch(), [&]<GpuArch Arch>() {
+    flash_attention_d128_qkv_arch<Arch>(
+        qkv_bf16, q_norm, k_norm, rope_cos, rope_sin, norm_eps, rope_layout,
+        out_bf16, scratch, active_ref, ref_layer, tokens, num_heads, stream);
+  });
+}
+
 } // namespace mdit::gpu

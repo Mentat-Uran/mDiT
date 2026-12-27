@@ -30,7 +30,7 @@ flowchart LR
   - 大 M 核 `int8_gemm_256x128x64_kernel`（`BM=256, BN=128, BK=64`, 3 级 `cp.async.cg` 流水、72 KiB 动态 SMEM、编译期 3 路展开主循环消除运行时 stage 取模、每 `nb` 组 MMA 内交错发射 `ldmatrix.x4` 与 `cp.async`、100% 合并 `uint4` SMEM 分级位精确 FP32 融合 `bias` 与 `residual + res_gate * out` epilogue，`REG:221..230, STACK:0, LOCAL:0`），在 RTX 3080 上全部 4 个 MOSS DiT 形状均超越原始 cuBLAS INT8 GEMM（`183–220 TOPS`）；中/小 M 自动分级回退至 `int8_gemm_128x128x64_kernel`（`REG:122, STACK:0, LOCAL:0`）与 `int8_gemm_32x128x64_kernel`（`REG:96, STACK:0, LOCAL:0`）。
 - **一次预计算文本分支 + 融合 QKV/RoPE + 静态 CUDA Graph**：
   - `text_embedder.proj` 与 2 层 BF16 `TextBlock` 与时间步和噪声隐变量无关，在 `prepare_conditioning` 阶段仅计算一次。
-  - 42 层单流块（`dim=3072`, `ffn_dim=8192` SiTU, 24 heads × 128d）采用 `split_qkv_rmsnorm_rope_128` 单趟融合 QKV 拆分 + 标准 RMSNorm + 4D 居中 Split-Half RoPE（轴 `[32,32,32,32]`），注意力复用全架构 `flash_attention_d128`（SM86 SageAttention INT8 / SM89 & SM120 FP8 FA2）。
+  - 42 层单流块（`dim=3072`, `ffn_dim=8192` SiTU, 24 heads × 128d）与 2 层 `TextBlock` 统一调用架构分派的 `flash_attention_d128_qkv`（轴 `[32,32,32,32]` 4D 居中 Split-Half RoPE）：SM89 / SM120 直接从 `[tokens, 3*H]` 融合执行 K RMSNorm+RoPE→FP8 预量化与 Q-RoPE FP8 FA2（零 `q/k/v` BF16 落盘，注意力工作区完全复用于 `up_gate_buf` 内存足迹）；SM86 在后端内完成 QKV 拆分并复用 SageAttention INT8 / 短序列 BF16 FA2。
   - 静态参数化 CUDA Graph 按需捕获最多 3 张图（`cond`、`uncond_norm`、`uncond_slg`），消除步间 host 发射间隙。
 
 ### 1.3 采样器与 SkipLayerGuidance
@@ -77,3 +77,13 @@ RTX 3080 20 GB (`SM86`) 端到端实测（`steps=25`, `cfg_scale=2.5`, `sampler=
 | **`3840×2160` 4K 压测（`L≈32.4K`, 6 步冷态）** | `0.34 s` + **`183.3 ms`** | `0.45 s` + `8.3 ms` + `7.2 ms` | **`62.96 s`**（`10.49 s/it`） | **`2.13 s`** | **`66.42 s`** | 零溢出 / 零伪影 |
 
 - **端到端质量守护**：同种子重复性 `PSNR = 56.27 dB`（`MAE = 0.14/255`）；2K 25 步优化前后对比 `PSNR = 29.93 dB`（4× 下采样 `30.89 dB`, `MAE = 2.85/255`）；原生 4K（`3840×2160`, `L = 32,440`）长上下文压测 `"MOSS"` 灯泡招牌文字锐利、无拼缝与精度漂移。
+
+### 2.3 NVIDIA L4 (`SM89`, 24 GB) 实测剖析与端到端性能
+
+在 NVIDIA L4 (`SM89`, 58 SMs, 300 GB/s GDDR6, 72W TDP) 上，融合打包 QKV Split-Half FA2（`prequant_qkv_split_half_fp8_kernel` `89.66%` DRAM SOL + `reduce_v_head_scale_kernel` `87.92%` DRAM SOL + 全部 14/14 FA2 变体 `STACK:0, LOCAL:0`）将每步 Attention 预处理开销由 `75.4 ms/step` 降至 `27.5 ms/step`（**2.74×**），主计算核均贴近 L4 屋顶线（`int8_gemm` `91.61%` TC SOL、`flash_attention_fp8_d128` `72.42%` TC Active）：
+
+| 场景与驻留模式（L4 `SM89`） | 文本编码 | Cond + Graph | Denoise（优化前 → 优化后） | VAE 解码 | 引擎总耗时 |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **`1024×1024`（`dit_resident`, 25 步 `er_sde`）** | `307.1 ms` | `9.9 ms` + `7.6 ms` | `27.07 s` → **`25.56 s`**（`1.02 s/it`, **-5.6%**） | `0.28 s` | `29.66 s` *(含 Text 加载 `3.28 s`)* |
+| **`2048×1152`（`stage_partitioned`, 25 步 `er_sde`）** | `312.9 ms` | `11.2 ms` + `17.5 ms` | **`71.52 s`**（`2.86 s/it`） | `1.72 s` | `82.27 s` |
+| **`3840×2160` 4K 压测（`L≈32.4K`, 6 步冷态）** | `313.7 ms` | `11.8 ms` + `8.5 ms` | **`102.86 s`**（`17.14 s/it`） | `4.35 s` | `116.71 s` *(零溢出/无拼缝)* |

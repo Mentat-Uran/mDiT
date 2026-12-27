@@ -17,15 +17,6 @@ void build_moss_rope_ref_segment(cudaStream_t stream, float *cos_out,
                                  float *sin_out, int rh, int rw, int r_index,
                                  float theta = 10000.0F);
 
-// Fused QKV split [tokens, 3*H] -> q[tokens, H], k[tokens, H], v[tokens, H]
-// with per-head RMSNorm (head_dim=128) + SPLIT_HALF RoPE applied to Q and K.
-void split_qkv_rmsnorm_rope_128(
-    cudaStream_t stream, const __nv_bfloat16 *qkv_in,
-    const __nv_bfloat16 *q_norm_w, const __nv_bfloat16 *k_norm_w,
-    const float *rope_cos, const float *rope_sin, __nv_bfloat16 *q_out,
-    __nv_bfloat16 *k_out, __nv_bfloat16 *v_out, int tokens, int num_heads,
-    float eps);
-
 // Elementwise SiTU activation on two separate [rows, ffn_dim] BF16 buffers:
 //   out = (4 * tanh(gate / 4) * sigmoid(gate)) * (25 * tanh(hidden / 25))
 void situ_split(cudaStream_t stream, const __nv_bfloat16 *hidden,

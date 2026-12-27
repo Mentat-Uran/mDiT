@@ -18,7 +18,7 @@ enum class GpuArch : std::uint16_t { SM86 = 86, SM89 = 89, SM120 = 120 };
 | **SM89 (Ada Lovelace)** | `sm89` / `MDIT_HAS_SM89` (`89-real`) | ✅ | ❌ | 全 **`W4A8-FP8`** | `W8A8` FP8 (FP32 acc) | FP8→FP16 FA2 |
 | **SM86 (Ampere)** | `sm86` / `MDIT_HAS_SM86` (`86-real`) | ❌ | ❌ | 全 **`W4A8-INT8`**（零 SMEM-B 重排 INT8 TC） | **`W8A16`**（bit-exact FP8→BF16 解包 × BF16 TC） | Full-INT8 SageAttention (`kv≥256`) + BF16→FP32 FA2 (`kv<256`) |
 
-各架构专属内核隔离在 `csrc/mdit/cuda/arch/{sm120,sm89,sm86}/`，对外统一暴露 `Nvfp4ArchOps<ARCH>` 与 `flash_attention_d128_arch<ARCH>`。`ArchTraits<ARCH>` 与 `arch_precision_policy(GpuArch)` 构成全仓库唯一的精度策略真相源，上层模型（`Krea2DiT`、`Flux3DiT`、`Qwen3VLEncoder`）与 Rust UI 均直接读取该策略，零手写架构分支。
+各架构专属内核隔离在 `csrc/mdit/cuda/arch/{sm120,sm89,sm86}/`，对外统一暴露 `Nvfp4ArchOps<ARCH>`、`flash_attention_d128_arch<ARCH>` 以及不透明多层级参考缓存 `AttentionKVCache` 与打包 QKV 注意力钩子（`flash_attention_d128_qkv_arch<ARCH>` / `cache_qkv_attention_layer_d128_arch<ARCH>`）。`ArchTraits<ARCH>` 与 `arch_precision_policy(GpuArch)` 构成全仓库唯一的精度策略真相源，上层模型（`Krea2DiT`、`Flux3DiT`、`MossImageDiT`、`Qwen3VLEncoder`）与 Rust UI 均直接读取该策略，零手写架构分支。
 
 ---
 
@@ -65,6 +65,10 @@ enum class GpuArch : std::uint16_t { SM86 = 86, SM89 = 89, SM120 = 120 };
   - **长序列（`kv_tokens >= 256`，DiT 自注意力与长 Prompt）**：Split-T 确定性 K/V 通道均值平滑（`compute_kv_stats_split_sm86_kernel` + `reduce_kv_stats_sm86_kernel` + `prequant_kv_sage_sm86_kernel`，可选融合 K RMSNorm + 交错 RoPE，复用空闲 `ws.k_fp8` 零额外显存）。非因果大网格（`kv_tokens <= 65536` 且 CTA 数 `≥ 96`）主路径 `gated_sage_attention_br128_sm86_kernel` 采用 `BR=128, BC=64, 256 threads`（8 warps，2 CTAs/SM，32.5 KiB SMEM），融合 Q RMSNorm + RoPE，在 `Q·K^T` 中双缓冲 `kb[2][4]`，使用 `cvt.rni.sat.u8.f32 + __byte_perm` 饱和打包 `P_u8`（零 `IMAD.SHL`），并将后半块 `eval_pair(4..7)` 及 `tile_l` 归约重叠藏入 `pa0 @ V_lo` 的 Tensor Core MMA 中，全部 8/8 实例化变体（含非 64 对齐 tail）严格 **`0 / 0` spill**；在 RTX 3080 独立微基准达 **`73.83% TC SOL`**（理论上限 `76.4%` 的 96.6%）。
   - **超长上下文（`kv_tokens > 65536`，如 `4096×4096` T2I/I2I `T=66,048–69,700`）**：`launch_sage_sm86` 自动切至 FP32 累加器变体 `gated_sage_attention_d128_sm86_kernel`（彻底避免 `int32 o_i32` 超过 `65536 × 255 × 127` 溢出，全部 8/8 非因果含融合 Q-RoPE 变体均严格 **`0 / 0` spill**）。
   - **短序列（`kv_tokens < 256`，Qwen3-VL 编码与 Krea 2 TxtFusion）**：自动旁路预量化，直跑精确 BF16→FP32 Tensor Core FA2（`gated_flash_attention_d128_bf16_sm86_kernel`，32 KiB SMEM，**`0 / 0` spill**，SNR **`55.3 dB`**）。
+- **打包 QKV 融合路径与架构封装缓存（`AttentionKVCache` / `flash_attention_d128_qkv` / `cache_qkv_attention_layer_d128`）**：
+  - 仿照 `Nvfp4PreparedWeight` 采用不透明 RAII 句柄封装各架构参考 KV 缓存，模型层（如 `MossImageDiT`）零架构分支、零双存储布局，暂存区大小由 `flash_attention_d128_qkv_scratch_bytes` 统一分派。
+  - **SM89 / SM120**：私有存储预定量 FP8 `Fp8AttentionKVCache`（较 BF16 显存减半，1K 42 层 `2.11 GB → 1.06 GB`）；`prequant_qkv_split_half_fp8_kernel`（`REG:62, STACK:0, LOCAL:0`，L4 `ncu` 实测 `89.66%` DRAM SOL）直接从 `[tokens, 3*H]` 寄存器内完成 K RMSNorm + Split-Half RoPE + FP8 量化与 V 转置；`flash_attention_fp8_d128_kernel`（`Q_ROPE_MODE=2`, `HAS_REF_KV`）在 Q prolog 内完成 Split-Half RoPE，并通过两段单循环 + 36B SMEM 段描述符顺序流式消费 `ref` 与 `cur` FP8 tile，段间以 `ref_V_sc` 初始化 `cur_V_sc`（保证 `0 < ref_V_sc / cur_V_sc <= 1.0`，SM120 FP16 累加零溢出）并藏入 `cur[0]` 的 `cp.async` 预取中，彻底消除每步 BF16 `q/k/v` 物化与 `ref_kv` D2D 拷贝（SM89 全部 14/14 变体 `STACK:0, LOCAL:0`，L4 `ncu` 实测 TC Active **`72.42%`**、L2 命中 **`95.64%`**；SM120 `HAS_REF_KV` 仅 +36B SMEM 维持 `33,836 B` / 3 CTAs/SM）。
+  - **SM86**：私有封装 BF16 `Bf16AttentionKVCache` 与内置 `split_qkv_rmsnorm_rope_128_kernel`（`REG:26, STACK:0, LOCAL:0`），在 `preprocess_refs` 阶段直写缓存跳过额外 D2D 拷贝，复用成熟 SageAttention / 短序列 BF16 FA2 路径。
 - **编译期模板适配多模型**：
   - `GateMode::{NONE, PER_HEAD, PER_ELEMENT}`：同时覆盖 `Qwen3-VL` / `FLUX.3`（无门控）与 `Krea 2`（逐元素 `out * sigmoid(gate)`）。
   - `CAUSAL` 与可独立指定的 `kv_tokens <= q_tokens`：支持 `Qwen3-VL` 因果注意力以及 FLUX.3 右填充场景下直接截断无效 padding token 作为 Key/Value。
@@ -79,7 +83,7 @@ enum class GpuArch : std::uint16_t { SM86 = 86, SM89 = 89, SM120 = 120 };
   - `layernorm_adaln_spans` / `fused_layernorm_adaln_quant_spans`（`dit/flux3`，FLUX.3 无权重 LayerNorm，支持 2/3-span 调制参数 `[image, ref, text]` 与上一块门控残差融合 `x += prev_res * prev_gate`）。
   - SM86 `ActFormat::INT8` 暂存区（`QuantizedActScratch`）自动按 128 行对齐填充并置 `row_padded_128 = true`，使 `BK=128` GEMM/LoRA 走无分支 `cp.async.cg`；`quantize_rows_i8_vec4` 对 `columns <= 8192` 采用寄存器缓存单遍读取 DRAM。
 - **单遍 QK-Norm + RoPE + KV 预量化**：`flash_attention_d128_qk_rope` 通过 `dispatch_gpu_arch` 统一分派到各架构最优融合路径——SM89/SM120 执行 `per_head_rmsnorm_rope_to_fp8_k` + V 预量化 + 融合 Q-RoPE FP8 FA2（非因果交错 RoPE）；SM86 长序列通过 `sm86::compute_kv_stats_split_kernel` + `sm86::prequant_kv_sage_kernel` 完成 K-RoPE 与 K/V 通道均值平滑 + INT8 预量化并直跑融合 Q-RoPE SageAttention，短序列或因果注意力自动回退精确 BF16 FA2。各模型专属多轴 RoPE 生成位于 `dit/{krea2,flux3,moss}.cu`，通用 1D 常规/右填充 RoPE 位于 `dit/common.cu`。
-- **激活与量化融合**：`fused_swiglu_quant`（拼接 `[gate, up]`）、`fused_swiglu_quant_split`（分离 `gate`/`up`）与 `split_quantize_rows_w4a8` 统一支持 `NVFP4` / `FP8` / `INT8`；另有 `swiglu_split` 专供 SM86 Qwen3-VL `W8A16` 路径，`situ_split` 与 `split_qkv_rmsnorm_rope_128` 位于 `dit/moss.cu`。
+- **激活与量化融合**：`fused_swiglu_quant`（拼接 `[gate, up]`）、`fused_swiglu_quant_split`（分离 `gate`/`up`）与 `split_quantize_rows_w4a8` 统一支持 `NVFP4` / `FP8` / `INT8`；另有 `swiglu_split` 专供 SM86 Qwen3-VL `W8A16` 路径，`situ_split` 位于 `dit/moss.cu`。
 - **静态 CUDA Graph 设备指针与采样器原语**：`sinusoidal_timestep_embed_ptr`（`dit/common`）与 `flow_euler_step_ptr` / `flow_euler_cfg_step_ptr` / `er_sde_cfg_step`（`sampler`）直接从设备内存读取 `sigma`、`target_sigma`、`dt`，使整个去噪循环只需捕获 1 份静态图并在各步间通过 16 字节异步 H2D 更新标量参数即可复用。
 
 ### 4.2 2D NHWC Implicit-GEMM VAE 算子（`vae/{common,wan,flux2}`）

@@ -2197,4 +2197,244 @@ void flash_attention_d128_qk_rope_arch<GpuArch::SM86>(
       /*prequantized_kv=*/false, stream);
 }
 
+namespace sm86 {
+
+struct Bf16AttentionKVCache {
+  std::size_t layer_elems = 0;
+  DeviceBuffer<__nv_bfloat16> k; // [num_layers, kv_tokens, num_kv_heads * 128]
+  DeviceBuffer<__nv_bfloat16> v; // [num_layers, kv_tokens, num_kv_heads * 128]
+
+  const __nv_bfloat16 *k_layer(int layer) const noexcept {
+    return k.data() + static_cast<std::size_t>(layer) * layer_elems;
+  }
+  const __nv_bfloat16 *v_layer(int layer) const noexcept {
+    return v.data() + static_cast<std::size_t>(layer) * layer_elems;
+  }
+  __nv_bfloat16 *k_layer_mut(int layer) noexcept {
+    return k.data() + static_cast<std::size_t>(layer) * layer_elems;
+  }
+  __nv_bfloat16 *v_layer_mut(int layer) noexcept {
+    return v.data() + static_cast<std::size_t>(layer) * layer_elems;
+  }
+};
+
+// Grid: (ceil(tokens * num_heads / 8), 3) -> blockIdx.y = 0 (Q), 1 (K), 2 (V).
+// Skips Q when `q_out == nullptr` (final layer of reference cache prefill).
+__global__ void split_qkv_rmsnorm_rope_128_kernel(
+    const __nv_bfloat16 *__restrict__ qkv_in,
+    const __nv_bfloat16 *__restrict__ q_norm_w,
+    const __nv_bfloat16 *__restrict__ k_norm_w,
+    const float *__restrict__ rope_cos, const float *__restrict__ rope_sin,
+    __nv_bfloat16 *__restrict__ q_out, __nv_bfloat16 *__restrict__ k_out,
+    __nv_bfloat16 *__restrict__ v_out, int tokens, int num_heads, float eps) {
+  constexpr int THREADS = 256;
+  const int warp_id =
+      (static_cast<int>(blockIdx.x) * (THREADS / 32)) + (threadIdx.x >> 5);
+  const int lane = threadIdx.x & 31;
+  const int total_heads = tokens * num_heads;
+  if (warp_id >= total_heads) {
+    return;
+  }
+  const int kind = static_cast<int>(blockIdx.y); // 0=Q, 1=K, 2=V
+  if (kind == 0 && q_out == nullptr) {
+    return;
+  }
+  const int tok = warp_id / num_heads;
+  const int head = warp_id % num_heads;
+  const std::size_t H = static_cast<std::size_t>(num_heads) * 128U;
+  const __nv_bfloat16 *src = qkv_in + static_cast<std::size_t>(tok) * (3U * H) +
+                             static_cast<std::size_t>(kind) * H +
+                             static_cast<std::size_t>(head) * 128U;
+  __nv_bfloat16 *dst =
+      ((kind == 0) ? q_out : ((kind == 1) ? k_out : v_out)) +
+      (static_cast<std::size_t>(tok) * num_heads + head) * 128U;
+
+  if (kind == 2) {
+    reinterpret_cast<uint2 *>(dst)[lane] =
+        reinterpret_cast<const uint2 *>(src)[lane];
+    return;
+  }
+
+  const __nv_bfloat16 *w = (kind == 0) ? q_norm_w : k_norm_w;
+  const int i0 = lane;
+  const int i1 = lane + 32;
+  const int j0 = lane + 64;
+  const int j1 = lane + 96;
+  float a0 = __bfloat162float(src[i0]);
+  float a1 = __bfloat162float(src[i1]);
+  float b0 = __bfloat162float(src[j0]);
+  float b1 = __bfloat162float(src[j1]);
+
+  float sq = a0 * a0 + a1 * a1 + b0 * b0 + b1 * b1;
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    sq += __shfl_xor_sync(0xFFFFFFFFU, sq, off);
+  }
+  const float inv_rms = rsqrtf(sq * (1.0F / 128.0F) + eps);
+  a0 *= inv_rms * __bfloat162float(w[i0]);
+  a1 *= inv_rms * __bfloat162float(w[i1]);
+  b0 *= inv_rms * __bfloat162float(w[j0]);
+  b1 *= inv_rms * __bfloat162float(w[j1]);
+
+  const float c0 = rope_cos[static_cast<std::size_t>(tok) * 64U + i0];
+  const float s0 = rope_sin[static_cast<std::size_t>(tok) * 64U + i0];
+  const float c1 = rope_cos[static_cast<std::size_t>(tok) * 64U + i1];
+  const float s1 = rope_sin[static_cast<std::size_t>(tok) * 64U + i1];
+
+  dst[i0] = __float2bfloat16(a0 * c0 - b0 * s0);
+  dst[j0] = __float2bfloat16(b0 * c0 + a0 * s0);
+  dst[i1] = __float2bfloat16(a1 * c1 - b1 * s1);
+  dst[j1] = __float2bfloat16(b1 * c1 + a1 * s1);
+}
+
+void split_qkv_rmsnorm_rope_128_local(
+    cudaStream_t stream, const __nv_bfloat16 *qkv_in,
+    const __nv_bfloat16 *q_norm_w, const __nv_bfloat16 *k_norm_w,
+    const float *rope_cos, const float *rope_sin, __nv_bfloat16 *q_out,
+    __nv_bfloat16 *k_out, __nv_bfloat16 *v_out, int tokens, int num_heads,
+    float eps) {
+  const int total_heads = tokens * num_heads;
+  if (total_heads <= 0) {
+    return;
+  }
+  constexpr int THREADS = 256;
+  constexpr int WARPS_PER_CTA = THREADS / 32;
+  const dim3 grid(
+      static_cast<unsigned>((total_heads + WARPS_PER_CTA - 1) / WARPS_PER_CTA),
+      3U);
+  split_qkv_rmsnorm_rope_128_kernel<<<grid, THREADS, 0, stream>>>(
+      qkv_in, q_norm_w, k_norm_w, rope_cos, rope_sin, q_out, k_out, v_out,
+      tokens, num_heads, eps);
+  check_cuda(cudaPeekAtLastError(),
+             "Launch SM86 split_qkv_rmsnorm_rope_128_kernel");
+}
+
+struct Sm86QkvScratch {
+  __nv_bfloat16 *q_buf = nullptr;
+  __nv_bfloat16 *k_buf = nullptr;
+  __nv_bfloat16 *v_buf = nullptr;
+  AttentionWorkspace attn_ws{};
+};
+
+Sm86QkvScratch slice_qkv_scratch(void *scratch, int tokens, int kv_tokens,
+                                 int num_heads) {
+  auto *p = static_cast<std::byte *>(scratch);
+  const std::size_t H = static_cast<std::size_t>(num_heads) * 128U;
+  const std::size_t q_b =
+      align_up_256(static_cast<std::size_t>(tokens) * H * sizeof(__nv_bfloat16));
+  const std::size_t kv_b = align_up_256(static_cast<std::size_t>(kv_tokens) *
+                                        H * sizeof(__nv_bfloat16));
+  const std::size_t k_fp8_b =
+      align_up_256(AttentionWorkspace::k_fp8_bytes(1, kv_tokens, num_heads));
+  const std::size_t k_sc_b =
+      align_up_256(AttentionWorkspace::k_sc_bytes(1, kv_tokens, num_heads));
+  const std::size_t v_fp8_b =
+      align_up_256(AttentionWorkspace::v_fp8_t_bytes(1, kv_tokens, num_heads));
+
+  Sm86QkvScratch s;
+  s.q_buf = reinterpret_cast<__nv_bfloat16 *>(p);
+  s.k_buf = reinterpret_cast<__nv_bfloat16 *>(p + q_b);
+  s.v_buf = reinterpret_cast<__nv_bfloat16 *>(p + q_b + kv_b);
+  std::byte *ws_p = p + q_b + 2U * kv_b;
+  s.attn_ws = AttentionWorkspace{
+      reinterpret_cast<std::uint8_t *>(ws_p),
+      reinterpret_cast<float *>(ws_p + k_fp8_b),
+      reinterpret_cast<std::uint8_t *>(ws_p + k_fp8_b + k_sc_b),
+      reinterpret_cast<float *>(ws_p + k_fp8_b + k_sc_b + v_fp8_b)};
+  return s;
+}
+
+} // namespace sm86
+
+template <>
+AttentionKVCache allocate_attention_kv_cache_arch<GpuArch::SM86>(
+    DeviceId device, int num_layers, int kv_tokens, int num_kv_heads) {
+  auto impl = std::make_unique<Bf16AttentionKVCache>();
+  impl->layer_elems = static_cast<std::size_t>(kv_tokens) *
+                      static_cast<std::size_t>(num_kv_heads) * 128U;
+  const std::size_t total = static_cast<std::size_t>(num_layers) * impl->layer_elems;
+  impl->k = DeviceBuffer<__nv_bfloat16>(device, total);
+  impl->v = DeviceBuffer<__nv_bfloat16>(device, total);
+  const std::size_t bytes = impl->k.bytes() + impl->v.bytes();
+  return AttentionKVCache::make(std::move(impl), num_layers, kv_tokens,
+                                num_kv_heads, bytes);
+}
+
+template <>
+std::size_t flash_attention_d128_qkv_scratch_bytes_arch<GpuArch::SM86>(
+    int max_tokens, int max_ref_tokens, int num_heads) {
+  const int max_kv = max_tokens + max_ref_tokens;
+  const std::size_t H = static_cast<std::size_t>(num_heads) * 128U;
+  const std::size_t q_b = align_up_256(static_cast<std::size_t>(max_tokens) *
+                                       H * sizeof(__nv_bfloat16));
+  const std::size_t kv_b = align_up_256(static_cast<std::size_t>(max_kv) * H *
+                                        sizeof(__nv_bfloat16));
+  const std::size_t ws_b =
+      align_up_256(AttentionWorkspace::k_fp8_bytes(1, max_kv, num_heads)) +
+      align_up_256(AttentionWorkspace::k_sc_bytes(1, max_kv, num_heads)) +
+      align_up_256(AttentionWorkspace::v_fp8_t_bytes(1, max_kv, num_heads)) +
+      align_up_256(
+          attention_v_sc_bytes_arch<GpuArch::SM86>(1, max_kv, num_heads));
+  return q_b + 2U * kv_b + ws_b;
+}
+
+template <>
+void cache_qkv_attention_layer_d128_arch<GpuArch::SM86>(
+    const __nv_bfloat16 *qkv_bf16, const __nv_bfloat16 *q_norm,
+    const __nv_bfloat16 *k_norm, const float *rope_cos, const float *rope_sin,
+    float norm_eps, RopeLayout /*rope_layout*/, AttentionKVCache &cache,
+    int layer, __nv_bfloat16 *self_attn_out, void *scratch, int tokens,
+    int num_heads, cudaStream_t stream) {
+  auto *impl = static_cast<Bf16AttentionKVCache *>(cache.payload_mut());
+  const Sm86QkvScratch sc = slice_qkv_scratch(scratch, tokens, tokens, num_heads);
+  split_qkv_rmsnorm_rope_128_local(
+      stream, qkv_bf16, q_norm, k_norm, rope_cos, rope_sin,
+      (self_attn_out != nullptr) ? sc.q_buf : nullptr, impl->k_layer_mut(layer),
+      impl->v_layer_mut(layer), tokens, num_heads, norm_eps);
+  if (self_attn_out != nullptr) {
+    flash_attention_d128_arch<GpuArch::SM86>(
+        sc.q_buf, impl->k_layer(layer), impl->v_layer(layer), nullptr,
+        self_attn_out, sc.attn_ws, 1, tokens, tokens, num_heads, num_heads,
+        GateMode::NONE, /*causal=*/false, /*prequantized_kv=*/false, stream);
+  }
+}
+
+template <>
+void flash_attention_d128_qkv_arch<GpuArch::SM86>(
+    const __nv_bfloat16 *qkv_bf16, const __nv_bfloat16 *q_norm,
+    const __nv_bfloat16 *k_norm, const float *rope_cos, const float *rope_sin,
+    float norm_eps, RopeLayout /*rope_layout*/, __nv_bfloat16 *out_bf16,
+    void *scratch, const AttentionKVCache *ref_cache, int ref_layer, int tokens,
+    int num_heads, cudaStream_t stream) {
+  const int ref_tokens =
+      (ref_cache != nullptr && !ref_cache->empty()) ? ref_cache->kv_tokens() : 0;
+  const int kv_tokens = tokens + ref_tokens;
+  const Sm86QkvScratch sc =
+      slice_qkv_scratch(scratch, tokens, kv_tokens, num_heads);
+  split_qkv_rmsnorm_rope_128_local(stream, qkv_bf16, q_norm, k_norm, rope_cos,
+                                   rope_sin, sc.q_buf, sc.k_buf, sc.v_buf,
+                                   tokens, num_heads, norm_eps);
+  if (ref_tokens > 0) {
+    const auto *impl =
+        static_cast<const Bf16AttentionKVCache *>(ref_cache->payload());
+    const std::size_t H = static_cast<std::size_t>(num_heads) * 128U;
+    const std::size_t ref_bytes =
+        static_cast<std::size_t>(ref_tokens) * H * sizeof(__nv_bfloat16);
+    check_cuda(
+        cudaMemcpyAsync(sc.k_buf + static_cast<std::size_t>(tokens) * H,
+                        impl->k_layer(ref_layer), ref_bytes,
+                        cudaMemcpyDeviceToDevice, stream),
+        "Append SM86 ref KV cache K");
+    check_cuda(
+        cudaMemcpyAsync(sc.v_buf + static_cast<std::size_t>(tokens) * H,
+                        impl->v_layer(ref_layer), ref_bytes,
+                        cudaMemcpyDeviceToDevice, stream),
+        "Append SM86 ref KV cache V");
+  }
+  flash_attention_d128_arch<GpuArch::SM86>(
+      sc.q_buf, sc.k_buf, sc.v_buf, nullptr, out_bf16, sc.attn_ws, 1, tokens,
+      kv_tokens, num_heads, num_heads, GateMode::NONE, /*causal=*/false,
+      /*prequantized_kv=*/false, stream);
+}
+
 } // namespace mdit::gpu

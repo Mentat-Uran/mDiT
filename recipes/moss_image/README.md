@@ -181,3 +181,13 @@ Measured on **NVIDIA GeForce RTX 3080 20 GB (`SM86`)** (`vae_tile_size=128`, `us
 | **`i2i` `edit` `1024×1024` (`all_resident`, warm, 30 steps `euler+normal` CFG 4 SLG 22)** | `74.7 ms` | `0.00 s` + **`94.3 ms`** | `0.00 s` | `2.4 ms` + **`311.5 ms`** | **`22.77 s`** (`0.76 s/it`) | `0.16 s` | **`23.43 s`** |
 | **`i2i` `edit` `1024×1024` (`stage_partitioned`, cold, 30 steps `euler+normal`)** | `141–145 ms` | `0.34 s` + **`96.5–99.4 ms`** | `0.70 s` | `6.8–7.1 ms` + **`298.3–299.1 ms`** | **`21.98–22.13 s`** (`0.73–0.74 s/it`) | `0.15 s` | **`24.18–24.35 s`** |
 | **`i2i` `sdedit` `1024×1024` (`stage_partitioned`, cold, 25 steps `er_sde`)** | `140.5 ms` | `0.34 s` + **`101.4 ms`** | `0.70 s` | `5.9 ms` | **`15.24 s`** (`0.61 s/it`) | `0.15 s` | **`17.09 s`** |
+
+Measured on **NVIDIA L4 24 GB (`SM89`, 72W TDP)** (`vae_tile_size=128`, `use_cuda_graph=true`, fused packed-QKV Split-Half FP8 FA2 + pre-quantized FP8 `AttentionKVCache`):
+
+| Recipe, Workload & Residency | VAE Enc | Text Enc | Cond + Ref-KV | Denoise | VAE Dec |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **`t2i` `1024×1024` (`dit_resident`, 25 steps `er_sde`)** | — | **`307.1 ms`** | `9.9 ms` | **`25.56 s`** (`1.02 s/it`) | `0.28 s` |
+| **`t2i` `2048×1152` (`stage_partitioned`, 25 steps `er_sde`)** | — | **`312.9 ms`** | `11.2 ms` | **`71.52 s`** (`2.86 s/it`) | `1.72 s` |
+| **`t2i` `3840×2160` (`stage_partitioned`, 6 steps 4K stress)** | — | **`313.7 ms`** | `11.8 ms` | **`102.86 s`** (`17.14 s/it`) | `4.35 s` |
+| **`i2i` `edit` `1024×1024` (`dit_resident`, 30 steps `euler+normal` CFG 4 SLG 22)** | `255.1 ms` | **`148.3 ms`** | `7.2 ms` + **`473.7 ms`** | **`35.85 s`** (`1.19 s/it`) | `0.30 s` |
+| **`i2i` `sdedit` `1024×1024` (`dit_resident`, 25 steps `er_sde`, `denoise=0.70`)** | `256.7 ms` | **`200.7 ms`** | `7.4 ms` | **`26.59 s`** (`1.06 s/it`) | `0.30 s` |

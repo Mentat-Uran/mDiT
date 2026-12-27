@@ -44,36 +44,17 @@ struct MossRefLatentView {
   int lat_w = 0;
 };
 
-// Precomputed t=0 per-layer post-norm/post-RoPE K and V for 1..N reference images.
+// Precomputed t=0 per-layer reference KV cache for 1..N reference images.
 // Shared across both conditional and unconditional CFG passes and all denoising steps.
 struct MossRefKV {
   int ref_tokens = 0;
   int num_layers = 0;
   int dim = 0;
-  gpu::DeviceBuffer<__nv_bfloat16> k; // [num_layers, ref_tokens, dim]
-  gpu::DeviceBuffer<__nv_bfloat16> v; // [num_layers, ref_tokens, dim]
+  gpu::AttentionKVCache cache;
 
-  const __nv_bfloat16 *k_layer(int layer) const noexcept {
-    return k.data() + static_cast<std::size_t>(layer) *
-                          static_cast<std::size_t>(ref_tokens) *
-                          static_cast<std::size_t>(dim);
+  std::size_t allocated_bytes() const noexcept {
+    return cache.allocated_bytes();
   }
-  const __nv_bfloat16 *v_layer(int layer) const noexcept {
-    return v.data() + static_cast<std::size_t>(layer) *
-                          static_cast<std::size_t>(ref_tokens) *
-                          static_cast<std::size_t>(dim);
-  }
-  __nv_bfloat16 *k_layer_mut(int layer) noexcept {
-    return k.data() + static_cast<std::size_t>(layer) *
-                          static_cast<std::size_t>(ref_tokens) *
-                          static_cast<std::size_t>(dim);
-  }
-  __nv_bfloat16 *v_layer_mut(int layer) noexcept {
-    return v.data() + static_cast<std::size_t>(layer) *
-                          static_cast<std::size_t>(ref_tokens) *
-                          static_cast<std::size_t>(dim);
-  }
-  std::size_t allocated_bytes() const noexcept { return k.bytes() + v.bytes(); }
 };
 
 // Static pre-allocated workspace for MOSS-Image DiT denoising loop (CUDA Graph safe).
@@ -93,20 +74,12 @@ struct MossDiTWorkspace {
   gpu::DeviceBuffer<float> act_scales;       // [padded_total_tokens]
 
   // Aliased phase scratch:
-  //   Attention phase: q_buf [max_total_tokens, D], k_buf & v_buf [max_kv_tokens, D],
-  //                    + max(qkv_buf [max_total_tokens, 3*D], AttentionWorkspace(max_kv_tokens))
+  //   Attention phase: qkv_buf [max_total_tokens, 3*D] + arch attention scratch
   //   MLP phase:       up_gate_buf [max_total_tokens, 16384]
   gpu::DeviceBuffer<std::byte> shared_scratch;
 
-  __nv_bfloat16 *q_buf = nullptr;
-  __nv_bfloat16 *k_buf = nullptr;
-  __nv_bfloat16 *v_buf = nullptr;
   __nv_bfloat16 *qkv_buf = nullptr;
-  std::uint8_t *k_fp8 = nullptr;
-  float *k_sc = nullptr;
-  std::uint8_t *v_fp8_t = nullptr;
-  float *v_sc = nullptr;
-
+  void *attn_scratch = nullptr;
   __nv_bfloat16 *up_gate_buf = nullptr;
 
   // Timestep & shared modulation buffers (tiny, fixed size)
@@ -117,10 +90,6 @@ struct MossDiTWorkspace {
   gpu::DeviceBuffer<__nv_bfloat16> head_mod; // [6144]  = 2 x 3072
 
   std::size_t total_bytes = 0;
-
-  gpu::AttentionWorkspace attn_ws() const {
-    return {k_fp8, k_sc, v_fp8_t, v_sc};
-  }
 };
 
 class MossImageDiT {

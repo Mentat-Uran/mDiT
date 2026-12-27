@@ -555,29 +555,15 @@ MossDiTWorkspace MossImageDiT::allocate_workspace_tokens(
       gpu::DeviceBuffer<float>(dev_, static_cast<std::size_t>(padded_tokens));
 
   // Shared phase scratch:
-  //   Attention phase:
-  //     region A: q_buf [total_tokens, D], k_buf [kv_tokens, D], v_buf [kv_tokens, D]
-  //     region B: max(qkv_buf [total_tokens, 3*D], AttentionWorkspace(kv_tokens))
-  //   MLP phase:
-  //     up_gate_buf [total_tokens, 2 * F] BF16 (aliases region A + B).
-  const std::size_t q_bytes = gpu::align_up_256(
-      static_cast<std::size_t>(total_tokens) * D * sizeof(__nv_bfloat16));
-  const std::size_t kv_bytes = gpu::align_up_256(
-      static_cast<std::size_t>(kv_tokens) * D * sizeof(__nv_bfloat16));
+  //   Attention phase: qkv_buf [total_tokens, 3*D] + arch attention scratch
+  //   MLP phase:       up_gate_buf [total_tokens, 2*F] BF16 (aliases attention)
   const std::size_t qkv_bytes = gpu::align_up_256(
       static_cast<std::size_t>(total_tokens) * (3U * D) *
       sizeof(__nv_bfloat16));
-  const std::size_t k_fp8_b = gpu::align_up_256(
-      gpu::AttentionWorkspace::k_fp8_bytes(1, kv_tokens, cfg_.num_heads));
-  const std::size_t k_sc_b = gpu::align_up_256(
-      gpu::AttentionWorkspace::k_sc_bytes(1, kv_tokens, cfg_.num_heads));
-  const std::size_t v_fp8_b = gpu::align_up_256(
-      gpu::AttentionWorkspace::v_fp8_t_bytes(1, kv_tokens, cfg_.num_heads));
-  const std::size_t v_sc_b = gpu::align_up_256(
-      gpu::AttentionWorkspace::v_sc_bytes(1, kv_tokens, cfg_.num_heads, arch_));
-  const std::size_t attn_ws_bytes = k_fp8_b + k_sc_b + v_fp8_b + v_sc_b;
-  const std::size_t attn_total_bytes =
-      q_bytes + 2U * kv_bytes + std::max(qkv_bytes, attn_ws_bytes);
+  const std::size_t attn_scratch_bytes = gpu::align_up_256(
+      gpu::flash_attention_d128_qkv_scratch_bytes(
+          total_tokens, ws.max_ref_tokens, cfg_.num_heads, arch_));
+  const std::size_t attn_total_bytes = qkv_bytes + attn_scratch_bytes;
   const std::size_t mlp_total_bytes = gpu::align_up_256(
       static_cast<std::size_t>(total_tokens) * (2U * F) *
       sizeof(__nv_bfloat16));
@@ -586,16 +572,8 @@ MossDiTWorkspace MossImageDiT::allocate_workspace_tokens(
       dev_, std::max(attn_total_bytes, mlp_total_bytes));
   std::byte *base = ws.shared_scratch.data();
 
-  ws.q_buf = reinterpret_cast<__nv_bfloat16 *>(base);
-  ws.k_buf = reinterpret_cast<__nv_bfloat16 *>(base + q_bytes);
-  ws.v_buf = reinterpret_cast<__nv_bfloat16 *>(base + q_bytes + kv_bytes);
-  std::byte *reg_b = base + q_bytes + 2U * kv_bytes;
-  ws.qkv_buf = reinterpret_cast<__nv_bfloat16 *>(reg_b);
-  ws.k_fp8 = reinterpret_cast<std::uint8_t *>(reg_b);
-  ws.k_sc = reinterpret_cast<float *>(reg_b + k_fp8_b);
-  ws.v_fp8_t = reinterpret_cast<std::uint8_t *>(reg_b + k_fp8_b + k_sc_b);
-  ws.v_sc = reinterpret_cast<float *>(reg_b + k_fp8_b + k_sc_b + v_fp8_b);
-
+  ws.qkv_buf = reinterpret_cast<__nv_bfloat16 *>(base);
+  ws.attn_scratch = base + qkv_bytes;
   ws.up_gate_buf = reinterpret_cast<__nv_bfloat16 *>(base);
 
   ws.t_emb = gpu::DeviceBuffer<__nv_bfloat16>(dev_, 256);
@@ -663,29 +641,15 @@ MossConditioning MossImageDiT::prepare_conditioning(
   gpu::DeviceBuffer<__nv_bfloat16> h(dev_, static_cast<std::size_t>(txt_len) * D);
   gpu::DeviceBuffer<__nv_bfloat16> qkv(dev_,
                                        static_cast<std::size_t>(txt_len) * 3U * D);
-  gpu::DeviceBuffer<__nv_bfloat16> q(dev_, static_cast<std::size_t>(txt_len) * D);
-  gpu::DeviceBuffer<__nv_bfloat16> k(dev_, static_cast<std::size_t>(txt_len) * D);
-  gpu::DeviceBuffer<__nv_bfloat16> v(dev_, static_cast<std::size_t>(txt_len) * D);
   gpu::DeviceBuffer<__nv_bfloat16> a_out(dev_,
                                          static_cast<std::size_t>(txt_len) * D);
   gpu::DeviceBuffer<__nv_bfloat16> ffn_up(dev_,
                                           static_cast<std::size_t>(txt_len) * F);
   gpu::DeviceBuffer<__nv_bfloat16> ffn_gate(
       dev_, static_cast<std::size_t>(txt_len) * F);
-
-  gpu::DeviceBuffer<std::uint8_t> k_fp8(
-      dev_, gpu::AttentionWorkspace::k_fp8_bytes(1, txt_len, cfg_.num_heads));
-  gpu::DeviceBuffer<float> k_sc(
-      dev_, gpu::AttentionWorkspace::k_sc_bytes(1, txt_len, cfg_.num_heads) /
-                sizeof(float));
-  gpu::DeviceBuffer<std::uint8_t> v_fp8(
-      dev_, gpu::AttentionWorkspace::v_fp8_t_bytes(1, txt_len, cfg_.num_heads));
-  gpu::DeviceBuffer<float> v_sc(
-      dev_,
-      gpu::AttentionWorkspace::v_sc_bytes(1, txt_len, cfg_.num_heads, arch_) /
-          sizeof(float));
-  const gpu::AttentionWorkspace attn_ws{k_fp8.data(), k_sc.data(), v_fp8.data(),
-                                        v_sc.data()};
+  gpu::DeviceBuffer<std::byte> attn_scratch(
+      dev_, gpu::flash_attention_d128_qkv_scratch_bytes(txt_len, 0,
+                                                        cfg_.num_heads, arch_));
 
   for (int b = 0; b < 2; ++b) {
     const auto &tb = text_blocks_[b];
@@ -693,14 +657,10 @@ MossConditioning MossImageDiT::prepare_conditioning(
                        txt_len, D, cfg_.norm_eps);
     gpu::bf16_linear(blas, stream, h.data(), tb.qkv_w.data(), tb.qkv_b.data(),
                      qkv.data(), txt_len, D, 3 * D);
-    gpu::split_qkv_rmsnorm_rope_128(
-        stream, qkv.data(), tb.q_norm.data(), tb.k_norm.data(), txt_cos,
-        txt_sin, q.data(), k.data(), v.data(), txt_len, cfg_.num_heads,
-        cfg_.norm_eps);
-    gpu::flash_attention_d128(
-        q.data(), k.data(), v.data(), nullptr, a_out.data(), attn_ws, 1,
-        txt_len, txt_len, cfg_.num_heads, cfg_.num_heads, gpu::GateMode::NONE,
-        /*causal=*/false, /*prequantized_kv=*/false, stream);
+    gpu::flash_attention_d128_qkv(
+        qkv.data(), tb.q_norm.data(), tb.k_norm.data(), txt_cos, txt_sin,
+        cfg_.norm_eps, gpu::RopeLayout::SPLIT_HALF, a_out.data(),
+        attn_scratch.data(), nullptr, 0, txt_len, cfg_.num_heads, stream);
     gpu::bf16_linear(blas, stream, a_out.data(), tb.proj_w.data(),
                      tb.proj_b.data(), h.data(), txt_len, D, D);
     gpu::residual_add(stream, cond.txt_emb.data(), h.data(),
@@ -752,11 +712,8 @@ MossRefKV MossImageDiT::preprocess_refs(
   out.ref_tokens = ref_tokens;
   out.num_layers = cfg_.num_layers;
   out.dim = D;
-  const std::size_t kv_total =
-      static_cast<std::size_t>(cfg_.num_layers) *
-      static_cast<std::size_t>(ref_tokens) * static_cast<std::size_t>(D);
-  out.k = gpu::DeviceBuffer<__nv_bfloat16>(dev_, kv_total);
-  out.v = gpu::DeviceBuffer<__nv_bfloat16>(dev_, kv_total);
+  out.cache = gpu::allocate_attention_kv_cache(dev_, cfg_.num_layers,
+                                               ref_tokens, cfg_.num_heads);
 
   // Local self-contained workspace sized strictly to ref_tokens (freed on return).
   auto ws = allocate_workspace_tokens(ref_tokens, max_single_ref, 0);
@@ -805,10 +762,6 @@ MossRefKV MossImageDiT::preprocess_refs(
   const __nv_bfloat16 *scale2 = ws.mod6.data() + 4 * D;
   const __nv_bfloat16 *gate2 = ws.mod6.data() + 5 * D;
 
-  const std::size_t layer_kv_bytes =
-      static_cast<std::size_t>(ref_tokens) * D * sizeof(__nv_bfloat16);
-  const gpu::AttentionWorkspace attn_ws = ws.attn_ws();
-
   // 3. Run all 42 layers on reference tokens, caching post-norm+RoPE K and V per layer.
   for (int i = 0; i < cfg_.num_layers; ++i) {
     const auto &blk = layers_[static_cast<std::size_t>(i)];
@@ -820,26 +773,13 @@ MossRefKV MossImageDiT::preprocess_refs(
     gpu::int8_gemm(stream, ws.act_i8.data(), ws.act_scales.data(),
                         blk.qkv.weight.data(), blk.qkv.scale.data(), nullptr,
                         nullptr, nullptr, ws.qkv_buf, ref_tokens, 3 * D, D);
-    gpu::split_qkv_rmsnorm_rope_128(
-        stream, ws.qkv_buf, blk.q_norm.data(), blk.k_norm.data(),
-        rope_cos.data(), rope_sin.data(), ws.q_buf, ws.k_buf, ws.v_buf,
-        ref_tokens, cfg_.num_heads, cfg_.norm_eps);
-
-    gpu::check_cuda(cudaMemcpyAsync(out.k_layer_mut(i), ws.k_buf,
-                                    layer_kv_bytes, cudaMemcpyDeviceToDevice,
-                                    stream),
-                    "Store MOSS ref_kv K");
-    gpu::check_cuda(cudaMemcpyAsync(out.v_layer_mut(i), ws.v_buf,
-                                    layer_kv_bytes, cudaMemcpyDeviceToDevice,
-                                    stream),
-                    "Store MOSS ref_kv V");
+    gpu::cache_qkv_attention_layer_d128(
+        ws.qkv_buf, blk.q_norm.data(), blk.k_norm.data(), rope_cos.data(),
+        rope_sin.data(), cfg_.norm_eps, gpu::RopeLayout::SPLIT_HALF, out.cache,
+        i, (i + 1 < cfg_.num_layers) ? ws.attn_out.data() : nullptr,
+        ws.attn_scratch, ref_tokens, cfg_.num_heads, stream);
 
     if (i + 1 < cfg_.num_layers) {
-      gpu::flash_attention_d128(
-          ws.q_buf, ws.k_buf, ws.v_buf, nullptr, ws.attn_out.data(), attn_ws, 1,
-          ref_tokens, ref_tokens, cfg_.num_heads, cfg_.num_heads,
-          gpu::GateMode::NONE, /*causal=*/false, /*prequantized_kv=*/false,
-          stream);
       gpu::convrot256_quant_rows(stream, ws.attn_out.data(),
                                     ws.act_i8.data(), ws.act_scales.data(),
                                     ref_tokens, D, padded_tokens);
@@ -893,7 +833,8 @@ void MossImageDiT::forward_step_ptr(cublasHandle_t blas, cudaStream_t stream,
     throw std::invalid_argument("MossDiTWorkspace too small for sequence");
   }
   if (ref_tokens > 0 &&
-      (ref_kv->num_layers != cfg_.num_layers || ref_kv->dim != D)) {
+      (ref_kv->num_layers != cfg_.num_layers || ref_kv->dim != D ||
+       ref_kv->cache.empty())) {
     throw std::invalid_argument("MossRefKV shape mismatch with MossImageDiT");
   }
 
@@ -935,9 +876,8 @@ void MossImageDiT::forward_step_ptr(cublasHandle_t blas, cudaStream_t stream,
       "Concat text embeddings into MOSS joint sequence");
 
   // 3. 42 single-stream DiT blocks (INT8 ConvRot256 + FlashAttention/SageAttention D=128).
-  const std::size_t ref_kv_bytes =
-      static_cast<std::size_t>(ref_tokens) * D * sizeof(__nv_bfloat16);
-  const gpu::AttentionWorkspace attn_ws = ws.attn_ws();
+  const gpu::AttentionKVCache *ref_cache =
+      (ref_tokens > 0) ? &ref_kv->cache : nullptr;
   for (int i = 0; i < cfg_.num_layers; ++i) {
     if (i == skip_layer) {
       continue;
@@ -952,27 +892,11 @@ void MossImageDiT::forward_step_ptr(cublasHandle_t blas, cudaStream_t stream,
     gpu::int8_gemm(stream, ws.act_i8.data(), ws.act_scales.data(),
                         blk.qkv.weight.data(), blk.qkv.scale.data(), nullptr,
                         nullptr, nullptr, ws.qkv_buf, total_tokens, 3 * D, D);
-    gpu::split_qkv_rmsnorm_rope_128(
-        stream, ws.qkv_buf, blk.q_norm.data(), blk.k_norm.data(),
-        cond.rope_cos.data(), cond.rope_sin.data(), ws.q_buf, ws.k_buf,
-        ws.v_buf, total_tokens, cfg_.num_heads, cfg_.norm_eps);
-    if (ref_tokens > 0) {
-      gpu::check_cuda(
-          cudaMemcpyAsync(ws.k_buf + static_cast<std::size_t>(total_tokens) * D,
-                          ref_kv->k_layer(i), ref_kv_bytes,
-                          cudaMemcpyDeviceToDevice, stream),
-          "Append MOSS ref_kv K");
-      gpu::check_cuda(
-          cudaMemcpyAsync(ws.v_buf + static_cast<std::size_t>(total_tokens) * D,
-                          ref_kv->v_layer(i), ref_kv_bytes,
-                          cudaMemcpyDeviceToDevice, stream),
-          "Append MOSS ref_kv V");
-    }
-    gpu::flash_attention_d128(
-        ws.q_buf, ws.k_buf, ws.v_buf, nullptr, ws.attn_out.data(), attn_ws, 1,
-        total_tokens, kv_tokens, cfg_.num_heads, cfg_.num_heads,
-        gpu::GateMode::NONE, /*causal=*/false, /*prequantized_kv=*/false,
-        stream);
+    gpu::flash_attention_d128_qkv(
+        ws.qkv_buf, blk.q_norm.data(), blk.k_norm.data(), cond.rope_cos.data(),
+        cond.rope_sin.data(), cfg_.norm_eps, gpu::RopeLayout::SPLIT_HALF,
+        ws.attn_out.data(), ws.attn_scratch, ref_cache, i, total_tokens,
+        cfg_.num_heads, stream);
     gpu::convrot256_quant_rows(stream, ws.attn_out.data(), ws.act_i8.data(),
                                   ws.act_scales.data(), total_tokens, D,
                                   padded_tokens);
