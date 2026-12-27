@@ -55,6 +55,8 @@ Optional build-time environment variables:
 - `MDIT_QWEN_TOKENIZER_DIR` — Local directory with Qwen3-VL `vocab.json`, `merges.txt`, `tokenizer_config.json` for offline builds
 - `MDIT_QWEN35_TOKENIZER_DIR` — Local directory with Qwen3.5 `vocab.json`, `merges.txt`, `tokenizer_config.json` for offline builds
 - `MDIT_CUDA_ARCHS` — Override `CMAKE_CUDA_ARCHITECTURES` (e.g. `86-real;89-real;120a-real`)
+- `MDIT_WEB_NODE_MODULES_DIR` — External local directory for Web UI `node_modules` / shadow build workspace (avoids putting `node_modules` on slow remote mounts such as Colab Google Drive; accepts either `<dir>` or `<dir>/node_modules`)
+- `MDIT_SKIP_WEB_BUILD` — Set to `1` to skip automatic `tsc -b && vite build` when `web/dist` is pre-built externally (used by CI)
 
 ## Usage
 

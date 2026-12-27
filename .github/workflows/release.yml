@@ -143,10 +143,14 @@ jobs:
           echo "${CUDA_DIR}/bin" >> "$GITHUB_PATH"
 
       - name: Build release binary (all recipes, all supported GPU archs)
+        env:
+          MDIT_SKIP_WEB_BUILD: "1"
         run: cargo build --release
 
       - name: Run Rust unit tests (Linux)
         if: runner.os == 'Linux'
+        env:
+          MDIT_SKIP_WEB_BUILD: "1"
         shell: bash
         run: |
           export LD_LIBRARY_PATH="${CUDA_PATH}/lib64:${CUDA_PATH}/lib64/stubs:${LD_LIBRARY_PATH:-}"
@@ -154,6 +158,8 @@ jobs:
 
       - name: Run Rust unit tests (Windows)
         if: runner.os == 'Windows'
+        env:
+          MDIT_SKIP_WEB_BUILD: "1"
         shell: pwsh
         run: |
           $env:PATH = "$env:CUDA_PATH\bin\x64;$env:CUDA_PATH\bin;$env:PATH"

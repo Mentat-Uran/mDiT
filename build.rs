@@ -5,6 +5,7 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::SystemTime;
 
 fn find_cuda_root() -> PathBuf {
     for var in ["CUDA_PATH", "CUDA_HOME", "CUDA_ROOT"] {
@@ -172,31 +173,223 @@ fn fetch_and_compress_tokenizer(
     }
 }
 
-fn ensure_web_dist(manifest_dir: &Path) {
-    let web_dir = manifest_dir.join("web");
-    let dist_index = web_dir.join("dist").join("index.html");
-    if dist_index.is_file() {
-        return;
+fn newest_mtime(path: &Path) -> Option<SystemTime> {
+    let meta = fs::metadata(path).ok()?;
+    let mut newest = meta.modified().ok();
+    if meta.is_dir() {
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.flatten() {
+                if let Some(t) = newest_mtime(&entry.path()) {
+                    newest = Some(match newest {
+                        Some(cur) => cur.max(t),
+                        None => t,
+                    });
+                }
+            }
+        }
     }
+    newest
+}
+
+fn run_npm(web_dir: &Path, args: &[&str]) {
     let npm_bin = if cfg!(target_os = "windows") {
         "npm.cmd"
     } else {
         "npm"
     };
-    if !web_dir.join("node_modules").is_dir() {
-        let status = Command::new(npm_bin)
-            .arg("install")
-            .current_dir(&web_dir)
-            .status()
-            .expect("Failed to run npm install for web UI");
-        assert!(status.success(), "npm install in web/ failed");
+    let output = Command::new(npm_bin)
+        .args(args)
+        .current_dir(web_dir)
+        .output()
+        .unwrap_or_else(|e| panic!("Failed to execute {npm_bin} {:?} in web/: {e}", args));
+    if !output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        panic!(
+            "{npm_bin} {:?} in web/ failed (exit {:?}):\n{stdout}\n{stderr}",
+            args,
+            output.status.code()
+        );
     }
-    let status = Command::new(npm_bin)
-        .args(["run", "build"])
-        .current_dir(&web_dir)
-        .status()
-        .expect("Failed to run npm run build for web UI");
-    assert!(status.success(), "npm run build in web/ failed");
+}
+
+fn copy_if_changed(src: &Path, dst: &Path) {
+    let src_bytes = fs::read(src).unwrap_or_else(|e| panic!("read {}: {e}", src.display()));
+    if let Ok(dst_bytes) = fs::read(dst) {
+        if dst_bytes == src_bytes {
+            return;
+        }
+    }
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)
+            .unwrap_or_else(|e| panic!("create dir {}: {e}", parent.display()));
+    }
+    fs::write(dst, &src_bytes).unwrap_or_else(|e| panic!("write {}: {e}", dst.display()));
+}
+
+fn sync_dir_clean(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).unwrap_or_else(|e| panic!("create dir {}: {e}", dst.display()));
+    let mut keep = std::collections::HashSet::new();
+    for entry in fs::read_dir(src)
+        .unwrap_or_else(|e| panic!("read dir {}: {e}", src.display()))
+        .flatten()
+    {
+        let name = entry.file_name();
+        let src_p = entry.path();
+        let dst_p = dst.join(&name);
+        keep.insert(name);
+        if src_p.is_dir() {
+            if dst_p.is_file() {
+                let _ = fs::remove_file(&dst_p);
+            }
+            sync_dir_clean(&src_p, &dst_p);
+        } else if src_p.is_file() {
+            if dst_p.is_dir() {
+                let _ = fs::remove_dir_all(&dst_p);
+            }
+            copy_if_changed(&src_p, &dst_p);
+        }
+    }
+    if let Ok(entries) = fs::read_dir(dst) {
+        for entry in entries.flatten() {
+            if !keep.contains(&entry.file_name()) {
+                let p = entry.path();
+                if p.is_dir() {
+                    let _ = fs::remove_dir_all(&p);
+                } else {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+        }
+    }
+}
+
+fn resolve_web_work_dir(web_dir: &Path) -> (PathBuf, bool) {
+    let custom = match env::var("MDIT_WEB_NODE_MODULES_DIR") {
+        Ok(v) if !v.trim().is_empty() => PathBuf::from(v.trim()),
+        _ => return (web_dir.to_path_buf(), false),
+    };
+    let work_dir = if custom.file_name().and_then(|s| s.to_str()) == Some("node_modules") {
+        custom
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or(custom)
+    } else {
+        custom
+    };
+    fs::create_dir_all(&work_dir)
+        .unwrap_or_else(|e| panic!("create MDIT_WEB_NODE_MODULES_DIR {}: {e}", work_dir.display()));
+    let same_dir = match (fs::canonicalize(&work_dir), fs::canonicalize(web_dir)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    };
+    if same_dir {
+        (web_dir.to_path_buf(), false)
+    } else {
+        (work_dir, true)
+    }
+}
+
+fn ensure_web_dist(manifest_dir: &Path) {
+    let web_dir = manifest_dir.join("web");
+    let web_src_dir = web_dir.join("src");
+    let web_dist_dir = web_dir.join("dist");
+    let web_config_files = [
+        web_dir.join("index.html"),
+        web_dir.join("package.json"),
+        web_dir.join("package-lock.json"),
+        web_dir.join("tsconfig.json"),
+        web_dir.join("vite.config.ts"),
+    ];
+
+    // Always track web sources & configs so `cargo run` / `cargo build`
+    // re-runs this script whenever frontend files change.
+    emit_rerun_tree(&web_src_dir);
+    for cfg in &web_config_files {
+        if cfg.exists() {
+            println!("cargo:rerun-if-changed={}", cfg.display());
+        }
+    }
+    println!("cargo:rerun-if-env-changed=MDIT_SKIP_WEB_BUILD");
+    println!("cargo:rerun-if-env-changed=MDIT_WEB_NODE_MODULES_DIR");
+
+    let dist_index = web_dist_dir.join("index.html");
+    let skip_web = env::var("MDIT_SKIP_WEB_BUILD")
+        .map(|v| !v.is_empty() && v != "0")
+        .unwrap_or(false);
+    if skip_web && dist_index.is_file() {
+        emit_rerun_tree(&web_dist_dir);
+        return;
+    }
+
+    let dist_mtime = fs::metadata(&dist_index)
+        .ok()
+        .and_then(|m| m.modified().ok());
+    let mut src_newest = newest_mtime(&web_src_dir);
+    for cfg in &web_config_files {
+        if let Some(t) = newest_mtime(cfg) {
+            src_newest = Some(match src_newest {
+                Some(cur) => cur.max(t),
+                None => t,
+            });
+        }
+    }
+
+    let needs_build = match (dist_mtime, src_newest) {
+        (None, _) => true,
+        (Some(d), Some(s)) => s > d,
+        (Some(_), None) => false,
+    };
+    if !needs_build {
+        return;
+    }
+
+    let (work_dir, use_shadow) = resolve_web_work_dir(&web_dir);
+    if use_shadow {
+        sync_dir_clean(&web_src_dir, &work_dir.join("src"));
+        for cfg in &web_config_files {
+            if cfg.is_file() {
+                if let Some(name) = cfg.file_name() {
+                    copy_if_changed(cfg, &work_dir.join(name));
+                }
+            }
+        }
+    }
+
+    let node_modules = work_dir.join("node_modules");
+    let lockfile = work_dir.join("package-lock.json");
+    let installed_lock = node_modules.join(".package-lock.json");
+    let needs_install = !node_modules.is_dir()
+        || match (
+            fs::metadata(&lockfile).ok().and_then(|m| m.modified().ok()),
+            fs::metadata(&installed_lock)
+                .ok()
+                .and_then(|m| m.modified().ok()),
+        ) {
+            (Some(l), Some(i)) => l > i,
+            (Some(_), None) => true,
+            _ => false,
+        };
+    if needs_install {
+        if lockfile.is_file() {
+            run_npm(&work_dir, &["ci"]);
+        } else {
+            run_npm(&work_dir, &["install"]);
+        }
+    }
+
+    // Runs `tsc -b && vite build` (typecheck + production bundle).
+    run_npm(&work_dir, &["run", "build"]);
+
+    if use_shadow {
+        sync_dir_clean(&work_dir.join("dist"), &web_dist_dir);
+        // Refresh index.html mtime even if bundle contents were byte-identical
+        // so subsequent builds see web/dist/index.html >= web/src/* mtime.
+        if let Ok(bytes) = fs::read(&dist_index) {
+            let _ = fs::write(&dist_index, bytes);
+        }
+    }
 }
 
 fn main() {
@@ -206,11 +399,9 @@ fn main() {
     let is_msvc = target.contains("msvc");
 
     let csrc_dir = manifest_dir.join("csrc");
-    let web_dist_dir = manifest_dir.join("web").join("dist");
 
     ensure_web_dist(&manifest_dir);
     emit_rerun_tree(&csrc_dir);
-    emit_rerun_tree(&web_dist_dir);
     println!("cargo:rerun-if-env-changed=MDIT_CUDA_ARCHS");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
     println!("cargo:rerun-if-env-changed=HF_ENDPOINT");
