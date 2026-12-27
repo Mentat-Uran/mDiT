@@ -91,7 +91,12 @@ function BatchRail({
   onNext,
 }: BatchRailProps) {
   const { messages } = useI18n();
+  const scrollRef = useRef<HTMLDivElement | null>(null);
   const activeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const [fadeEdges, setFadeEdges] = useState<{ top: boolean; bottom: boolean }>({
+    top: false,
+    bottom: false,
+  });
   const currentIdx = Math.max(
     0,
     group.items.findIndex((it) => it.filename === selectedFilename),
@@ -99,9 +104,45 @@ function BatchRail({
   const hasPrev = currentIdx > 0;
   const hasNext = currentIdx < group.items.length - 1;
 
+  const syncFadeEdges = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const top = el.scrollTop > 2;
+    const bottom = el.scrollTop + el.clientHeight < el.scrollHeight - 2;
+    setFadeEdges((prev) =>
+      prev.top === top && prev.bottom === bottom ? prev : { top, bottom },
+    );
+  }, []);
+
   useEffect(() => {
     activeBtnRef.current?.scrollIntoView?.({ block: "nearest" });
-  }, [selectedFilename]);
+    syncFadeEdges();
+  }, [selectedFilename, group.items.length, syncFadeEdges]);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    syncFadeEdges();
+    el.addEventListener("scroll", syncFadeEdges, { passive: true });
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(syncFadeEdges);
+      ro.observe(el);
+    }
+    return () => {
+      el.removeEventListener("scroll", syncFadeEdges);
+      ro?.disconnect();
+    };
+  }, [syncFadeEdges]);
+
+  const fadeClass =
+    fadeEdges.top && fadeEdges.bottom
+      ? styles.batchRailFadeBoth
+      : fadeEdges.top
+        ? styles.batchRailFadeTop
+        : fadeEdges.bottom
+          ? styles.batchRailFadeBottom
+          : "";
 
   return (
     <aside
@@ -124,46 +165,47 @@ function BatchRail({
         <IconChevronUp size={14} />
       </Button>
 
-      <ScrollArea
-        orientation="vertical"
-        className={styles.batchRailScroll}
-        contentClassName={styles.batchRailList}
+      <div
+        ref={scrollRef}
+        className={`${styles.batchRailScroll} ${fadeClass}`}
       >
-        {group.items.map((item, idx) => {
-          const active = item.filename === selectedFilename;
-          const thumbSrc = resolveApiUrl(baseUrl, item.thumb_url ?? item.url);
-          return (
-            <Tooltip
-              key={item.filename}
-              content={`#${idx + 1} · ${item.filename}${
-                item.meta?.params?.seed !== undefined
-                  ? ` · seed ${String(item.meta.params.seed)}`
-                  : ""
-              }`}
-            >
-              <button
-                ref={active ? activeBtnRef : undefined}
-                type="button"
-                draggable={false}
-                className={`${styles.batchItem} ${active ? styles.batchItemActive : ""}`}
-                onClick={() => onSelect(item)}
-                onDragStart={(e) => e.preventDefault()}
-                aria-current={active ? "true" : undefined}
+        <div className={styles.batchRailList}>
+          {group.items.map((item, idx) => {
+            const active = item.filename === selectedFilename;
+            const thumbSrc = resolveApiUrl(baseUrl, item.thumb_url ?? item.url);
+            return (
+              <Tooltip
+                key={item.filename}
+                content={`#${idx + 1} · ${item.filename}${
+                  item.meta?.params?.seed !== undefined
+                    ? ` · seed ${String(item.meta.params.seed)}`
+                    : ""
+                }`}
               >
-                <img
-                  src={thumbSrc}
-                  alt={item.filename}
-                  width={64}
-                  height={64}
+                <button
+                  ref={active ? activeBtnRef : undefined}
+                  type="button"
                   draggable={false}
-                  decoding="async"
-                />
-                <span className={styles.batchItemIdx}>{idx + 1}</span>
-              </button>
-            </Tooltip>
-          );
-        })}
-      </ScrollArea>
+                  className={`${styles.batchItem} ${active ? styles.batchItemActive : ""}`}
+                  onClick={() => onSelect(item)}
+                  onDragStart={(e) => e.preventDefault()}
+                  aria-current={active ? "true" : undefined}
+                >
+                  <img
+                    src={thumbSrc}
+                    alt={item.filename}
+                    width={64}
+                    height={64}
+                    draggable={false}
+                    decoding="async"
+                  />
+                  <span className={styles.batchItemIdx}>{idx + 1}</span>
+                </button>
+              </Tooltip>
+            );
+          })}
+        </div>
+      </div>
 
       <Button
         variant="ghost"

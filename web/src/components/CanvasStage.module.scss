@@ -312,7 +312,47 @@
   min-height: 0;
   max-height: 100%;
   width: 100%;
+  overflow-y: auto;
+  overflow-x: hidden;
   pointer-events: auto;
+  @include hide-native-scrollbar;
+}
+
+.batchRailFadeTop {
+  mask-image: linear-gradient(to bottom, transparent 0%, #000 22px, #000 100%);
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 22px, #000 100%);
+}
+
+.batchRailFadeBottom {
+  mask-image: linear-gradient(
+    to bottom,
+    #000 0%,
+    #000 calc(100% - 22px),
+    transparent 100%
+  );
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    #000 0%,
+    #000 calc(100% - 22px),
+    transparent 100%
+  );
+}
+
+.batchRailFadeBoth {
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0%,
+    #000 22px,
+    #000 calc(100% - 22px),
+    transparent 100%
+  );
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0%,
+    #000 22px,
+    #000 calc(100% - 22px),
+    transparent 100%
+  );
 }
 
 .batchRailList {
@@ -320,7 +360,7 @@
   flex-direction: column;
   align-items: center;
   gap: 8px;
-  padding: 2px;
+  padding: 4px 2px;
 }
 
 .batchItem {
