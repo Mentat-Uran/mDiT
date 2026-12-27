@@ -994,6 +994,12 @@ void Krea2DiT::run_forward_core(cublasHandle_t blas, cudaStream_t stream,
             cond.rope_sin.data(), cfg_.rms_norm_eps, ws.gate_buf,
             ws.out_buf.data(), attn_ws, 1, total_tokens, total_tokens,
             cfg_.heads, cfg_.kvheads, gpu::GateMode::PER_ELEMENT, stream);
+      } else if (arch_ == gpu::GpuArch::SM120) {
+        gpu::flash_attention_d128_rope_sm120(
+            ws.q_buf, blk.qnorm.data(), cond.rope_cos.data(),
+            cond.rope_sin.data(), cfg_.rms_norm_eps, ws.gate_buf,
+            ws.out_buf.data(), attn_ws, 1, total_tokens, total_tokens,
+            cfg_.heads, cfg_.kvheads, gpu::GateMode::PER_ELEMENT, stream);
       } else {
         gpu::per_head_rmsnorm_rope_inplace(
             stream, ws.q_buf, blk.qnorm.data(), cond.rope_cos.data(),
@@ -1113,10 +1119,21 @@ void Krea2DiT::run_forward_core(cublasHandle_t blas, cudaStream_t stream,
               blk.postnorm.data(), c_postscale, c_postshift,
               ws.act_hidden_nv4.view(), chunk, H, cfg_.rms_norm_eps, c_split,
               c_pregate_b, c_postscale_b, c_postshift_b);
-          linear_w4a4(ws.act_hidden_nv4.view(), blk.w_gate_mlp, ws.mlp_buf_gate,
-                      chunk, H, MLP);
-          linear_w4a4(ws.act_hidden_nv4.view(), blk.w_up_mlp, ws.mlp_buf_up,
-                      chunk, H, MLP);
+          if (w4a8_fmt == gpu::ActFormat::FP8) {
+            gpu::dispatch_gpu_arch(arch_, [&]<gpu::GpuArch ARCH>() {
+              fused_mlp =
+                  gpu::Nvfp4ArchOps<ARCH>::linear_prequantized_swiglu_split(
+                      stream, gpu::Nvfp4ActMode::W4A4, ws.act_hidden_nv4.view(),
+                      blk.w_gate_mlp, blk.w_up_mlp, ws.mlp_buf_gate,
+                      ws.act_mlp_fp8.view().row_scales, chunk, H, MLP);
+            });
+          }
+          if (!fused_mlp) {
+            linear_w4a4(ws.act_hidden_nv4.view(), blk.w_gate_mlp,
+                        ws.mlp_buf_gate, chunk, H, MLP);
+            linear_w4a4(ws.act_hidden_nv4.view(), blk.w_up_mlp, ws.mlp_buf_up,
+                        chunk, H, MLP);
+          }
         }
       } else {
         gpu::fused_residual_rmsnorm_adaln_quant(

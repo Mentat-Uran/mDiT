@@ -359,6 +359,11 @@ void Flux3DiT::run_block(
             ws.q_buf, blk.q_norm.data(), rope_cos, rope_sin, cfg_.norm_eps,
             nullptr, ws.attn_out_bf16.data(), attn_ws, 1, rows, rows,
             cfg_.num_heads, cfg_.num_heads, gpu::GateMode::NONE, stream);
+      } else if (arch_ == gpu::GpuArch::SM120) {
+        gpu::flash_attention_d128_rope_sm120(
+            ws.q_buf, blk.q_norm.data(), rope_cos, rope_sin, cfg_.norm_eps,
+            nullptr, ws.attn_out_bf16.data(), attn_ws, 1, rows, rows,
+            cfg_.num_heads, cfg_.num_heads, gpu::GateMode::NONE, stream);
       } else {
         gpu::per_head_rmsnorm_rope_inplace(
             stream, ws.q_buf, blk.q_norm.data(), rope_cos, rope_sin, rows,

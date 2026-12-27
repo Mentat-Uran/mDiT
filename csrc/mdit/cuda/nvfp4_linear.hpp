@@ -174,6 +174,21 @@ bool Nvfp4ArchOps<GpuArch::SM89>::linear_prequantized_swiglu_split(
     int in_features, int mlp_dim);
 #endif
 
+#if defined(MDIT_HAS_SM120) && MDIT_HAS_SM120
+template <>
+bool Nvfp4ArchOps<GpuArch::SM120>::linear_prequantized_swiglu(
+    cudaStream_t stream, Nvfp4ActMode mode, QuantizedActView x_act,
+    const Nvfp4PreparedWeight &weights, __nv_bfloat16 *mlp_act_bf16,
+    float *out_row_scales, int rows, int in_features, int mlp_dim);
+
+template <>
+bool Nvfp4ArchOps<GpuArch::SM120>::linear_prequantized_swiglu_split(
+    cudaStream_t stream, Nvfp4ActMode mode, QuantizedActView x_act,
+    const Nvfp4PreparedWeight &w_gate, const Nvfp4PreparedWeight &w_up,
+    __nv_bfloat16 *mlp_act_bf16, float *out_row_scales, int rows,
+    int in_features, int mlp_dim);
+#endif
+
 // Runtime-dispatched wrappers (used outside hot block loops).
 ActFormat nvfp4_act_format(GpuArch arch, Nvfp4ActMode mode);
 
