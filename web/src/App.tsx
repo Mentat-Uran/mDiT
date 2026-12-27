@@ -12,6 +12,7 @@ import { useStudioBackend } from "./hooks/useStudioBackend";
 import { useToasts } from "./hooks/useToasts";
 import { useI18n } from "./i18n";
 import { copyImageToClipboard, saveImageAs } from "./imageActions";
+import { buildReusePlan } from "./outputMeta";
 import {
   isExternalFileDrag,
   isInPageDrag,
@@ -258,22 +259,31 @@ export function App() {
   };
 
   const handleReuseParams = (item: OutputItem) => {
-    const m = item.meta;
-    if (!m?.params) return;
-    const targetId = m.recipe || studio.selectedRecipeId;
-    const match = studio.serverInfo?.available_recipes.find((r) => r.id === targetId);
-    if (match) {
-      studio.setSelectedRecipeId(match.id);
-      studio.setParamsByRecipe((prev) => ({
-        ...prev,
-        [match.id]: {
-          ...structuredClone(match.default_params || {}),
-          ...structuredClone(m.params || {}),
-        },
-      }));
-      setComposerOpen(true);
-      pushToast("info", fmt(messages.toasts.reusedParams, { filename: item.filename }));
+    const plan = buildReusePlan(
+      item.meta,
+      studio.serverInfo?.available_recipes ?? [],
+      studio.selectedRecipeId,
+      studio.serverInfo?.recipe ?? null,
+      studio.loadDraftByRecipe,
+    );
+    if (!plan) return;
+
+    studio.setSelectedRecipeId(plan.recipe.id);
+    studio.setParamsByRecipe((prev) => ({
+      ...prev,
+      [plan.recipe.id]: plan.params,
+    }));
+    studio.setLoadDraftByRecipe((prev) => ({
+      ...prev,
+      [plan.recipe.id]: plan.loadDraft,
+    }));
+    setComposerOpen(true);
+    if (lightboxOpen) setLightboxOpen(false);
+    if (plan.needsRecipeLoad) {
+      jsonIO.clearImportFeedback();
+      openRecipeConfig();
     }
+    pushToast("info", fmt(messages.toasts.reusedParams, { filename: item.filename }));
   };
 
   const handleCopyText = (label: string, text: string) => {

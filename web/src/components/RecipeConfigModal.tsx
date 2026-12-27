@@ -72,10 +72,10 @@ export function RecipeConfigModal({
   const detailViewportRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (activeRecipeId && recipes.some((r) => r.id === activeRecipeId)) {
+    if (open && activeRecipeId && recipes.some((r) => r.id === activeRecipeId)) {
       setBrowsingId(activeRecipeId);
     }
-  }, [activeRecipeId, recipes]);
+  }, [open, activeRecipeId, recipes]);
 
   useEffect(() => {
     if (detailViewportRef.current) detailViewportRef.current.scrollTop = 0;

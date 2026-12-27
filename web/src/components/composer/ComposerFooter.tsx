@@ -129,11 +129,6 @@ export function ComposerFooter({
               />
             </div>
           </div>
-          {totalImages > 1 && (
-            <div className={styles.batchHint}>
-              {fmt(messages.composer.batchSummary, { total: totalImages })}
-            </div>
-          )}
         </div>
       )}
 

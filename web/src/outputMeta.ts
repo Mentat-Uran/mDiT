@@ -1,4 +1,4 @@
-import type { OutputMeta } from "./client";
+import type { LoadRecipePayload, OutputMeta, RecipeEntry } from "./client";
 
 export function shortPathName(p: string): string {
   const parts = p.replace(/\\/g, "/").split("/");
@@ -43,4 +43,54 @@ export function buildExportableRequestJson(meta: OutputMeta | null | undefined):
     null,
     2,
   );
+}
+
+export interface ReusePlan {
+  recipe: RecipeEntry;
+  params: Record<string, unknown>;
+  loadDraft: LoadRecipePayload;
+  needsRecipeLoad: boolean;
+}
+
+export function buildReusePlan(
+  meta: OutputMeta | null | undefined,
+  recipes: RecipeEntry[],
+  selectedRecipeId: string,
+  loadedRecipeId: string | null,
+  currentLoadDrafts: Record<string, LoadRecipePayload>,
+): ReusePlan | null {
+  if (!meta?.params) return null;
+  const targetId = meta.recipe || selectedRecipeId;
+  const match = recipes.find((r) => r.id === targetId);
+  if (!match) return null;
+
+  const params: Record<string, unknown> = {
+    ...structuredClone(match.default_params || {}),
+    ...structuredClone(meta.params || {}),
+  };
+
+  const baseDraft = currentLoadDrafts[match.id] ?? match.default_load;
+  const residency =
+    meta.residency && match.residency_options.includes(meta.residency)
+      ? meta.residency
+      : baseDraft.residency;
+  const models: Record<string, unknown> = {
+    ...structuredClone(baseDraft.models || {}),
+  };
+  if (meta.models && typeof meta.models === "object") {
+    for (const [k, v] of Object.entries(meta.models)) {
+      if (v !== undefined && v !== null) {
+        models[k] = structuredClone(v);
+      }
+    }
+  }
+
+  const loadDraft: LoadRecipePayload = {
+    recipe: match.id,
+    residency,
+    models,
+  };
+
+  const needsRecipeLoad = !loadedRecipeId || loadedRecipeId !== match.id;
+  return { recipe: match, params, loadDraft, needsRecipeLoad };
 }

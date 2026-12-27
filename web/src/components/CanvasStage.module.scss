@@ -10,13 +10,6 @@
   contain: layout style;
 }
 
-.stageBody {
-  flex: 1;
-  min-width: 0;
-  min-height: 0;
-  display: flex;
-}
-
 .viewport {
   position: relative;
   flex: 1;
@@ -178,45 +171,34 @@
 }
 
 .batchRail {
-  width: 88px;
-  flex-shrink: 0;
-  border-left: 1px solid $border-hairline;
-  background: $bg-surface;
+  position: absolute;
+  top: 58px;
+  bottom: 18px;
+  right: 16px;
+  z-index: $z-floating;
+  width: 68px;
   display: flex;
   flex-direction: column;
   align-items: center;
-  padding: 10px 8px;
-  gap: 6px;
-  min-height: 0;
-  contain: layout style;
-}
-
-.batchRailHeader {
-  width: 100%;
-  display: flex;
-  align-items: center;
   justify-content: center;
-}
-
-.batchRailTitle {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-family: $font-mono;
-  font-size: $text-xs;
-  font-weight: 600;
-  color: $text-secondary;
+  gap: 6px;
+  pointer-events: none;
 }
 
 .batchNavBtn {
-  width: 64px;
+  width: 28px;
+  height: 24px;
   flex-shrink: 0;
+  pointer-events: auto;
+  filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.35));
 }
 
 .batchRailScroll {
-  flex: 1;
+  flex: 0 1 auto;
   min-height: 0;
+  max-height: 100%;
   width: 100%;
+  pointer-events: auto;
 }
 
 .batchRailList {
@@ -224,20 +206,22 @@
   flex-direction: column;
   align-items: center;
   gap: 8px;
-  padding: 2px 0;
+  padding: 2px;
 }
 
 .batchItem {
   position: relative;
-  width: 64px;
-  height: 64px;
+  width: 56px;
+  height: 56px;
   padding: 0;
   border-radius: $radius-sm;
-  border: 1.5px solid transparent;
+  border: 1.5px solid rgba(255, 255, 255, 0.14);
   background: $bg-input;
+  box-shadow: $shadow-sm;
   overflow: hidden;
   cursor: pointer;
   flex-shrink: 0;
+  pointer-events: auto;
   contain: layout style paint;
   transition:
     border-color $dur-fast $ease-out,
@@ -253,7 +237,7 @@
 
   &:hover {
     border-color: $border-strong;
-    transform: translateY(-1px) scale(1.02);
+    transform: translateY(-1px) scale(1.03);
   }
 
   @include motion-press(0.97);
@@ -261,7 +245,9 @@
 
 .batchItemActive {
   border-color: $accent;
-  box-shadow: 0 0 0 2px $accent-soft;
+  box-shadow:
+    0 0 0 2px $accent-soft,
+    $shadow-md;
 }
 
 .batchItemIdx {

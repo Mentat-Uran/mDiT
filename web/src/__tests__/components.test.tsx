@@ -5,6 +5,7 @@ import {
   flattenBatchNavOrder,
   groupOutputsIntoBatches,
 } from "../batchGroups";
+import { buildReusePlan } from "../outputMeta";
 import type { OutputItem, RecipeEntry, ScannedModels } from "../client";
 import { CanvasStage } from "../components/CanvasStage";
 import { ComposerPanel } from "../components/ComposerPanel";
@@ -973,8 +974,10 @@ describe("Modular Studio UI components & i18n", () => {
     );
 
     const rail = screen.getByTestId("batch-rail");
-    expect(rail).toHaveTextContent("1/3");
-    // History strip header shows 3 groups (6 total images)
+    expect(rail.querySelectorAll("img")).toHaveLength(3);
+    expect(rail).not.toHaveTextContent("1/3");
+    // Top info pill still shows batch position 1/3, and History strip header shows 3 groups (6 total images)
+    expect(screen.getByText(/1\/3/)).toBeInTheDocument();
     expect(screen.getByText("3 (6)")).toBeInTheDocument();
 
     // Click Down button -> switches to a_1.png
@@ -1091,6 +1094,57 @@ describe("Modular Studio UI components & i18n", () => {
     expect(screen.getByLabelText("Batches")).toHaveValue(2);
     expect(screen.getByLabelText("Batch size")).toHaveValue(3);
     expect(screen.getByText("Generate (6)")).toBeInTheDocument();
-    expect(screen.getByText(/6 images · random seed per image/i)).toBeInTheDocument();
+  });
+
+  it("buildReusePlan populates recipe models/residency/params and flags modal load when unloaded or mismatched", () => {
+    const OTHER_RECIPE: RecipeEntry = {
+      ...CUSTOM_RECIPE,
+      id: "other/t2i",
+      default_load: {
+        recipe: "other/t2i",
+        residency: "stage_partitioned",
+        models: { dit: "diffusion_models/default.safetensors", loras: [] },
+      },
+      default_params: { prompt: "", steps: 8, width: 1024, height: 1024 },
+    };
+    const recipes = [CUSTOM_RECIPE, OTHER_RECIPE];
+    const imageMeta = {
+      recipe: "other/t2i",
+      residency: "dit_resident",
+      models: {
+        dit: "diffusion_models/from_image.safetensors",
+        loras: [{ path: "loras/snow_lora.safetensors", strength: 0.75 }],
+      },
+      params: { prompt: "reused sunset", steps: 16, width: 1280, height: 768, seed: 777 },
+    };
+
+    const planUnloaded = buildReusePlan(imageMeta, recipes, CUSTOM_RECIPE.id, null, {});
+    expect(planUnloaded).not.toBeNull();
+    expect(planUnloaded!.needsRecipeLoad).toBe(true);
+    expect(planUnloaded!.recipe.id).toBe("other/t2i");
+    expect(planUnloaded!.loadDraft.residency).toBe("dit_resident");
+    expect(planUnloaded!.loadDraft.models).toEqual({
+      dit: "diffusion_models/from_image.safetensors",
+      loras: [{ path: "loras/snow_lora.safetensors", strength: 0.75 }],
+    });
+    expect(planUnloaded!.params).toMatchObject({
+      prompt: "reused sunset",
+      steps: 16,
+      width: 1280,
+      height: 768,
+      seed: 777,
+    });
+
+    const planMismatch = buildReusePlan(
+      imageMeta,
+      recipes,
+      CUSTOM_RECIPE.id,
+      CUSTOM_RECIPE.id,
+      {},
+    );
+    expect(planMismatch!.needsRecipeLoad).toBe(true);
+
+    const planMatched = buildReusePlan(imageMeta, recipes, "other/t2i", "other/t2i", {});
+    expect(planMatched!.needsRecipeLoad).toBe(false);
   });
 });

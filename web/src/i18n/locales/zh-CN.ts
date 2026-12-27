@@ -96,7 +96,6 @@ export const zhCN: Messages = {
     generationErrorTitle: "生成失败",
     batchCount: "Batch 总数",
     batchSize: "单次数量",
-    batchSummary: "共 {total} 张 · 每次请求随机种子",
     generateBatch: "批量生成 ({total} 张)",
     batchProgressPrefix: "第 {batch}/{batches} 批",
     batchImageProgressPrefix: "第 {img}/{size} 张",

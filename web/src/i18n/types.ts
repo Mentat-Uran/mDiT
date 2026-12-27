@@ -113,7 +113,6 @@ export interface Messages {
     generationErrorTitle: string;
     batchCount: string;
     batchSize: string;
-    batchSummary: string;
     generateBatch: string;
     batchProgressPrefix: string;
     batchImageProgressPrefix: string;

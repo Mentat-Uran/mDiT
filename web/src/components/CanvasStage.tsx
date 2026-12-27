@@ -17,7 +17,6 @@ import {
   IconCopy,
   IconDownload,
   IconImage,
-  IconLayers,
   IconMaximize,
   IconMore,
   IconReuse,
@@ -84,13 +83,6 @@ function BatchRail({
       aria-label={messages.stage.batchPreviewTitle}
       data-testid="batch-rail"
     >
-      <div className={styles.batchRailHeader}>
-        <span className={styles.batchRailTitle}>
-          <IconLayers size={12} />
-          <span>{`${currentIdx + 1}/${group.items.length}`}</span>
-        </span>
-      </div>
-
       <Button
         variant="ghost"
         size="xs"
@@ -328,117 +320,115 @@ export function CanvasStage({
 
   return (
     <section className={styles.stage}>
-      <div className={styles.stageBody}>
-        <div className={styles.viewport}>
-          {isGenerating && <div className={styles.generatingBar} aria-hidden="true" />}
+      <div className={styles.viewport}>
+        {isGenerating && <div className={styles.generatingBar} aria-hidden="true" />}
 
-          {selected && (
-            <div className={styles.floatingTop}>
-              <div className={styles.infoPill}>
-                <Tooltip content={selected.filename}>
-                  <span className={styles.filename}>{selected.filename}</span>
-                </Tooltip>
-                {metaBits.length > 0 && (
-                  <span className={styles.metaText}>{metaBits.join(" · ")}</span>
-                )}
-              </div>
+        {selected && (
+          <div className={styles.floatingTop}>
+            <div className={styles.infoPill}>
+              <Tooltip content={selected.filename}>
+                <span className={styles.filename}>{selected.filename}</span>
+              </Tooltip>
+              {metaBits.length > 0 && (
+                <span className={styles.metaText}>{metaBits.join(" · ")}</span>
+              )}
+            </div>
 
-              <div className={styles.actionPill}>
+            <div className={styles.actionPill}>
+              <Button
+                variant="ghost"
+                size="xs"
+                iconOnly
+                onClick={onZoom}
+                title={messages.stage.zoomPreview}
+                aria-label={messages.stage.zoomPreview}
+              >
+                <IconMaximize size={14} />
+              </Button>
+              <Button
+                variant="ghost"
+                size="xs"
+                iconOnly
+                onClick={() => onCopy(selected)}
+                title={messages.stage.copyImage}
+                aria-label={messages.stage.copyImage}
+              >
+                <IconCopy size={14} />
+              </Button>
+              <Button
+                variant="ghost"
+                size="xs"
+                iconOnly
+                onClick={() => onSaveAs(selected)}
+                title={messages.stage.saveAs}
+                aria-label={messages.stage.saveAs}
+              >
+                <IconDownload size={14} />
+              </Button>
+              {canReuse && (
                 <Button
                   variant="ghost"
                   size="xs"
                   iconOnly
-                  onClick={onZoom}
-                  title={messages.stage.zoomPreview}
-                  aria-label={messages.stage.zoomPreview}
+                  onClick={() => onReuseParams(selected)}
+                  title={messages.stage.reuseParams}
+                  aria-label={messages.stage.reuseParams}
                 >
-                  <IconMaximize size={14} />
+                  <IconReuse size={14} />
                 </Button>
-                <Button
-                  variant="ghost"
-                  size="xs"
-                  iconOnly
-                  onClick={() => onCopy(selected)}
-                  title={messages.stage.copyImage}
-                  aria-label={messages.stage.copyImage}
-                >
-                  <IconCopy size={14} />
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="xs"
-                  iconOnly
-                  onClick={() => onSaveAs(selected)}
-                  title={messages.stage.saveAs}
-                  aria-label={messages.stage.saveAs}
-                >
-                  <IconDownload size={14} />
-                </Button>
-                {canReuse && (
+              )}
+              <DropdownMenu
+                align="end"
+                entries={overflowEntries}
+                trigger={({ open, onClick }) => (
                   <Button
                     variant="ghost"
                     size="xs"
                     iconOnly
-                    onClick={() => onReuseParams(selected)}
-                    title={messages.stage.reuseParams}
-                    aria-label={messages.stage.reuseParams}
+                    active={open}
+                    onClick={() => {
+                      setConfirmDelete(false);
+                      setConfirmDeleteBatch(false);
+                      onClick();
+                    }}
+                    title={messages.common.moreActions}
+                    aria-label={messages.common.moreActions}
                   >
-                    <IconReuse size={14} />
+                    <IconMore size={14} />
                   </Button>
                 )}
-                <DropdownMenu
-                  align="end"
-                  entries={overflowEntries}
-                  trigger={({ open, onClick }) => (
-                    <Button
-                      variant="ghost"
-                      size="xs"
-                      iconOnly
-                      active={open}
-                      onClick={() => {
-                        setConfirmDelete(false);
-                        setConfirmDeleteBatch(false);
-                        onClick();
-                      }}
-                      title={messages.common.moreActions}
-                      aria-label={messages.common.moreActions}
-                    >
-                      <IconMore size={14} />
-                    </Button>
-                  )}
-                />
-              </div>
-            </div>
-          )}
-
-          {selected && selectedUrl ? (
-            <div className={styles.frame}>
-              <img
-                ref={imageRef}
-                key={selected.filename}
-                src={selectedUrl}
-                alt={selected.filename}
-                width={selected.width || undefined}
-                height={selected.height || undefined}
-                onClick={onZoom}
-                className={`${styles.image} ${hideImage ? styles.imageHidden : ""}`}
-                draggable={false}
               />
             </div>
-          ) : (
-            <div className={styles.emptyState}>
-              <div
-                className={`${styles.emptyIcon} ${isGenerating ? styles.generatingPulse : ""}`}
-              >
-                {isGenerating ? <IconSpark size={20} /> : <IconImage size={20} />}
-              </div>
-              <h2 className={styles.emptyTitle}>
-                {isGenerating ? messages.stage.emptyGenerating : messages.stage.emptyTitle}
-              </h2>
-              <p className={styles.emptySub}>{messages.stage.emptySubtitle}</p>
+          </div>
+        )}
+
+        {selected && selectedUrl ? (
+          <div className={styles.frame}>
+            <img
+              ref={imageRef}
+              key={selected.filename}
+              src={selectedUrl}
+              alt={selected.filename}
+              width={selected.width || undefined}
+              height={selected.height || undefined}
+              onClick={onZoom}
+              className={`${styles.image} ${hideImage ? styles.imageHidden : ""}`}
+              draggable={false}
+            />
+          </div>
+        ) : (
+          <div className={styles.emptyState}>
+            <div
+              className={`${styles.emptyIcon} ${isGenerating ? styles.generatingPulse : ""}`}
+            >
+              {isGenerating ? <IconSpark size={20} /> : <IconImage size={20} />}
             </div>
-          )}
-        </div>
+            <h2 className={styles.emptyTitle}>
+              {isGenerating ? messages.stage.emptyGenerating : messages.stage.emptyTitle}
+            </h2>
+            <p className={styles.emptySub}>{messages.stage.emptySubtitle}</p>
+          </div>
+        )}
 
         {isViewingBatch && selectedGroup && selected && (
           <BatchRail

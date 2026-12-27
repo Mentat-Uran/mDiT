@@ -96,7 +96,6 @@ export const en: Messages = {
     generationErrorTitle: "Generation failed",
     batchCount: "Batches",
     batchSize: "Batch size",
-    batchSummary: "{total} images · random seed per image",
     generateBatch: "Generate ({total})",
     batchProgressPrefix: "Batch {batch}/{batches}",
     batchImageProgressPrefix: "Img {img}/{size}",
