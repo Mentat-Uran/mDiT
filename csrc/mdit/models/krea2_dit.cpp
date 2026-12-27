@@ -20,6 +20,56 @@ load_zero_centered_rmsnorm(DeviceId dev, cudaStream_t stream,
   return buf;
 }
 
+// Normalize ComfyUI or Diffusers Krea 2 LoRA base key to canonical
+// krea2_turbo_nvfp4 base key (without ".weight").
+std::string normalize_krea2_lora_key(const std::string &raw_base) {
+  std::string k = raw_base;
+  if (k.starts_with("diffusion_model.")) {
+    k.erase(0, 16);
+  } else if (k.starts_with("transformer.")) {
+    k.erase(0, 12);
+  }
+
+  // Exact mapping matching ComfyUI comfy/utils.py:krea2_to_diffusers.
+  if (k == "img_in") return "first";
+  if (k == "time_embed.linear_1") return "tmlp.0";
+  if (k == "time_embed.linear_2") return "tmlp.2";
+  if (k == "time_mod_proj") return "tproj.1";
+  if (k == "txt_in.linear_1") return "txtmlp.1";
+  if (k == "txt_in.linear_2") return "txtmlp.3";
+  if (k == "text_fusion.projector") return "txtfusion.projector";
+  if (k == "final_layer.linear") return "last.linear";
+
+  if (k.starts_with("transformer_blocks.")) {
+    k.replace(0, 19, "blocks.");
+  } else if (k.starts_with("text_fusion.layerwise_blocks.")) {
+    k.replace(0, 29, "txtfusion.layerwise_blocks.");
+  } else if (k.starts_with("text_fusion.refiner_blocks.")) {
+    k.replace(0, 27, "txtfusion.refiner_blocks.");
+  }
+
+  if (k.ends_with(".attn.to_q")) {
+    k.replace(k.size() - 10, 10, ".attn.wq");
+  } else if (k.ends_with(".attn.to_k")) {
+    k.replace(k.size() - 10, 10, ".attn.wk");
+  } else if (k.ends_with(".attn.to_v")) {
+    k.replace(k.size() - 10, 10, ".attn.wv");
+  } else if (k.ends_with(".attn.to_gate")) {
+    k.replace(k.size() - 13, 13, ".attn.gate");
+  } else if (k.ends_with(".attn.to_out.0")) {
+    k.replace(k.size() - 14, 14, ".attn.wo");
+  } else if (k.ends_with(".attn.to_out")) {
+    k.replace(k.size() - 12, 12, ".attn.wo");
+  } else if (k.ends_with(".ff.gate")) {
+    k.replace(k.size() - 8, 8, ".mlp.gate");
+  } else if (k.ends_with(".ff.up")) {
+    k.replace(k.size() - 6, 6, ".mlp.up");
+  } else if (k.ends_with(".ff.down")) {
+    k.replace(k.size() - 8, 8, ".mlp.down");
+  }
+  return k;
+}
+
 } // namespace
 
 Krea2DiT::Krea2DiT(DeviceId dev, cublasHandle_t blas, cudaStream_t stream,
@@ -28,7 +78,7 @@ Krea2DiT::Krea2DiT(DeviceId dev, cublasHandle_t blas, cudaStream_t stream,
     : dev_(dev), cfg_(cfg) {
   gpu::DeviceGuard guard(dev_);
   SafeTensorsFile st(safetensors_path);
-  LoraIndex lora_index(loras);
+  LoraIndex lora_index(loras, normalize_krea2_lora_key);
   const LoraIndex *lptr = lora_index.empty() ? nullptr : &lora_index;
   const auto W4A8 = gpu::Nvfp4LinearMode::W4A8;
   arch_ = gpu::query_device_arch(dev_);

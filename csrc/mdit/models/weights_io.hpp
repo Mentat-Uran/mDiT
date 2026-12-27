@@ -12,6 +12,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -82,18 +83,19 @@ struct LoraEntry {
 };
 
 // Inverted index of 0..N LoRAs mapped to canonical base weight keys.
+// Model loaders pass a `KeyNormalizer` callback to map checkpoint-specific
+// LoRA key conventions (e.g. ComfyUI / Diffusers) onto their canonical keys.
 class LoraIndex {
 public:
+  using KeyNormalizer = std::function<std::string(const std::string &)>;
+
   LoraIndex() = default;
-  explicit LoraIndex(const std::vector<LoraSpec> &specs);
+  explicit LoraIndex(const std::vector<LoraSpec> &specs,
+                     KeyNormalizer normalize_key = {});
 
   bool empty() const { return entries_.empty(); }
 
   const std::vector<LoraEntry> *find(const std::string &canonical_key) const;
-
-  // Normalize ComfyUI or Diffusers Krea2 LoRA base key to canonical
-  // krea2_turbo_nvfp4 base key (without ".weight").
-  static std::string normalize_krea2_key(const std::string &raw_base);
 
 private:
   std::vector<std::unique_ptr<SafeTensorsFile>> files_;

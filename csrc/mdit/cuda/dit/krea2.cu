@@ -33,8 +33,6 @@ __global__ void fused_rmsnorm_adaln_quant_dual_kernel(
   using BlockReduce = cub::BlockReduce<float, THREADS>;
   __shared__ BlockReduce::TempStorage reduction;
   __shared__ float inv_rms_shared;
-  __shared__ float nv4_scale_shared;
-  __shared__ float fp8_scale_shared;
 
   const int vec_cols = hidden_dim >> 2;
   const std::size_t row = blockIdx.x;
@@ -109,51 +107,10 @@ __global__ void fused_rmsnorm_adaln_quant_dual_kernel(
     maximum = fmaxf(maximum, fmaxf(fabsf(p1.x), fabsf(p1.y)));
   }
   const float row_max = BlockReduce(reduction).Reduce(maximum, Maximum{});
-  if (threadIdx.x == 0) {
-    nv4_scale_shared = (row_max > 0.0F)
-                           ? (row_max / (FP8_E4M3_MAX * NVFP4_E2M1_MAX))
-                           : 1.0F;
-    fp8_scale_shared = fmaxf(row_max, 1.0e-8F) / FP8_ACT_RANGE;
-    out_nv4_row_scales[row] = nv4_scale_shared;
-    out_fp8_row_scales[row] = fp8_scale_shared;
-  }
-  __syncthreads();
-
-  const float s2 = nv4_scale_shared;
-  const float inv_6_s2 = 1.0F / (NVFP4_E2M1_MAX * s2);
-  const float inv_fp8 = 1.0F / fp8_scale_shared;
-  const int k128_groups = (hidden_dim + 127) >> 7;
-  const int warp = static_cast<int>(threadIdx.x) >> 5;
-  auto *out_u16 =
-      reinterpret_cast<std::uint16_t *>(out_nv4_data) + row * vec_cols;
-  auto *out_blk_u2 = reinterpret_cast<uint2 *>(out_nv4_block_scales);
-  auto *out_fp8_v =
-      reinterpret_cast<std::uint32_t *>(out_fp8_data) + row * vec_cols;
-
-  const int aligned_vec_cols = ((vec_cols + THREADS - 1) / THREADS) * THREADS;
-  for (int base = 0; base < aligned_vec_cols; base += THREADS) {
-    const int col4 = base + static_cast<int>(threadIdx.x);
-    const bool active = col4 < vec_cols;
-    float2 p0 = make_float2(0.0F, 0.0F);
-    float2 p1 = make_float2(0.0F, 0.0F);
-    if (active) {
-      load_bf16x4(s_staged + col4, p0, p1);
-      out_fp8_v[col4] = quantize_fp8x4(p0, p1, inv_fp8);
-    }
-    std::uint8_t blk_scale = 0U;
-    const std::uint16_t packed4 =
-        quantize_nvfp4_group16(p0, p1, s2, inv_6_s2, blk_scale);
-    if (active) {
-      out_u16[col4] = packed4;
-    } else {
-      blk_scale = 0U;
-    }
-    const int k128_idx = (base >> 5) + warp;
-    if (k128_idx < k128_groups) {
-      store_nvfp4_k128_scales(out_blk_u2, k128_idx, row,
-                              static_cast<std::size_t>(rows), blk_scale);
-    }
-  }
+  quantize_staged_dual_nvfp4_fp8<THREADS>(
+      s_staged, row_max, row, rows, hidden_dim, out_nv4_data,
+      out_nv4_block_scales, out_nv4_row_scales, out_fp8_data,
+      out_fp8_row_scales);
 }
 
 __global__ void weighted_sum_axis1_bf16_kernel(

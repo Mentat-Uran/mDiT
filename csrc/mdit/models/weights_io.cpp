@@ -190,19 +190,6 @@ bool ends_with(const std::string &s, const std::string &suffix) {
          s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
 
-bool starts_with(const std::string &s, const std::string &prefix) {
-  return s.size() >= prefix.size() &&
-         s.compare(0, prefix.size(), prefix) == 0;
-}
-
-void replace_once(std::string &s, const std::string &from,
-                  const std::string &to) {
-  const std::size_t pos = s.find(from);
-  if (pos != std::string::npos) {
-    s.replace(pos, from.size(), to);
-  }
-}
-
 void ensure_pinned(gpu::PinnedBuffer<std::byte> &buf, std::size_t nbytes) {
   if (buf.size() < nbytes) {
     buf = gpu::PinnedBuffer<std::byte>(nbytes);
@@ -570,58 +557,10 @@ float SafeTensorsFile::read_scalar_f32(const std::string &name) const {
 // LoraIndex
 // ============================================================================
 
-std::string LoraIndex::normalize_krea2_key(const std::string &raw_base) {
-  std::string k = raw_base;
-  if (starts_with(k, "diffusion_model.")) {
-    k.erase(0, std::strlen("diffusion_model."));
-  } else if (starts_with(k, "transformer.")) {
-    k.erase(0, std::strlen("transformer."));
-  }
-
-  // Exact mapping matching ComfyUI comfy/utils.py:krea2_to_diffusers.
-  if (k == "img_in") return "first";
-  if (k == "time_embed.linear_1") return "tmlp.0";
-  if (k == "time_embed.linear_2") return "tmlp.2";
-  if (k == "time_mod_proj") return "tproj.1";
-  if (k == "txt_in.linear_1") return "txtmlp.1";
-  if (k == "txt_in.linear_2") return "txtmlp.3";
-  if (k == "text_fusion.projector") return "txtfusion.projector";
-  if (k == "final_layer.linear") return "last.linear";
-
-  if (starts_with(k, "transformer_blocks.")) {
-    replace_once(k, "transformer_blocks.", "blocks.");
-  } else if (starts_with(k, "text_fusion.layerwise_blocks.")) {
-    replace_once(k, "text_fusion.layerwise_blocks.",
-                 "txtfusion.layerwise_blocks.");
-  } else if (starts_with(k, "text_fusion.refiner_blocks.")) {
-    replace_once(k, "text_fusion.refiner_blocks.", "txtfusion.refiner_blocks.");
-  }
-
-  if (ends_with(k, ".attn.to_q")) {
-    k.replace(k.size() - 10, 10, ".attn.wq");
-  } else if (ends_with(k, ".attn.to_k")) {
-    k.replace(k.size() - 10, 10, ".attn.wk");
-  } else if (ends_with(k, ".attn.to_v")) {
-    k.replace(k.size() - 10, 10, ".attn.wv");
-  } else if (ends_with(k, ".attn.to_gate")) {
-    k.replace(k.size() - 13, 13, ".attn.gate");
-  } else if (ends_with(k, ".attn.to_out.0")) {
-    k.replace(k.size() - 14, 14, ".attn.wo");
-  } else if (ends_with(k, ".attn.to_out")) {
-    k.replace(k.size() - 12, 12, ".attn.wo");
-  } else if (ends_with(k, ".ff.gate")) {
-    k.replace(k.size() - 8, 8, ".mlp.gate");
-  } else if (ends_with(k, ".ff.up")) {
-    k.replace(k.size() - 6, 6, ".mlp.up");
-  } else if (ends_with(k, ".ff.down")) {
-    k.replace(k.size() - 8, 8, ".mlp.down");
-  }
-  return k;
-}
-
-LoraIndex::LoraIndex(const std::vector<LoraSpec> &specs) {
+LoraIndex::LoraIndex(const std::vector<LoraSpec> &specs,
+                     KeyNormalizer normalize_key) {
   for (const LoraSpec &spec : specs) {
-    if (spec.strength == 0.0F) {
+    if (spec.strength == 0.0F || spec.path.empty()) {
       continue;
     }
     auto st = std::make_unique<SafeTensorsFile>(spec.path);
@@ -633,6 +572,9 @@ LoraIndex::LoraIndex(const std::vector<LoraSpec> &specs) {
       if (ends_with(k, ".lora_A.weight")) {
         raw_base = k.substr(0, k.size() - std::strlen(".lora_A.weight"));
         b_key = raw_base + ".lora_B.weight";
+      } else if (ends_with(k, ".lora_A")) {
+        raw_base = k.substr(0, k.size() - std::strlen(".lora_A"));
+        b_key = raw_base + ".lora_B";
       } else if (ends_with(k, ".lora_down.weight")) {
         raw_base = k.substr(0, k.size() - std::strlen(".lora_down.weight"));
         b_key = raw_base + ".lora_up.weight";
@@ -668,7 +610,8 @@ LoraIndex::LoraIndex(const std::vector<LoraSpec> &specs) {
         scale *= alpha / static_cast<float>(rank);
       }
 
-      const std::string canonical = normalize_krea2_key(raw_base);
+      const std::string canonical =
+          normalize_key ? normalize_key(raw_base) : raw_base;
       entries_[canonical].push_back(
           LoraEntry{st_ptr, k, b_key, ldt, rank, scale});
     }
