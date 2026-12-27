@@ -55,6 +55,10 @@ export function App() {
   const [globalDragOver, setGlobalDragOver] = useState(false);
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const [lightboxMounted, setLightboxMounted] = useState(false);
+  const [pendingAfterLightbox, setPendingAfterLightbox] = useState<{
+    openComposer: boolean;
+    openConfig: boolean;
+  } | null>(null);
   const [batchCount, setBatchCount] = useState(1);
   const [batchSize, setBatchSize] = useState(1);
 
@@ -139,10 +143,27 @@ export function App() {
     void studio.loadOutputs();
   }, [studio.loadOutputs]);
 
-  const openRecipeConfig = () => {
+  const openRecipeConfig = useCallback(() => {
     void studio.refreshModelsScan();
     setConfigModalOpen(true);
-  };
+  }, [studio.refreshModelsScan]);
+
+  useEffect(() => {
+    if (!pendingAfterLightbox || lightboxOpen || lightboxMounted) return;
+    const pending = pendingAfterLightbox;
+    setPendingAfterLightbox(null);
+    if (pending.openComposer) setComposerOpen(true);
+    if (pending.openConfig) {
+      jsonIO.clearImportFeedback();
+      openRecipeConfig();
+    }
+  }, [
+    pendingAfterLightbox,
+    lightboxOpen,
+    lightboxMounted,
+    jsonIO.clearImportFeedback,
+    openRecipeConfig,
+  ]);
 
   const handleLoadRecipe = async (payload: LoadRecipePayload) => {
     setIsLoadingRecipe(true);
@@ -277,11 +298,19 @@ export function App() {
       ...prev,
       [plan.recipe.id]: plan.loadDraft,
     }));
-    setComposerOpen(true);
-    if (lightboxOpen) setLightboxOpen(false);
-    if (plan.needsRecipeLoad) {
-      jsonIO.clearImportFeedback();
-      openRecipeConfig();
+    if (lightboxOpen || lightboxMounted) {
+      if (plan.needsRecipeLoad) void studio.refreshModelsScan();
+      setPendingAfterLightbox({
+        openComposer: !composerOpen,
+        openConfig: plan.needsRecipeLoad,
+      });
+      setLightboxOpen(false);
+    } else {
+      setComposerOpen(true);
+      if (plan.needsRecipeLoad) {
+        jsonIO.clearImportFeedback();
+        openRecipeConfig();
+      }
     }
     pushToast("info", fmt(messages.toasts.reusedParams, { filename: item.filename }));
   };
@@ -414,7 +443,11 @@ export function App() {
           imageRef={canvasImageRef}
           onSelect={handleSelectOutput}
           onRefresh={handleRefreshOutputs}
-          onZoom={() => studio.selectedItem && setLightboxOpen(true)}
+          onZoom={() => {
+            if (!studio.selectedItem) return;
+            setPendingAfterLightbox(null);
+            setLightboxOpen(true);
+          }}
           onCopy={(item) => void handleCopy(item)}
           onSaveAs={(item) => void handleSaveAs(item)}
           onDelete={handleDelete}

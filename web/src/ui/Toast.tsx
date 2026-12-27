@@ -18,7 +18,7 @@ export function ToastStack({ items }: { items: ToastMessage[] }) {
           className={`${styles.item} ${styles[t.kind]}`}
         >
           <span className={styles.dot} aria-hidden="true" />
-          <span>{t.text}</span>
+          <span className={styles.text}>{t.text}</span>
         </div>
       ))}
     </div>
