@@ -8,6 +8,9 @@ import type {
   GenerateRequest,
   LoadRecipePayload,
   OutputsListResponse,
+  PromptAssistCallbacks,
+  PromptAssistOutcome,
+  PromptAssistRequest,
   ScannedModels,
   ServerInfo,
   StreamCallbacks,
@@ -149,6 +152,14 @@ export class MditClient {
     signal?: AbortSignal,
   ): Promise<StreamOutcome> {
     return this.ws.streamGenerate(request, callbacks, signal);
+  }
+
+  promptAssistStream(
+    request: PromptAssistRequest,
+    callbacks: PromptAssistCallbacks = {},
+    signal?: AbortSignal,
+  ): Promise<PromptAssistOutcome> {
+    return this.ws.streamPromptAssist(request, callbacks, signal);
   }
 
   async fetchAssetBlob(pathOrUrl: string, signal?: AbortSignal): Promise<Blob> {

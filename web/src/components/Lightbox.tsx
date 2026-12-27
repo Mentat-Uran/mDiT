@@ -5,7 +5,8 @@ import {
   flattenBatchNavOrder,
   groupOutputsIntoBatches,
 } from "../batchGroups";
-import type { OutputItem } from "../client";
+import type { MditClient, OutputItem } from "../client";
+import type { PushToast } from "../hooks/useToasts";
 import { resolveApiUrl } from "../client";
 import { useI18n } from "../i18n";
 import {
@@ -26,6 +27,9 @@ export interface LightboxProps {
   baseUrl: string;
   items: OutputItem[];
   current: OutputItem | null;
+  client?: MditClient;
+  canTranslate?: boolean;
+  onToast?: PushToast;
   getAnchorRect?: () => DOMRect | null;
   onMountedChange?: (mounted: boolean) => void;
   onSelect: (item: OutputItem) => void;
@@ -44,6 +48,9 @@ export function Lightbox({
   baseUrl,
   items,
   current,
+  client,
+  canTranslate = false,
+  onToast,
   getAnchorRect,
   onMountedChange,
   onSelect,
@@ -255,6 +262,9 @@ export function Lightbox({
           open={infoOpen}
           isLightboxOpen={isOpen}
           item={activeItem}
+          client={client}
+          canTranslate={canTranslate}
+          onToast={onToast}
           onReuseParams={onReuseParams}
           onCopyText={onCopyText}
           onClose={onClose}

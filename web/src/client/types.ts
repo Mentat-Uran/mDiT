@@ -280,3 +280,56 @@ export interface StreamOutcome {
   result: GenerateResult | null;
   cancelled: boolean;
 }
+
+export type PromptAssistMode = "polish" | "translate";
+
+export interface PromptAssistRequest {
+  mode: PromptAssistMode;
+  prompt: string;
+  target_lang?: string | null;
+  model?: string | null;
+  max_new_tokens?: number;
+  temperature?: number | null;
+  seed?: number | null;
+}
+
+export interface PromptAssistStartedEvent {
+  request_id: string;
+  mode: string;
+  model: string;
+  arch: string;
+  reused_resident: boolean;
+}
+
+export interface PromptAssistDeltaEvent {
+  request_id: string;
+  delta: string;
+  generated_tokens: number;
+}
+
+export interface PromptAssistResult {
+  request_id: string;
+  text: string;
+  arch: string;
+  prompt_tokens: number;
+  generated_tokens: number;
+  finish_reason?: "stop" | "length" | "cancelled" | string;
+  load_ms: number;
+  prefill_ms: number;
+  decode_ms: number;
+  tokens_per_sec: number;
+}
+
+export interface PromptAssistCallbacks {
+  onAccepted?: (requestId: string) => void;
+  onStarted?: (payload: PromptAssistStartedEvent) => void;
+  onDelta?: (payload: PromptAssistDeltaEvent) => void;
+  onResult?: (payload: PromptAssistResult) => void;
+  onCancelled?: (reason: string) => void;
+  onError?: (message: string) => void;
+}
+
+export interface PromptAssistOutcome {
+  result: PromptAssistResult | null;
+  cancelled: boolean;
+}

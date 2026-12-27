@@ -36,6 +36,12 @@ export interface ComposerPanelProps {
   onDismissError?: () => void;
   onGenerate: () => void;
   onCancel: () => void;
+  isPolishingPrompt?: boolean;
+  polishingField?: string | null;
+  onPolishPrompt?: (fieldKey: string, currentText: string) => void;
+  onCancelPolishPrompt?: () => void;
+  canUndoPolishPrompt?: (fieldKey: string) => boolean;
+  onUndoPolishPrompt?: (fieldKey: string) => void;
   onOpenRecipeConfig: () => void;
   width?: number;
   minWidth?: number;
@@ -67,6 +73,12 @@ export function ComposerPanel({
   onDismissError,
   onGenerate,
   onCancel,
+  isPolishingPrompt = false,
+  polishingField = null,
+  onPolishPrompt,
+  onCancelPolishPrompt,
+  canUndoPolishPrompt,
+  onUndoPolishPrompt,
   onOpenRecipeConfig,
   width,
   minWidth = 268,
@@ -108,7 +120,9 @@ export function ComposerPanel({
     return v !== undefined && v !== null;
   });
 
-  const canQuickGenerate = canGenerate && isLoaded && !isGenerating && hasRequiredFilled;
+  const canQuickGenerate =
+    canGenerate && isLoaded && !isGenerating && !isPolishingPrompt && hasRequiredFilled;
+  const canPolishPrompt = canGenerate && !isGenerating && !isLoadingRecipe;
   const panelWidth = width ?? 344;
 
   const renderFields = (fields: typeof schema) =>
@@ -124,6 +138,13 @@ export function ComposerPanel({
         onSetNegOpen={setNegOpen}
         canQuickGenerate={canQuickGenerate}
         onGenerate={onGenerate}
+        canPolishPrompt={canPolishPrompt}
+        isPolishingPrompt={isPolishingPrompt}
+        polishingField={polishingField}
+        onPolishPrompt={onPolishPrompt}
+        onCancelPolishPrompt={onCancelPolishPrompt}
+        canUndoPolishPrompt={canUndoPolishPrompt}
+        onUndoPolishPrompt={onUndoPolishPrompt}
         onChangeField={setField}
         onPatchParams={patchParams}
       />
@@ -192,7 +213,7 @@ export function ComposerPanel({
         isLoadingRecipe={isLoadingRecipe}
         isGenerating={isGenerating}
         isCancelling={isCancelling}
-        canGenerate={canGenerate}
+        canGenerate={canGenerate && !isPolishingPrompt}
         hasRequiredFilled={hasRequiredFilled}
         batchCount={batchCount}
         batchSize={batchSize}

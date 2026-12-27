@@ -7,6 +7,7 @@ import { Lightbox } from "./components/Lightbox";
 import { RecipeConfigModal } from "./components/RecipeConfigModal";
 import { WorkflowDrawer } from "./components/WorkflowDrawer";
 import { useGeneration } from "./hooks/useGeneration";
+import { usePromptAssist } from "./hooks/usePromptAssist";
 import { useRequestJsonIO } from "./hooks/useRequestJsonIO";
 import { useStudioBackend } from "./hooks/useStudioBackend";
 import { useToasts } from "./hooks/useToasts";
@@ -84,6 +85,27 @@ export function App() {
   });
 
   const openConfigModal = useCallback(() => setConfigModalOpen(true), []);
+
+  const handleUpdatePromptField = useCallback(
+    (recipeId: string, fieldKey: string, value: string) => {
+      studio.setParamsByRecipe((prev) => ({
+        ...prev,
+        [recipeId]: {
+          ...(prev[recipeId] ?? {}),
+          [fieldKey]: value,
+        },
+      }));
+    },
+    [studio.setParamsByRecipe],
+  );
+
+  const promptAssist = usePromptAssist({
+    client: studio.client,
+    connectionState: studio.connectionState,
+    selectedRecipe: studio.selectedRecipe,
+    onUpdateField: handleUpdatePromptField,
+    pushToast,
+  });
 
   const jsonIO = useRequestJsonIO({
     serverInfo: studio.serverInfo,
@@ -426,6 +448,12 @@ export function App() {
           onDismissError={() => gen.setGenerationError(null)}
           onGenerate={() => void gen.generate()}
           onCancel={() => void gen.cancel()}
+          isPolishingPrompt={promptAssist.isPolishing}
+          polishingField={promptAssist.polishingField}
+          onPolishPrompt={(fieldKey, text) => void promptAssist.polish(fieldKey, text)}
+          onCancelPolishPrompt={promptAssist.cancel}
+          canUndoPolishPrompt={promptAssist.canUndo}
+          onUndoPolishPrompt={promptAssist.undo}
           onOpenRecipeConfig={openRecipeConfig}
           width={effectiveComposerWidth}
           minWidth={MIN_COMPOSER_WIDTH}
@@ -502,6 +530,13 @@ export function App() {
         baseUrl={studio.backendUrl}
         items={studio.outputs}
         current={studio.selectedItem}
+        client={studio.client}
+        canTranslate={
+          studio.connectionState === "online" &&
+          !gen.isGenerating &&
+          !promptAssist.isPolishing
+        }
+        onToast={pushToast}
         getAnchorRect={() => canvasImageRef.current?.getBoundingClientRect() ?? null}
         onMountedChange={setLightboxMounted}
         onSelect={(item) => studio.setSelectedFilename(item.filename)}

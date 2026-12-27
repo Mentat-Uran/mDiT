@@ -259,6 +259,57 @@ describe("web/src/client WebSocket transport, heartbeat, and streaming", () => {
       message: "CUDA out of memory: alloc 4096 MB",
     });
 
+    // promptAssistStream streams deltas and resolves with final result
+    const paDeltas: string[] = [];
+    const paPromise = client.promptAssistStream(
+      { mode: "translate", prompt: "orange cat", target_lang: "zh-CN" },
+      {
+        onDelta: (ev) => paDeltas.push(ev.delta),
+      },
+    );
+    const paReq = ws.sent.find((m) => m.type === "prompt_assist")!;
+    expect(paReq.mode).toBe("translate");
+    expect(paReq.target_lang).toBe("zh-CN");
+    expect(paReq.prompt).toBe("orange cat");
+    ws.receive({
+      type: "prompt_assist_event",
+      id: paReq.id,
+      event: "accepted",
+      data: { request_id: "pa-001" },
+    });
+    ws.receive({
+      type: "prompt_assist_event",
+      id: paReq.id,
+      event: "delta",
+      data: { request_id: "pa-001", delta: "A fluffy ", generated_tokens: 2 },
+    });
+    ws.receive({
+      type: "prompt_assist_event",
+      id: paReq.id,
+      event: "delta",
+      data: { request_id: "pa-001", delta: "orange cat", generated_tokens: 4 },
+    });
+    ws.receive({
+      type: "prompt_assist_event",
+      id: paReq.id,
+      event: "result",
+      data: {
+        request_id: "pa-001",
+        text: "A fluffy orange cat",
+        arch: "qwen3vl",
+        prompt_tokens: 60,
+        generated_tokens: 4,
+        load_ms: 0,
+        prefill_ms: 35,
+        decode_ms: 55,
+        tokens_per_sec: 72.5,
+      },
+    });
+    const paOut = await paPromise;
+    expect(paOut.cancelled).toBe(false);
+    expect(paDeltas).toEqual(["A fluffy ", "orange cat"]);
+    expect(paOut.result?.text).toBe("A fluffy orange cat");
+
     // Abrupt server disconnect mid-generation rejects with WS_DISCONNECTED (never silent!)
     const dropPromise = client.generateStream({ recipe: "krea2/t2i", params: { prompt: "drop" } });
     ws.drop(1006, "server crashed");

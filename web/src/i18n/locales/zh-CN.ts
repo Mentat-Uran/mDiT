@@ -98,6 +98,11 @@ export const zhCN: Messages = {
     batchSize: "单次数量",
     generateBatch: "批量生成 ({total} 张)",
     batchProgressPrefix: "第 {batch}/{batches} 批",
+    polishPrompt: "润色",
+    stopPromptAssist: "停止",
+    undoPromptAssist: "撤销",
+    promptAssistDone: "提示词已润色 ({tps} tok/s)",
+    promptAssistFailed: "提示词处理失败",
   },
 
   stage: {
@@ -176,6 +181,9 @@ export const zhCN: Messages = {
     createdAt: "生成时间",
     noMeta: "该图像未包含内嵌的 mdit 元信息。",
     prompt: "正向提示词",
+    translatePrompt: "翻译",
+    showOriginalPrompt: "原文",
+    stopTranslate: "停止",
     negativePrompt: "负向提示词",
     parameters: "生成参数",
     models: "模型权重",

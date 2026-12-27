@@ -98,6 +98,11 @@ export const en: Messages = {
     batchSize: "Batch size",
     generateBatch: "Generate ({total})",
     batchProgressPrefix: "Batch {batch}/{batches}",
+    polishPrompt: "Polish",
+    stopPromptAssist: "Stop",
+    undoPromptAssist: "Undo",
+    promptAssistDone: "Prompt polished ({tps} tok/s)",
+    promptAssistFailed: "Prompt assist failed",
   },
 
   stage: {
@@ -176,6 +181,9 @@ export const en: Messages = {
     createdAt: "Created",
     noMeta: "No embedded mdit metadata found in this image.",
     prompt: "Prompt",
+    translatePrompt: "Translate",
+    showOriginalPrompt: "Original",
+    stopTranslate: "Stop",
     negativePrompt: "Negative Prompt",
     parameters: "Parameters",
     models: "Models",

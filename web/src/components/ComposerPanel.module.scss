@@ -99,6 +99,57 @@
   min-height: 104px;
 }
 
+.promptAssisting {
+  border-color: $accent;
+}
+
+.promptFooter {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.promptActionBtn {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: $radius-pill;
+  border: 1px solid $border-subtle;
+  background: transparent;
+  color: $text-secondary;
+  font-size: $text-xs;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  transition:
+    color $dur-fast $ease-out,
+    border-color $dur-fast $ease-out,
+    background $dur-fast $ease-out;
+
+  &:hover:not(:disabled) {
+    color: $text-primary;
+    border-color: $border-strong;
+    background: $bg-hover;
+  }
+
+  &:disabled {
+    opacity: 0.42;
+    cursor: not-allowed;
+  }
+}
+
+.promptActionStop {
+  color: $status-danger;
+  border-color: $status-danger;
+
+  &:hover:not(:disabled) {
+    color: $status-danger;
+    border-color: $status-danger;
+    background: $status-danger-soft;
+  }
+}
+
 .negToggle {
   align-self: flex-start;
   height: 24px;

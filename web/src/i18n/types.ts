@@ -115,6 +115,11 @@ export interface Messages {
     batchSize: string;
     generateBatch: string;
     batchProgressPrefix: string;
+    polishPrompt: string;
+    stopPromptAssist: string;
+    undoPromptAssist: string;
+    promptAssistDone: string;
+    promptAssistFailed: string;
   };
 
   // Canvas & gallery stage
@@ -196,6 +201,9 @@ export interface Messages {
     createdAt: string;
     noMeta: string;
     prompt: string;
+    translatePrompt: string;
+    showOriginalPrompt: string;
+    stopTranslate: string;
     negativePrompt: string;
     parameters: string;
     models: string;

@@ -3,7 +3,8 @@ export type MditErrorCode =
   | "WS_TIMEOUT"
   | "REQUEST_ERROR"
   | "HTTP_ERROR"
-  | "GENERATION_ERROR";
+  | "GENERATION_ERROR"
+  | "PROMPT_ASSIST_ERROR";
 
 export interface MditApiErrorOptions {
   code: MditErrorCode;

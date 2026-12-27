@@ -7,6 +7,7 @@ import {
   IconClose,
   IconDice,
   IconPlus,
+  IconSpark,
   Input,
   NumberField,
   Select,
@@ -27,6 +28,13 @@ export interface SchemaFieldProps {
   onSetNegOpen: (open: boolean) => void;
   canQuickGenerate: boolean;
   onGenerate: () => void;
+  canPolishPrompt?: boolean;
+  isPolishingPrompt?: boolean;
+  polishingField?: string | null;
+  onPolishPrompt?: (fieldKey: string, currentText: string) => void;
+  onCancelPolishPrompt?: () => void;
+  canUndoPolishPrompt?: (fieldKey: string) => boolean;
+  onUndoPolishPrompt?: (fieldKey: string) => void;
   onChangeField: (key: string, value: unknown) => void;
   onPatchParams: (patch: Record<string, unknown>) => void;
 }
@@ -41,6 +49,13 @@ export function SchemaField({
   onSetNegOpen,
   canQuickGenerate,
   onGenerate,
+  canPolishPrompt = false,
+  isPolishingPrompt = false,
+  polishingField = null,
+  onPolishPrompt,
+  onCancelPolishPrompt,
+  canUndoPolishPrompt,
+  onUndoPolishPrompt,
   onChangeField,
   onPatchParams,
 }: SchemaFieldProps) {
@@ -98,6 +113,12 @@ export function SchemaField({
     }
 
     const isPrompt = field.key === "prompt" || field.required;
+    const textVal = typeof val === "string" ? val : "";
+    const hasText = textVal.trim().length > 0;
+    const isThisFieldPolishing = isPolishingPrompt && polishingField === field.key;
+    const showPolishBar = isPrompt && !isNegative && Boolean(onPolishPrompt);
+    const hasUndo = Boolean(canUndoPolishPrompt?.(field.key));
+
     return (
       <div className={styles.fieldBlock}>
         {renderLabel(
@@ -114,9 +135,12 @@ export function SchemaField({
         <Textarea
           id={`f-${field.key}`}
           rows={field.rows ?? (isPrompt ? 4 : 2)}
-          className={isPrompt ? styles.promptTextarea : ""}
+          className={`${isPrompt ? styles.promptTextarea : ""} ${
+            isThisFieldPolishing ? styles.promptAssisting : ""
+          }`}
           placeholder={fieldPlaceholder(recipeId, field)}
-          value={typeof val === "string" ? val : ""}
+          value={textVal}
+          readOnly={isThisFieldPolishing}
           onChange={(e) => onChangeField(field.key, e.target.value)}
           onKeyDown={(e) => {
             if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && canQuickGenerate) {
@@ -125,6 +149,41 @@ export function SchemaField({
             }
           }}
         />
+        {showPolishBar && (
+          <div className={styles.promptFooter}>
+            {isThisFieldPolishing ? (
+              <button
+                type="button"
+                className={`${styles.promptActionBtn} ${styles.promptActionStop}`}
+                onClick={() => onCancelPolishPrompt?.()}
+              >
+                {messages.composer.stopPromptAssist}
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className={styles.promptActionBtn}
+                  disabled={!canPolishPrompt || !hasText || isPolishingPrompt}
+                  onClick={() => onPolishPrompt?.(field.key, textVal)}
+                >
+                  <IconSpark size={12} />
+                  <span>{messages.composer.polishPrompt}</span>
+                </button>
+                {hasUndo && (
+                  <button
+                    type="button"
+                    className={styles.promptActionBtn}
+                    disabled={isPolishingPrompt}
+                    onClick={() => onUndoPolishPrompt?.(field.key)}
+                  >
+                    {messages.composer.undoPromptAssist}
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+        )}
       </div>
     );
   }

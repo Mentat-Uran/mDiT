@@ -6,6 +6,12 @@ import type {
   GenerateRequest,
   GenerateResult,
   OutputsListResponse,
+  PromptAssistCallbacks,
+  PromptAssistDeltaEvent,
+  PromptAssistOutcome,
+  PromptAssistRequest,
+  PromptAssistResult,
+  PromptAssistStartedEvent,
   ServerInfo,
   StreamCallbacks,
   StreamOutcome,
@@ -41,6 +47,13 @@ interface PendingRpc {
 interface ActiveStream {
   callbacks: StreamCallbacks;
   resolve: (outcome: StreamOutcome) => void;
+  reject: (err: Error) => void;
+  cleanupAbort?: () => void;
+}
+
+interface ActivePromptAssistStream {
+  callbacks: PromptAssistCallbacks;
+  resolve: (outcome: PromptAssistOutcome) => void;
   reject: (err: Error) => void;
   cleanupAbort?: () => void;
 }
@@ -107,6 +120,7 @@ export class MditWsTransport {
   private reqSeq = 0;
   private pendingRpcs = new Map<string, PendingRpc>();
   private activeStreams = new Map<string, ActiveStream>();
+  private activePromptStreams = new Map<string, ActivePromptAssistStream>();
 
   private snapshot: ConnectionSnapshot = {
     state: "connecting",
@@ -319,6 +333,97 @@ export class MditWsTransport {
     });
   }
 
+  streamPromptAssist(
+    request: PromptAssistRequest,
+    callbacks: PromptAssistCallbacks = {},
+    signal?: AbortSignal,
+  ): Promise<PromptAssistOutcome> {
+    if (!this.ws || this.ws.readyState !== WS_OPEN) {
+      return Promise.reject(
+        new MditApiError("WebSocket is not connected to backend.", {
+          code: "WS_DISCONNECTED",
+        }),
+      );
+    }
+
+    if (signal?.aborted) {
+      return Promise.reject(new DOMException("Prompt assist aborted.", "AbortError"));
+    }
+
+    const id = `pa${++this.reqSeq}`;
+    return new Promise<PromptAssistOutcome>((resolve, reject) => {
+      let acceptedRequestId: string | null = null;
+
+      const wrappedCallbacks: PromptAssistCallbacks = {
+        ...callbacks,
+        onAccepted: (reqId) => {
+          acceptedRequestId = reqId;
+          callbacks.onAccepted?.(reqId);
+        },
+      };
+
+      const onAbort = () => {
+        const entry = this.activePromptStreams.get(id);
+        if (!entry) return;
+        this.activePromptStreams.delete(id);
+        entry.cleanupAbort?.();
+        if (this.ws && this.ws.readyState === WS_OPEN) {
+          try {
+            if (acceptedRequestId) {
+              this.ws.send(
+                JSON.stringify({ type: "cancel", request_id: acceptedRequestId }),
+              );
+            } else {
+              this.ws.send(JSON.stringify({ type: "cancel_all" }));
+            }
+          } catch {
+            // ignore send failure on abort
+          }
+        }
+        reject(new DOMException("Prompt assist aborted.", "AbortError"));
+      };
+
+      if (signal) {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+
+      this.activePromptStreams.set(id, {
+        callbacks: wrappedCallbacks,
+        resolve,
+        reject,
+        cleanupAbort: signal
+          ? () => signal.removeEventListener("abort", onAbort)
+          : undefined,
+      });
+
+      try {
+        this.ws!.send(
+          JSON.stringify({
+            type: "prompt_assist",
+            id,
+            mode: request.mode,
+            prompt: request.prompt,
+            target_lang: request.target_lang ?? null,
+            model: request.model ?? null,
+            max_new_tokens: request.max_new_tokens,
+            temperature: request.temperature,
+            seed: request.seed,
+          }),
+        );
+      } catch (err) {
+        const entry = this.activePromptStreams.get(id);
+        this.activePromptStreams.delete(id);
+        entry?.cleanupAbort?.();
+        reject(
+          new MditApiError(
+            err instanceof Error ? err.message : "Failed to send prompt assist request.",
+            { code: "WS_DISCONNECTED" },
+          ),
+        );
+      }
+    });
+  }
+
   private emitConnection(next: ConnectionSnapshot): void {
     this.snapshot = next;
     for (const cb of this.connListeners) {
@@ -357,6 +462,12 @@ export class MditWsTransport {
       stream.reject(err);
     }
     this.activeStreams.clear();
+
+    for (const [, stream] of this.activePromptStreams) {
+      stream.cleanupAbort?.();
+      stream.reject(err);
+    }
+    this.activePromptStreams.clear();
   }
 
   private teardownSocket(reason: string): void {
@@ -576,6 +687,44 @@ export class MditWsTransport {
         stream.reject(
           new MditApiError(errMsg, {
             code: "GENERATION_ERROR",
+            body: data,
+          }),
+        );
+      }
+      return;
+    }
+
+    if (type === "prompt_assist_event" && typeof msg.id === "string") {
+      const stream = this.activePromptStreams.get(msg.id);
+      if (!stream) return;
+      const evName = String(msg.event || "");
+      const data = (msg.data ?? {}) as Record<string, unknown>;
+
+      if (evName === "accepted" && typeof data.request_id === "string") {
+        stream.callbacks.onAccepted?.(data.request_id);
+      } else if (evName === "started") {
+        stream.callbacks.onStarted?.(data as unknown as PromptAssistStartedEvent);
+      } else if (evName === "delta") {
+        stream.callbacks.onDelta?.(data as unknown as PromptAssistDeltaEvent);
+      } else if (evName === "result") {
+        this.activePromptStreams.delete(msg.id);
+        stream.cleanupAbort?.();
+        const result = data as unknown as PromptAssistResult;
+        stream.callbacks.onResult?.(result);
+        stream.resolve({ result, cancelled: false });
+      } else if (evName === "cancelled") {
+        this.activePromptStreams.delete(msg.id);
+        stream.cleanupAbort?.();
+        stream.callbacks.onCancelled?.(String(data.reason || "Cancelled"));
+        stream.resolve({ result: null, cancelled: true });
+      } else if (evName === "error") {
+        this.activePromptStreams.delete(msg.id);
+        stream.cleanupAbort?.();
+        const errMsg = String(data.error || "Prompt assist failed");
+        stream.callbacks.onError?.(errMsg);
+        stream.reject(
+          new MditApiError(errMsg, {
+            code: "PROMPT_ASSIST_ERROR",
             body: data,
           }),
         );

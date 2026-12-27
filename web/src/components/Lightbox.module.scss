@@ -249,6 +249,12 @@
   gap: 16px;
 }
 
+.promptHeadActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
 .promptBox {
   padding: 10px 12px;
   border-radius: $radius-sm;
@@ -259,6 +265,10 @@
   color: $text-primary;
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+.promptTranslating {
+  border-color: $accent;
 }
 
 .promptNeg {

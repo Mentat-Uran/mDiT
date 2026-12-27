@@ -1,4 +1,6 @@
-import type { LoraEntry, OutputItem } from "../../client";
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { LoraEntry, MditClient, OutputItem } from "../../client";
+import type { PushToast } from "../../hooks/useToasts";
 import { useI18n } from "../../i18n";
 import { formatBytes, formatDurationMs } from "../../imageActions";
 import {
@@ -9,6 +11,10 @@ import {
   formatTimestamp,
   shortPathName,
 } from "../../outputMeta";
+import {
+  getCachedPromptTranslation,
+  setCachedPromptTranslation,
+} from "../../promptTranslationCache";
 import {
   Badge,
   Button,
@@ -27,6 +33,9 @@ export interface LightboxInspectorProps {
   open: boolean;
   isLightboxOpen: boolean;
   item: OutputItem;
+  client?: MditClient;
+  canTranslate?: boolean;
+  onToast?: PushToast;
   onReuseParams: (item: OutputItem) => void;
   onCopyText: (label: string, text: string) => void;
   onClose: () => void;
@@ -36,15 +45,134 @@ export function LightboxInspector({
   open,
   isLightboxOpen,
   item,
+  client,
+  canTranslate = false,
+  onToast,
   onReuseParams,
   onCopyText,
   onClose,
 }: LightboxInspectorProps) {
-  const { messages, timingLabel, residencyLabel } = useI18n();
+  const { locale, messages, timingLabel, residencyLabel } = useI18n();
   const meta = item.meta;
   const metaParams = meta?.params ?? null;
   const promptText = extractPromptText(meta);
   const negPromptText = extractNegativePrompt(meta);
+
+  const [cacheVersion, setCacheVersion] = useState(0);
+  const [showTranslated, setShowTranslated] = useState(false);
+  const [isTranslating, setIsTranslating] = useState(false);
+  const [streamingText, setStreamingText] = useState("");
+  const abortRef = useRef<AbortController | null>(null);
+  const reqIdRef = useRef<string | null>(null);
+
+  void cacheVersion;
+  const cachedTranslation = promptText
+    ? getCachedPromptTranslation(locale, promptText)
+    : undefined;
+
+  const cancelTranslation = useCallback(() => {
+    const reqId = reqIdRef.current;
+    if (reqId && client) {
+      void client.cancelRequest(reqId).catch(() => {});
+    }
+    abortRef.current?.abort();
+  }, [client]);
+
+  // Reset toggle & cancel in-flight translation when image, locale, or lightbox closes.
+  useEffect(() => {
+    cancelTranslation();
+    setShowTranslated(false);
+    setStreamingText("");
+  }, [item.filename, locale, isLightboxOpen, cancelTranslation]);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, []);
+
+  const handleToggleTranslate = useCallback(async () => {
+    if (!promptText) return;
+    if (isTranslating) {
+      cancelTranslation();
+      return;
+    }
+    if (showTranslated) {
+      setShowTranslated(false);
+      return;
+    }
+    if (cachedTranslation !== undefined) {
+      setShowTranslated(true);
+      return;
+    }
+    if (!client || !canTranslate) return;
+
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
+    reqIdRef.current = null;
+    setIsTranslating(true);
+    setShowTranslated(true);
+    setStreamingText("");
+
+    let acc = "";
+    try {
+      const outcome = await client.promptAssistStream(
+        { mode: "translate", prompt: promptText, target_lang: locale },
+        {
+          onAccepted: (reqId) => {
+            reqIdRef.current = reqId;
+          },
+          onDelta: (ev) => {
+            acc += ev.delta;
+            setStreamingText(acc);
+          },
+        },
+        ctrl.signal,
+      );
+      if (outcome.cancelled) {
+        setShowTranslated(false);
+        setStreamingText("");
+        return;
+      }
+      if (outcome.result) {
+        const finalText = outcome.result.text;
+        setCachedPromptTranslation(locale, promptText, finalText);
+        setCacheVersion((v) => v + 1);
+        setStreamingText("");
+      }
+    } catch (err) {
+      setShowTranslated(false);
+      setStreamingText("");
+      if (err instanceof DOMException && err.name === "AbortError") {
+        return;
+      }
+      onToast?.(
+        "error",
+        err instanceof Error ? err.message : messages.composer.promptAssistFailed,
+      );
+    } finally {
+      abortRef.current = null;
+      reqIdRef.current = null;
+      setIsTranslating(false);
+    }
+  }, [
+    cachedTranslation,
+    canTranslate,
+    cancelTranslation,
+    client,
+    isTranslating,
+    locale,
+    messages.composer.promptAssistFailed,
+    onToast,
+    promptText,
+    showTranslated,
+  ]);
+
+  const displayedPrompt = showTranslated
+    ? isTranslating
+      ? streamingText || promptText
+      : cachedTranslation ?? promptText
+    : promptText;
 
   const scalarParams = metaParams
     ? Object.entries(metaParams).filter(
@@ -115,16 +243,41 @@ export function LightboxInspector({
               <InspectorSection
                 title={messages.lightbox.prompt}
                 end={
-                  <Button
-                    variant="ghost"
-                    size="xs"
-                    onClick={() => onCopyText(messages.lightbox.prompt, promptText)}
-                  >
-                    {messages.common.copy}
-                  </Button>
+                  <div className={styles.promptHeadActions}>
+                    {client && (
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        active={showTranslated && !isTranslating}
+                        disabled={!isTranslating && !showTranslated && !canTranslate && cachedTranslation === undefined}
+                        onClick={() => void handleToggleTranslate()}
+                      >
+                        {isTranslating
+                          ? messages.lightbox.stopTranslate
+                          : showTranslated
+                            ? messages.lightbox.showOriginalPrompt
+                            : messages.lightbox.translatePrompt}
+                      </Button>
+                    )}
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      onClick={() =>
+                        onCopyText(messages.lightbox.prompt, displayedPrompt)
+                      }
+                    >
+                      {messages.common.copy}
+                    </Button>
+                  </div>
                 }
               >
-                <div className={styles.promptBox}>{promptText}</div>
+                <div
+                  className={`${styles.promptBox} ${
+                    isTranslating ? styles.promptTranslating : ""
+                  }`}
+                >
+                  {displayedPrompt}
+                </div>
               </InspectorSection>
             )}
 
