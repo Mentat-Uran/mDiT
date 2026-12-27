@@ -17,13 +17,14 @@ import { resolveApiUrl } from "../client";
 import { useI18n } from "../i18n";
 import {
   Button,
-  IconChevronDown,
+  IconChevronUp,
   IconFilmstrip,
+  IconHeart,
   IconLayers,
   IconRefresh,
+  IconStar,
   ScrollArea,
   Tooltip,
-  useAnimatedPresence,
 } from "../ui";
 import styles from "./GalleryStrip.module.scss";
 
@@ -33,7 +34,6 @@ const THUMB_STRIDE = THUMB_SIZE + THUMB_GAP;
 const TRACK_PAD_X = 14;
 const OVERSCAN = 4;
 const FALLBACK_VIEWPORT_WIDTH = 960;
-const COLLAPSE_MS = 200;
 
 export function computeVisibleThumbRange(
   scrollLeft: number,
@@ -54,7 +54,6 @@ interface GalleryThumbProps {
   baseUrl: string;
   group: OutputGroup;
   active: boolean;
-  disabled: boolean;
   batchTooltipPrefix: string;
   onSelect: (item: OutputItem) => void;
 }
@@ -63,7 +62,6 @@ const GalleryThumb = memo(function GalleryThumb({
   baseUrl,
   group,
   active,
-  disabled,
   batchTooltipPrefix,
   onSelect,
 }: GalleryThumbProps) {
@@ -71,6 +69,11 @@ const GalleryThumb = memo(function GalleryThumb({
   const thumbSrc = resolveApiUrl(baseUrl, cover.thumb_url ?? cover.url);
   const dims =
     cover.width && cover.height ? ` (${cover.width}×${cover.height})` : "";
+  const hasFavorite = group.items.some((it) => Boolean(it.favorite));
+  const maxRating = group.items.reduce(
+    (best, it) => Math.max(best, Math.max(0, Math.min(5, Math.round(it.rating ?? 0)))),
+    0,
+  );
   const tooltipText = group.isBatch
     ? `${batchTooltipPrefix} · ${cover.filename}${dims}`
     : `${cover.filename}${dims}`;
@@ -80,7 +83,6 @@ const GalleryThumb = memo(function GalleryThumb({
       <button
         type="button"
         draggable={false}
-        tabIndex={disabled ? -1 : 0}
         className={[
           styles.thumb,
           group.isBatch ? styles.batchThumb : "",
@@ -100,6 +102,21 @@ const GalleryThumb = memo(function GalleryThumb({
           decoding="async"
           fetchPriority="low"
         />
+        {(hasFavorite || maxRating > 0) && (
+          <span className={styles.metaBadges} aria-hidden="true">
+            {hasFavorite && (
+              <span className={styles.favDot}>
+                <IconHeart size={9} filled />
+              </span>
+            )}
+            {maxRating > 0 && (
+              <span className={styles.rateBadge}>
+                <IconStar size={8} filled />
+                <span>{maxRating}</span>
+              </span>
+            )}
+          </span>
+        )}
         {group.isBatch && (
           <span className={styles.batchBadge} aria-label={`${group.items.length}`}>
             <IconLayers size={9} />
@@ -118,6 +135,7 @@ export interface GalleryStripProps {
   selected: OutputItem | null;
   onSelect: (item: OutputItem) => void;
   onRefresh: () => void;
+  onExpandGallery?: () => void;
 }
 
 export const GalleryStrip = memo(function GalleryStrip({
@@ -127,10 +145,9 @@ export const GalleryStrip = memo(function GalleryStrip({
   selected,
   onSelect,
   onRefresh,
+  onExpandGallery,
 }: GalleryStripProps) {
   const { messages, fmt } = useI18n();
-  const [collapsed, setCollapsed] = useState(false);
-  const { mounted: trayMounted } = useAnimatedPresence(!collapsed, COLLAPSE_MS);
 
   const groups = useMemo(
     () => groupsProp ?? groupOutputsIntoBatches(items),
@@ -224,7 +241,7 @@ export const GalleryStrip = memo(function GalleryStrip({
   useEffect(() => {
     const prev = prevGroupIdRef.current;
     prevGroupIdRef.current = activeGroupId;
-    if (!activeGroupId || activeGroupId === prev || collapsed || !viewportEl) {
+    if (!activeGroupId || activeGroupId === prev || !viewportEl) {
       return;
     }
     const vpWidth = viewportEl.clientWidth;
@@ -240,7 +257,7 @@ export const GalleryStrip = memo(function GalleryStrip({
     } else if (itemRight > viewRight - TRACK_PAD_X) {
       viewportEl.scrollLeft = Math.max(0, itemRight - vpWidth + TRACK_PAD_X);
     }
-  }, [activeGroupId, groups, collapsed, viewportEl]);
+  }, [activeGroupId, groups, viewportEl]);
 
   const handleSelectGroup = useCallback(
     (cover: OutputItem) => {
@@ -261,19 +278,22 @@ export const GalleryStrip = memo(function GalleryStrip({
       : `${groups.length}`;
 
   return (
-    <div className={`${styles.strip} ${collapsed ? styles.collapsed : ""}`}>
+    <div className={styles.strip}>
       <div className={styles.bar}>
-        <Tooltip content={messages.stage.toggleGallery}>
+        <Tooltip content={messages.stage.expandGallery}>
           <button
             type="button"
             className={styles.titleBtn}
-            onClick={() => setCollapsed((v) => !v)}
-            aria-expanded={!collapsed}
+            onClick={onExpandGallery}
+            disabled={!onExpandGallery}
+            data-testid="expand-gallery-btn"
           >
             <IconFilmstrip size={13} />
             <span>{messages.stage.galleryTitle}</span>
             <span className={styles.count}>{countLabel}</span>
-            <IconChevronDown size={13} className={styles.chevron} />
+            {onExpandGallery && (
+              <IconChevronUp size={13} className={styles.chevron} />
+            )}
           </button>
         </Tooltip>
 
@@ -289,46 +309,37 @@ export const GalleryStrip = memo(function GalleryStrip({
         </Button>
       </div>
 
-      <div
-        className={styles.tray}
-        data-state={collapsed ? "closed" : "open"}
-        aria-hidden={collapsed}
-      >
-        <div className={styles.trayInner}>
-          {trayMounted && (
-            <ScrollArea
-              orientation="horizontal"
-              className={styles.trackScroll}
-              contentClassName={styles.trackContent}
-              viewportRef={setViewportEl}
-            >
-              {groups.length === 0 ? (
-                <div className={styles.empty}>{messages.stage.galleryEmpty}</div>
-              ) : (
-                <div className={styles.trackSpacer} style={{ width: totalWidth }}>
-                  <div
-                    className={styles.trackWindow}
-                    style={{ transform: `translate3d(${offsetX}px, 0, 0)` }}
-                  >
-                    {visibleGroups.map((group) => (
-                      <GalleryThumb
-                        key={group.id}
-                        baseUrl={baseUrl}
-                        group={group}
-                        active={activeGroupId === group.id}
-                        disabled={collapsed}
-                        batchTooltipPrefix={fmt(messages.stage.batchBadgeTooltip, {
-                          count: group.items.length,
-                        })}
-                        onSelect={handleSelectGroup}
-                      />
-                    ))}
-                  </div>
-                </div>
-              )}
-            </ScrollArea>
+      <div className={styles.tray}>
+        <ScrollArea
+          orientation="horizontal"
+          className={styles.trackScroll}
+          contentClassName={styles.trackContent}
+          viewportRef={setViewportEl}
+        >
+          {groups.length === 0 ? (
+            <div className={styles.empty}>{messages.stage.galleryEmpty}</div>
+          ) : (
+            <div className={styles.trackSpacer} style={{ width: totalWidth }}>
+              <div
+                className={styles.trackWindow}
+                style={{ transform: `translate3d(${offsetX}px, 0, 0)` }}
+              >
+                {visibleGroups.map((group) => (
+                  <GalleryThumb
+                    key={group.id}
+                    baseUrl={baseUrl}
+                    group={group}
+                    active={activeGroupId === group.id}
+                    batchTooltipPrefix={fmt(messages.stage.batchBadgeTooltip, {
+                      count: group.items.length,
+                    })}
+                    onSelect={handleSelectGroup}
+                  />
+                ))}
+              </div>
+            </div>
           )}
-        </div>
+        </ScrollArea>
       </div>
     </div>
   );

@@ -1,0 +1,629 @@
+@use "../styles/tokens" as *;
+
+.gallery {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: $bg-canvas;
+  contain: layout style;
+}
+
+.header {
+  padding: 10px 16px;
+  border-bottom: 1px solid $border-hairline;
+  background: $bg-surface;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.headerLeft {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.titleGroup {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: $text-primary;
+  font-size: $text-md;
+  font-weight: 600;
+}
+
+.countBadge {
+  font-family: $font-mono;
+  font-size: $text-xs;
+  font-weight: 500;
+  color: $text-tertiary;
+  padding: 2px 7px;
+  border-radius: $radius-pill;
+  background: $bg-subtle;
+  border: 1px solid $border-hairline;
+}
+
+.headerControls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.searchWrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 256px;
+  max-width: 100%;
+}
+
+.searchIcon {
+  position: absolute;
+  left: 9px;
+  color: $text-tertiary;
+  pointer-events: none;
+}
+
+.searchInput {
+  width: 100%;
+  height: 30px;
+  padding: 0 10px 0 28px;
+  border-radius: $radius-sm;
+  border: 1px solid $border-subtle;
+  background: $bg-input;
+  color: $text-primary;
+  font-size: $text-sm;
+  line-height: normal;
+  transition: border-color $dur-fast $ease-out, box-shadow $dur-fast $ease-out;
+
+  &::placeholder {
+    color: $text-tertiary;
+  }
+
+  &:focus {
+    @include input-focus;
+  }
+}
+
+.searchInputWithClear {
+  padding-right: 26px;
+}
+
+.searchClear {
+  position: absolute;
+  right: 4px;
+  border: 0;
+  background: transparent;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  color: $text-tertiary;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+
+  &:hover {
+    color: $text-primary;
+    background: $bg-hover;
+  }
+}
+
+.selectControl {
+  min-width: 112px;
+}
+
+.selectTrigger {
+  height: 30px;
+  font-size: $text-sm;
+}
+
+.favFilterBtn {
+  height: 30px;
+  padding: 0 11px;
+  border-radius: $radius-sm;
+  border: 1px solid $border-subtle;
+  background: $bg-input;
+  color: $text-secondary;
+  font-size: $text-sm;
+  font-weight: 500;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  transition:
+    border-color $dur-fast $ease-out,
+    background $dur-fast $ease-out,
+    color $dur-fast $ease-out;
+
+  &:hover {
+    border-color: $border-strong;
+    color: $text-primary;
+  }
+}
+
+.favFilterActive {
+  border-color: rgba(240, 82, 108, 0.45);
+  background: rgba(240, 82, 108, 0.12);
+  color: #f4667d;
+
+  &:hover {
+    border-color: rgba(240, 82, 108, 0.65);
+    color: #ff7a90;
+  }
+}
+
+.densityGroup {
+  height: 30px;
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: $radius-sm;
+  background: $bg-input;
+  border: 1px solid $border-subtle;
+}
+
+.densityBtn {
+  border: 0;
+  background: transparent;
+  min-width: 24px;
+  height: 24px;
+  padding: 0 6px;
+  border-radius: $radius-xs;
+  color: $text-tertiary;
+  font-size: $text-xs;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  transition: background $dur-fast $ease-out, color $dur-fast $ease-out;
+
+  &:hover {
+    color: $text-primary;
+  }
+}
+
+.densityActive {
+  background: $bg-elevated;
+  color: $text-primary;
+  box-shadow: $shadow-sm;
+}
+
+.batchBar {
+  padding: 8px 16px;
+  border-bottom: 1px solid $border-hairline;
+  background: $bg-subtle;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.batchLeft,
+.batchActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.batchCount {
+  font-size: $text-xs;
+  font-weight: 600;
+  color: $text-primary;
+  margin-right: 4px;
+}
+
+.scroll {
+  flex: 1;
+  min-height: 0;
+}
+
+.scrollContent {
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.sectionHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.sectionTitle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: $text-sm;
+  font-weight: 600;
+  color: $text-secondary;
+}
+
+.sectionCount {
+  font-family: $font-mono;
+  font-size: $text-xs;
+  font-weight: 500;
+  color: $text-tertiary;
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(var(--card-min, 192px), 1fr));
+  gap: 12px;
+}
+
+.card {
+  position: relative;
+  border-radius: $radius-md;
+  background: $bg-surface;
+  border: 1.5px solid $border-hairline;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  cursor: pointer;
+  content-visibility: auto;
+  contain-intrinsic-size: 200px 248px;
+  transition:
+    border-color $dur-fast $ease-out,
+    transform $dur-fast $ease-out,
+    box-shadow $dur-fast $ease-out;
+
+  &:hover {
+    border-color: $border-strong;
+    transform: translateY(-2px);
+    box-shadow: $shadow-md;
+
+    .checkBtn,
+    .favSlot {
+      opacity: 1;
+    }
+  }
+}
+
+.cardActive {
+  border-color: $accent;
+  box-shadow: 0 0 0 2px $accent-soft;
+}
+
+.cardSelected {
+  border-color: $accent;
+  box-shadow: 0 0 0 2px $accent-soft;
+
+  .checkBtn {
+    opacity: 1;
+  }
+}
+
+.cardBatchStack {
+  box-shadow:
+    0 -2px 0 -0.5px $border-strong,
+    0 3px 0 -1.5px $bg-surface,
+    0 4px 0 -1.5px $border-subtle;
+
+  &:hover {
+    box-shadow:
+      0 -3px 0 -0.5px $accent,
+      $shadow-md;
+  }
+}
+
+.cardBatchMember {
+  border-color: rgba(124, 134, 255, 0.32);
+  @include motion-media;
+}
+
+.cardBatchCollapse {
+  padding: 0;
+  text-align: left;
+  font: inherit;
+  border-style: dashed;
+  border-color: rgba(124, 134, 255, 0.45);
+  @include motion-step;
+
+  &:hover {
+    border-style: solid;
+    border-color: $accent;
+
+    .collapseIconRing {
+      background: $accent;
+      border-color: $accent;
+      color: $text-on-accent;
+      transform: scale(1.06);
+    }
+
+    .collapseBlurImg {
+      transform: scale(1.16);
+    }
+  }
+
+  @include motion-press(0.985);
+}
+
+.collapseBlurImg {
+  filter: blur(11px) saturate(1.15) brightness(0.75);
+  transform: scale(1.12);
+  transition: transform 240ms $ease-out;
+}
+
+.collapseOverlay {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  background: rgba(10, 10, 16, 0.42);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding: 12px;
+  color: #f4f4f6;
+}
+
+.collapseIconRing {
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.14);
+  backdrop-filter: blur(10px);
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  color: #ffffff;
+  display: grid;
+  place-items: center;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28);
+  transition:
+    background $dur-fast $ease-out,
+    border-color $dur-fast $ease-out,
+    color $dur-fast $ease-out,
+    transform $dur-fast $ease-out;
+}
+
+.collapseTitle {
+  font-size: $text-sm;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+}
+
+.collapseCount {
+  font-family: $font-mono;
+  font-size: $text-xs;
+  font-weight: 500;
+  color: rgba(244, 244, 246, 0.82);
+  padding: 2px 8px;
+  border-radius: $radius-pill;
+  background: rgba(10, 10, 16, 0.45);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+.mediaWrap {
+  position: relative;
+  aspect-ratio: 1 / 1;
+  background: $bg-input;
+  overflow: hidden;
+
+  img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+    user-select: none;
+  }
+}
+
+.thumbHidden {
+  visibility: hidden;
+}
+
+.cardAnchorHidden {
+  .checkBtn,
+  .favSlot,
+  .batchStackBadge,
+  .batchMemberBadge {
+    opacity: 0 !important;
+    pointer-events: none;
+  }
+}
+
+.checkBtn {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  z-index: 2;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: 7px;
+  border: 1.5px solid rgba(255, 255, 255, 0.65);
+  background: rgba(10, 10, 14, 0.58);
+  backdrop-filter: blur(6px);
+  color: #fff;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  opacity: 0;
+  transition:
+    opacity $dur-fast $ease-out,
+    background $dur-fast $ease-out,
+    border-color $dur-fast $ease-out;
+}
+
+.checkBtnVisible {
+  opacity: 1;
+}
+
+.checkBtnChecked {
+  opacity: 1;
+  background: $accent;
+  border-color: $accent;
+  color: $text-on-accent;
+}
+
+.checkBtnPartial {
+  opacity: 1;
+  background: rgba(10, 10, 14, 0.72);
+  border-color: $accent;
+}
+
+.partialDash {
+  width: 9px;
+  height: 2px;
+  border-radius: 1px;
+  background: $accent;
+  display: block;
+}
+
+.batchStackBadge {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  z-index: 2;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: $radius-pill;
+  background: rgba(10, 10, 14, 0.78);
+  backdrop-filter: blur(8px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #f4f4f6;
+  font-family: $font-mono;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  pointer-events: none;
+}
+
+.batchMemberBadge {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  z-index: 2;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: $radius-pill;
+  background: rgba(10, 10, 14, 0.72);
+  backdrop-filter: blur(8px);
+  border: 1px solid rgba(124, 134, 255, 0.38);
+  color: #f4f4f6;
+  font-family: $font-mono;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  pointer-events: none;
+}
+
+.batchFootLeft {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.batchExpandChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: $text-xs;
+  font-weight: 500;
+  color: $text-secondary;
+  white-space: nowrap;
+}
+
+.batchMaxRating {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  font-family: $font-mono;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #f59e0b;
+}
+
+.favSlot {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 2;
+  opacity: 0;
+  transition: opacity $dur-fast $ease-out;
+}
+
+.favSlotVisible {
+  opacity: 1;
+}
+
+.cardMeta {
+  padding: 8px 9px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.cardTopRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.cardName {
+  font-size: $text-xs;
+  font-weight: 500;
+  color: $text-primary;
+  @include truncate;
+}
+
+.cardDims {
+  font-family: $font-mono;
+  font-size: 10.5px;
+  color: $text-tertiary;
+  flex-shrink: 0;
+}
+
+.cardFootRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.recipeTag {
+  font-family: $font-mono;
+  font-size: 10px;
+  color: $text-tertiary;
+  @include truncate;
+}
+
+.emptyState {
+  margin: auto;
+  padding: 48px 20px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  text-align: center;
+  color: $text-tertiary;
+  font-size: $text-sm;
+}

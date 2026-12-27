@@ -33,8 +33,17 @@ $tray-height: 76px;
   cursor: pointer;
   transition: color $dur-fast $ease-out;
 
-  &:hover {
+  &:hover:not(:disabled) {
     color: $text-primary;
+
+    .chevron {
+      color: $text-primary;
+      transform: translateY(-1px);
+    }
+  }
+
+  &:disabled {
+    cursor: default;
   }
 }
 
@@ -46,48 +55,15 @@ $tray-height: 76px;
 
 .chevron {
   color: $text-tertiary;
-  transition: transform $dur-normal $ease-out;
+  transition:
+    transform $dur-fast $ease-out,
+    color $dur-fast $ease-out;
 }
 
-.collapsed .chevron {
-  transform: rotate(180deg);
-}
-
-// Fixed-height animated container: avoids CSS Grid intrinsic-size recalculation
-// and keeps the inner ScrollArea at constant 76px height so ResizeObserver never
-// fires during collapse/expand transitions.
 .tray {
   height: $tray-height;
   overflow: hidden;
   contain: layout style paint;
-  transition: height 190ms $ease-out;
-
-  &[data-state="closed"] {
-    height: 0;
-    pointer-events: none;
-  }
-}
-
-.trayInner {
-  height: $tray-height;
-  opacity: 1;
-  transform: translate3d(0, 0, 0);
-  visibility: visible;
-  will-change: transform, opacity;
-  transition:
-    opacity 170ms $ease-out,
-    transform 190ms $ease-out,
-    visibility 0s linear 0s;
-}
-
-.tray[data-state="closed"] .trayInner {
-  opacity: 0;
-  transform: translate3d(0, 6px, 0);
-  visibility: hidden;
-  transition:
-    opacity 140ms $ease-out,
-    transform 170ms $ease-out,
-    visibility 0s linear 190ms;
 }
 
 .trackScroll {
@@ -167,6 +143,42 @@ $tray-height: 76px;
       0 -2px 0 -0.5px $accent,
       0 0 0 2px $accent-soft;
   }
+}
+
+.metaBadges {
+  position: absolute;
+  left: 3px;
+  top: 3px;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  pointer-events: none;
+}
+
+.favDot {
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  background: rgba(10, 10, 14, 0.72);
+  color: #f43f5e;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.rateBadge {
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 5px;
+  background: rgba(10, 10, 14, 0.74);
+  color: #f59e0b;
+  font-family: $font-mono;
+  font-size: 9.5px;
+  font-weight: 600;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
 }
 
 .batchBadge {

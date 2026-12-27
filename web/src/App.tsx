@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { LoadRecipePayload, OutputItem } from "./client";
+import type { LoadRecipePayload, OutputItem, OutputMetaPatch } from "./client";
 import { CanvasStage } from "./components/CanvasStage";
 import { ComposerPanel } from "./components/ComposerPanel";
 import { HeaderBar } from "./components/HeaderBar";
-import { Lightbox } from "./components/Lightbox";
+import { Lightbox, type FlipRect } from "./components/Lightbox";
 import { RecipeConfigModal } from "./components/RecipeConfigModal";
 import { WorkflowDrawer } from "./components/WorkflowDrawer";
 import { useGeneration } from "./hooks/useGeneration";
@@ -56,6 +56,7 @@ export function App() {
   const [globalDragOver, setGlobalDragOver] = useState(false);
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const [lightboxMounted, setLightboxMounted] = useState(false);
+  const [galleryExpanded, setGalleryExpanded] = useState(false);
   const [pendingAfterLightbox, setPendingAfterLightbox] = useState<{
     openComposer: boolean;
     openConfig: boolean;
@@ -65,6 +66,7 @@ export function App() {
 
   const importInputRef = useRef<HTMLInputElement>(null);
   const canvasImageRef = useRef<HTMLImageElement | null>(null);
+  const galleryAnchorGetterRef = useRef<((filename: string) => FlipRect | null) | null>(null);
 
   const gen = useGeneration({
     client: studio.client,
@@ -301,6 +303,98 @@ export function App() {
     }
   };
 
+  const handleUpdateOutputMeta = useCallback(
+    async (filename: string, patch: OutputMetaPatch) => {
+      studio.setOutputs((prev) =>
+        prev.map((it) =>
+          it.filename === filename
+            ? {
+                ...it,
+                favorite: patch.favorite !== undefined ? patch.favorite : it.favorite,
+                rating: patch.rating !== undefined ? patch.rating : it.rating,
+              }
+            : it,
+        ),
+      );
+      try {
+        const res = await studio.client.updateOutputMeta(filename, patch);
+        studio.setOutputs((prev) =>
+          prev.map((it) =>
+            it.filename === res.filename
+              ? { ...it, favorite: res.favorite, rating: res.rating }
+              : it,
+          ),
+        );
+      } catch (err) {
+        void studio.loadOutputs();
+        pushToast(
+          "error",
+          err instanceof Error ? err.message : messages.gallery.updateMetaFailed,
+        );
+      }
+    },
+    [messages.gallery.updateMetaFailed, pushToast, studio],
+  );
+
+  const handleUpdateOutputsMetaBatch = useCallback(
+    async (filenames: string[], patch: OutputMetaPatch) => {
+      if (filenames.length === 0) return;
+      const targetSet = new Set(filenames);
+      studio.setOutputs((prev) =>
+        prev.map((it) =>
+          targetSet.has(it.filename)
+            ? {
+                ...it,
+                favorite: patch.favorite !== undefined ? patch.favorite : it.favorite,
+                rating: patch.rating !== undefined ? patch.rating : it.rating,
+              }
+            : it,
+        ),
+      );
+      try {
+        const res = await studio.client.updateOutputsMetaBatch(filenames, patch);
+        const updatedSet = new Set(res.filenames);
+        studio.setOutputs((prev) =>
+          prev.map((it) =>
+            updatedSet.has(it.filename)
+              ? {
+                  ...it,
+                  favorite:
+                    typeof res.favorite === "boolean" ? res.favorite : it.favorite,
+                  rating: typeof res.rating === "number" ? res.rating : it.rating,
+                }
+              : it,
+          ),
+        );
+        if (patch.favorite !== undefined) {
+          pushToast(
+            "info",
+            fmt(
+              patch.favorite
+                ? messages.gallery.updatedFavoriteBatch
+                : messages.gallery.updatedUnfavoriteBatch,
+              { count: res.updated_count || filenames.length },
+            ),
+          );
+        }
+      } catch (err) {
+        void studio.loadOutputs();
+        pushToast(
+          "error",
+          err instanceof Error ? err.message : messages.gallery.updateMetaFailed,
+        );
+      }
+    },
+    [
+      fmt,
+      messages.gallery.updateMetaFailed,
+      messages.gallery.updatedFavoriteBatch,
+      messages.gallery.updatedUnfavoriteBatch,
+      pushToast,
+      studio,
+    ],
+  );
+
   const handleReuseParams = (item: OutputItem) => {
     const plan = buildReusePlan(
       item.meta,
@@ -466,9 +560,19 @@ export function App() {
           baseUrl={studio.backendUrl}
           items={studio.outputs}
           selected={studio.selectedItem}
+          client={studio.client}
+          canTranslate={
+            studio.connectionState === "online" &&
+            !gen.isGenerating &&
+            !promptAssist.isPolishing
+          }
+          onToast={pushToast}
           isGenerating={gen.isGenerating}
           hideImage={lightboxOpen || lightboxMounted}
+          galleryExpanded={galleryExpanded}
           imageRef={canvasImageRef}
+          galleryAnchorGetterRef={galleryAnchorGetterRef}
+          onSetGalleryExpanded={setGalleryExpanded}
           onSelect={handleSelectOutput}
           onRefresh={handleRefreshOutputs}
           onZoom={() => {
@@ -476,10 +580,17 @@ export function App() {
             setPendingAfterLightbox(null);
             setLightboxOpen(true);
           }}
+          onZoomItem={(item) => {
+            studio.setSelectedFilename(item.filename);
+            setPendingAfterLightbox(null);
+            setLightboxOpen(true);
+          }}
           onCopy={(item) => void handleCopy(item)}
           onSaveAs={(item) => void handleSaveAs(item)}
           onDelete={handleDelete}
           onDeleteBatch={handleDeleteBatch}
+          onUpdateOutputMeta={handleUpdateOutputMeta}
+          onUpdateOutputsMetaBatch={handleUpdateOutputsMetaBatch}
           onReuseParams={handleReuseParams}
           onCopyText={handleCopyText}
         />
@@ -537,13 +648,19 @@ export function App() {
           !promptAssist.isPolishing
         }
         onToast={pushToast}
-        getAnchorRect={() => canvasImageRef.current?.getBoundingClientRect() ?? null}
+        getAnchorRect={(item) => {
+          if (galleryExpanded) {
+            return galleryAnchorGetterRef.current?.(item.filename) ?? null;
+          }
+          return canvasImageRef.current?.getBoundingClientRect() ?? null;
+        }}
         onMountedChange={setLightboxMounted}
         onSelect={(item) => studio.setSelectedFilename(item.filename)}
         onClose={() => setLightboxOpen(false)}
         onCopy={(item) => void handleCopy(item)}
         onSaveAs={(item) => void handleSaveAs(item)}
         onDelete={handleDelete}
+        onUpdateOutputMeta={handleUpdateOutputMeta}
         onReuseParams={handleReuseParams}
         onCopyText={handleCopyText}
       />

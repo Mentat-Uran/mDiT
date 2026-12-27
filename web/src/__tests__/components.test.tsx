@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -11,7 +11,11 @@ import { CanvasStage } from "../components/CanvasStage";
 import { ComposerPanel } from "../components/ComposerPanel";
 import { computeVisibleThumbRange, GalleryStrip } from "../components/GalleryStrip";
 import { HeaderBar } from "../components/HeaderBar";
-import { computeFlipTransformFromRects, Lightbox } from "../components/Lightbox";
+import {
+  computeFlipStateFromRects,
+  computeFlipTransformFromRects,
+  Lightbox,
+} from "../components/Lightbox";
 import { RecipeConfigModal } from "../components/RecipeConfigModal";
 import { WorkflowDrawer } from "../components/WorkflowDrawer";
 import { I18nProvider, type Locale } from "../i18n";
@@ -642,7 +646,8 @@ describe("Modular Studio UI components & i18n", () => {
 
       // Clicking Next while zoomed MUST NOT be swallowed by viewport pointer capture
       const nextBtn = screen.getByLabelText("Next (Right)");
-      const viewportEl = nextBtn.parentElement!;
+      const lbImg = screen.getByAltText("first.png");
+      const viewportEl = lbImg.closest("[class*='viewport']") as HTMLDivElement;
       const captureSpy = vi.fn();
       viewportEl.setPointerCapture = captureSpy;
       fireEvent.pointerDown(nextBtn, { button: 0, pointerId: 1 });
@@ -652,6 +657,47 @@ describe("Modular Studio UI components & i18n", () => {
       expect(onSelect).toHaveBeenCalledWith(item2);
       // Switching images immediately resets back to Fit mode
       expect(screen.queryByText("100%")).toBeNull();
+
+      // Double-clicking blank area does NOT zoom; double-clicking image toggles 1:1
+      fireEvent.doubleClick(viewportEl);
+      expect(screen.queryByText("100%")).toBeNull();
+      fireEvent.doubleClick(lbImg);
+      expect(screen.getByText("100%")).toBeInTheDocument();
+
+      // Dragging only starts when pointerDown is on the image itself, not on blank space
+      fireEvent(viewportEl, new MouseEvent("pointerdown", { bubbles: true, button: 0 }));
+      expect(captureSpy).not.toHaveBeenCalled();
+      fireEvent(lbImg, new MouseEvent("pointerdown", { bubbles: true, button: 0 }));
+      expect(captureSpy).toHaveBeenCalledTimes(1);
+      fireEvent(viewportEl, new MouseEvent("pointerup", { bubbles: true, button: 0 }));
+
+      // Clicking inside the image does NOT close, while clicking blank area closes
+      const onCloseSpy = vi.fn();
+      rerender(
+        <ThemeProvider>
+          <I18nProvider initialLocale="en">
+            <Lightbox
+              open={true}
+              baseUrl=""
+              items={[item1, item2]}
+              current={item1}
+              onSelect={onSelect}
+              onClose={onCloseSpy}
+              onCopy={vi.fn()}
+              onSaveAs={vi.fn()}
+              onDelete={vi.fn().mockResolvedValue(undefined)}
+              onReuseParams={vi.fn()}
+              onCopyText={vi.fn()}
+            />
+          </I18nProvider>
+        </ThemeProvider>,
+      );
+      fireEvent.pointerDown(screen.getByAltText("first.png"), { button: 0 });
+      fireEvent.click(screen.getByAltText("first.png"));
+      expect(onCloseSpy).not.toHaveBeenCalled();
+      fireEvent.pointerDown(viewportEl, { button: 0 });
+      fireEvent.click(viewportEl);
+      expect(onCloseSpy).toHaveBeenCalledTimes(1);
 
       // Close runs reverse FLIP via WAAPI
       const beforeClose = animateCalls.length;
@@ -839,73 +885,61 @@ describe("Modular Studio UI components & i18n", () => {
     }
   });
 
-  it("GalleryStrip virtualizes large history, uses thumb_url, and unmounts tray after collapse", () => {
-    vi.useFakeTimers();
-    try {
-      expect(computeVisibleThumbRange(0, 680, 200)).toEqual({ start: 0, end: 14 });
-      expect(computeVisibleThumbRange(3400, 680, 200)).toEqual({ start: 45, end: 64 });
+  it("GalleryStrip virtualizes large history, uses thumb_url, and triggers gallery expansion from its header button", () => {
+    expect(computeVisibleThumbRange(0, 680, 200)).toEqual({ start: 0, end: 14 });
+    expect(computeVisibleThumbRange(3400, 680, 200)).toEqual({ start: 45, end: 64 });
 
-      const items: OutputItem[] = Array.from({ length: 120 }, (_, i) => ({
-        filename: `img_${String(i).padStart(3, "0")}.png`,
-        url: `/v1/outputs/img_${String(i).padStart(3, "0")}.png`,
-        thumb_url: `/v1/outputs/img_${String(i).padStart(3, "0")}.png?thumb=160&v=${1000 + i}`,
-        mime_type: "image/png",
-        size_bytes: 12_000_000,
-        width: 3840,
-        height: 2160,
-        modified_ms: 1000 + i,
-        meta: null,
-      }));
+    const items: OutputItem[] = Array.from({ length: 120 }, (_, i) => ({
+      filename: `img_${String(i).padStart(3, "0")}.png`,
+      url: `/v1/outputs/img_${String(i).padStart(3, "0")}.png`,
+      thumb_url: `/v1/outputs/img_${String(i).padStart(3, "0")}.png?thumb=160&v=${1000 + i}`,
+      mime_type: "image/png",
+      size_bytes: 12_000_000,
+      width: 3840,
+      height: 2160,
+      modified_ms: 1000 + i,
+      meta: null,
+    }));
 
-      const onSelect = vi.fn();
-      const { container } = wrap(
-        <GalleryStrip
-          baseUrl=""
-          items={items}
-          selected={items[0]}
-          onSelect={onSelect}
-          onRefresh={vi.fn()}
-        />,
-        "en",
-      );
+    const onSelect = vi.fn();
+    const onExpandGallery = vi.fn();
+    const { container } = wrap(
+      <GalleryStrip
+        baseUrl=""
+        items={items}
+        selected={items[0]}
+        onSelect={onSelect}
+        onRefresh={vi.fn()}
+        onExpandGallery={onExpandGallery}
+      />,
+      "en",
+    );
 
-      // Virtualized: renders only a small slice of the 120 items
-      const initialImgs = Array.from(container.querySelectorAll("img"));
-      expect(initialImgs.length).toBeGreaterThan(0);
-      expect(initialImgs.length).toBeLessThan(30);
-      // Uses lightweight thumbnail URL instead of full-resolution URL
-      expect(initialImgs[0].getAttribute("src")).toBe(
-        "/v1/outputs/img_000.png?thumb=160&v=1000",
-      );
+    // Virtualized: renders only a small slice of the 120 items
+    const initialImgs = Array.from(container.querySelectorAll("img"));
+    expect(initialImgs.length).toBeGreaterThan(0);
+    expect(initialImgs.length).toBeLessThan(30);
+    // Uses lightweight thumbnail URL instead of full-resolution URL
+    expect(initialImgs[0].getAttribute("src")).toBe(
+      "/v1/outputs/img_000.png?thumb=160&v=1000",
+    );
 
-      // Scrolling shifts the rendered window instead of mounting all 120 images
-      const vp = initialImgs[0].closest("[class*='viewport']") as HTMLDivElement;
-      Object.defineProperty(vp, "clientWidth", { value: 680, configurable: true });
-      Object.defineProperty(vp, "scrollWidth", { value: 120 * 68 + 28, configurable: true });
-      vp.scrollLeft = 68 * 50;
-      fireEvent.scroll(vp);
+    // Scrolling shifts the rendered window instead of mounting all 120 images
+    const vp = initialImgs[0].closest("[class*='viewport']") as HTMLDivElement;
+    Object.defineProperty(vp, "clientWidth", { value: 680, configurable: true });
+    Object.defineProperty(vp, "scrollWidth", { value: 120 * 68 + 28, configurable: true });
+    vp.scrollLeft = 68 * 50;
+    fireEvent.scroll(vp);
 
-      const scrolledImgs = Array.from(container.querySelectorAll("img"));
-      expect(scrolledImgs.length).toBeLessThan(30);
-      expect(scrolledImgs.some((img) => img.alt === "img_050.png")).toBe(true);
-      expect(scrolledImgs.some((img) => img.alt === "img_000.png")).toBe(false);
+    const scrolledImgs = Array.from(container.querySelectorAll("img"));
+    expect(scrolledImgs.length).toBeLessThan(30);
+    expect(scrolledImgs.some((img) => img.alt === "img_050.png")).toBe(true);
+    expect(scrolledImgs.some((img) => img.alt === "img_000.png")).toBe(false);
 
-      // Collapsing unmounts thumbnails after exit transition and restores scroll on expand
-      const toggleBtn = screen.getByRole("button", { name: /History/i });
-      fireEvent.click(toggleBtn);
-      expect(toggleBtn).toHaveAttribute("aria-expanded", "false");
-      act(() => {
-        vi.advanceTimersByTime(220);
-      });
-      expect(container.querySelectorAll("img").length).toBe(0);
-
-      fireEvent.click(toggleBtn);
-      expect(toggleBtn).toHaveAttribute("aria-expanded", "true");
-      const restoredImgs = Array.from(container.querySelectorAll("img"));
-      expect(restoredImgs.some((img) => img.alt === "img_050.png")).toBe(true);
-    } finally {
-      vi.useRealTimers();
-    }
+    // Clicking the Gallery header button opens the expanded gallery directly
+    const expandBtn = screen.getByRole("button", { name: /Gallery/i });
+    fireEvent.click(expandBtn);
+    expect(onExpandGallery).toHaveBeenCalledTimes(1);
   });
 
   it("Batch grouping renders batch cards in History, right-side BatchRail switching, batch-first Lightbox nav, and Composer batch controls", async () => {
@@ -974,8 +1008,58 @@ describe("Modular Studio UI components & i18n", () => {
     );
 
     const rail = screen.getByTestId("batch-rail");
+    expect(rail).toHaveAttribute("data-hidden", "false");
     expect(rail.querySelectorAll("img")).toHaveLength(3);
     expect(rail).not.toHaveTextContent("1/3");
+
+    // While Lightbox is open/animating (hideImage=true), BatchRail fades out so
+    // the reverse-FLIP image never snaps from above the rail to below it.
+    rerender(
+      <ThemeProvider>
+        <I18nProvider initialLocale="en">
+          <CanvasStage
+            baseUrl=""
+            items={rawItems}
+            selected={a0}
+            isGenerating={false}
+            hideImage={true}
+            onSelect={onSelect}
+            onRefresh={vi.fn()}
+            onZoom={vi.fn()}
+            onCopy={vi.fn()}
+            onSaveAs={vi.fn()}
+            onDelete={vi.fn().mockResolvedValue(undefined)}
+            onDeleteBatch={onDeleteBatch}
+            onReuseParams={vi.fn()}
+            onCopyText={vi.fn()}
+          />
+        </I18nProvider>
+      </ThemeProvider>,
+    );
+    expect(screen.getByTestId("batch-rail")).toHaveAttribute("data-hidden", "true");
+    rerender(
+      <ThemeProvider>
+        <I18nProvider initialLocale="en">
+          <CanvasStage
+            baseUrl=""
+            items={rawItems}
+            selected={a0}
+            isGenerating={false}
+            hideImage={false}
+            onSelect={onSelect}
+            onRefresh={vi.fn()}
+            onZoom={vi.fn()}
+            onCopy={vi.fn()}
+            onSaveAs={vi.fn()}
+            onDelete={vi.fn().mockResolvedValue(undefined)}
+            onDeleteBatch={onDeleteBatch}
+            onReuseParams={vi.fn()}
+            onCopyText={vi.fn()}
+          />
+        </I18nProvider>
+      </ThemeProvider>,
+    );
+    expect(screen.getByTestId("batch-rail")).toHaveAttribute("data-hidden", "false");
     // Top info pill still shows batch position 1/3, and History strip header shows 3 groups (6 total images)
     expect(screen.getByText(/1\/3/)).toBeInTheDocument();
     expect(screen.getByText("3 (6)")).toBeInTheDocument();
@@ -1146,5 +1230,390 @@ describe("Modular Studio UI components & i18n", () => {
 
     const planMatched = buildReusePlan(imageMeta, recipes, "other/t2i", "other/t2i", {});
     expect(planMatched!.needsRecipeLoad).toBe(false);
+  });
+
+  it("CanvasStage & Lightbox support single-image rating/favorite and expanded GalleryGrid batch actions", async () => {
+    const items: OutputItem[] = [
+      {
+        filename: "sunset.png",
+        url: "/v1/outputs/sunset.png",
+        thumb_url: "/v1/outputs/sunset.png?thumb=160&v=2000",
+        mime_type: "image/png",
+        size_bytes: 2048,
+        width: 1024,
+        height: 1024,
+        modified_ms: 2000,
+        favorite: true,
+        rating: 4,
+        meta: {
+          recipe: "krea2/t2i",
+          residency: "dit_resident",
+          models: {
+            dit: "diffusion_models/krea2_turbo.safetensors",
+            loras: [{ path: "loras/detail.safetensors", strength: 0.6 }],
+          },
+          params: {
+            prompt: "sunset ocean secret prompt",
+            negative_prompt: "blurry",
+            steps: 8,
+            seed: 424242,
+          },
+          timings: { total_ms: 1520, denoise_ms: 1100 },
+        },
+      },
+      {
+        filename: "forest.png",
+        url: "/v1/outputs/forest.png",
+        thumb_url: "/v1/outputs/forest.png?thumb=160&v=1000",
+        mime_type: "image/png",
+        size_bytes: 2048,
+        width: 2048,
+        height: 1024,
+        modified_ms: 1000,
+        favorite: false,
+        rating: 2,
+        meta: { recipe: "flux3_klein/t2i", params: { prompt: "misty forest" } },
+      },
+    ];
+
+    const onUpdateMeta = vi.fn().mockResolvedValue(undefined);
+    const onUpdateMetaBatch = vi.fn().mockResolvedValue(undefined);
+    const onDeleteBatch = vi.fn().mockResolvedValue(undefined);
+    const onSetGalleryExpanded = vi.fn();
+
+    const { rerender } = wrap(
+      <CanvasStage
+        baseUrl=""
+        items={items}
+        selected={items[0]}
+        isGenerating={false}
+        galleryExpanded={false}
+        onSetGalleryExpanded={onSetGalleryExpanded}
+        onSelect={vi.fn()}
+        onRefresh={vi.fn()}
+        onZoom={vi.fn()}
+        onCopy={vi.fn()}
+        onSaveAs={vi.fn()}
+        onDelete={vi.fn().mockResolvedValue(undefined)}
+        onDeleteBatch={onDeleteBatch}
+        onUpdateOutputMeta={onUpdateMeta}
+        onUpdateOutputsMetaBatch={onUpdateMetaBatch}
+        onReuseParams={vi.fn()}
+        onCopyText={vi.fn()}
+      />,
+      "en",
+    );
+
+    // Top filename pill shows only filename (and batch index if in batch), NOT resolution/timing
+    const infoPill = screen.getByTestId("stage-info-pill");
+    expect(infoPill).toHaveTextContent("sunset.png");
+    expect(infoPill).not.toHaveTextContent("1024×1024");
+    expect(infoPill).not.toHaveTextContent("1.52 s");
+
+    // Clicking filename pill opens popover reusing Inspector content (including prompts & params)
+    fireEvent.click(infoPill);
+    expect(infoPill).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText("krea2/t2i")).toBeInTheDocument();
+    expect(screen.getByText("1024 × 1024")).toBeInTheDocument();
+    expect(screen.getByText("424242")).toBeInTheDocument();
+    expect(screen.getByText("detail.safetensors")).toBeInTheDocument();
+    expect(screen.getByText("1.52 s")).toBeInTheDocument();
+    expect(screen.getByText("sunset ocean secret prompt")).toBeInTheDocument();
+    expect(screen.getByText("blurry")).toBeInTheDocument();
+    fireEvent.click(infoPill);
+    expect(infoPill).toHaveAttribute("aria-expanded", "false");
+
+    // Preview bar shows rating & favorite controls and fires update callback
+    fireEvent.click(screen.getByLabelText("Rate 5 out of 5"));
+    expect(onUpdateMeta).toHaveBeenCalledWith("sunset.png", { rating: 5 });
+
+    fireEvent.click(screen.getByLabelText("Remove from favorites"));
+    expect(onUpdateMeta).toHaveBeenCalledWith("sunset.png", { favorite: false });
+
+    // Clicking expand gallery header button notifies parent
+    fireEvent.click(screen.getByTestId("expand-gallery-btn"));
+    expect(onSetGalleryExpanded).toHaveBeenCalledWith(true);
+
+    // Expanded GalleryGrid renders matrix cards, supports multi-select batch favorite & delete
+    rerender(
+      <ThemeProvider>
+        <I18nProvider initialLocale="en">
+          <CanvasStage
+            baseUrl=""
+            items={items}
+            selected={items[0]}
+            isGenerating={false}
+            galleryExpanded={true}
+            onSetGalleryExpanded={onSetGalleryExpanded}
+            onSelect={vi.fn()}
+            onRefresh={vi.fn()}
+            onZoom={vi.fn()}
+            onCopy={vi.fn()}
+            onSaveAs={vi.fn()}
+            onDelete={vi.fn().mockResolvedValue(undefined)}
+            onDeleteBatch={onDeleteBatch}
+            onUpdateOutputMeta={onUpdateMeta}
+            onUpdateOutputsMetaBatch={onUpdateMetaBatch}
+            onReuseParams={vi.fn()}
+            onCopyText={vi.fn()}
+          />
+        </I18nProvider>
+      </ThemeProvider>,
+    );
+
+    expect(screen.getByTestId("gallery-sheet")).toHaveAttribute("data-state", "open");
+    expect(screen.getByTestId("gallery-grid")).toBeInTheDocument();
+    expect(screen.getAllByAltText("sunset.png").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByAltText("forest.png").length).toBeGreaterThanOrEqual(1);
+
+    // Enter select mode, select all, batch favorite, and batch delete (2-step confirm)
+    fireEvent.click(screen.getByText("Select"));
+    fireEvent.click(screen.getByText("Select all"));
+    expect(screen.getByText("2 selected")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByText("Favorite"));
+    await waitFor(() =>
+      expect(onUpdateMetaBatch).toHaveBeenCalledWith(
+        ["sunset.png", "forest.png"],
+        { favorite: true },
+      ),
+    );
+
+    fireEvent.click(screen.getByText("Delete (2)"));
+    expect(onDeleteBatch).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByText("Confirm delete 2?"));
+    await waitFor(() => expect(onDeleteBatch).toHaveBeenCalledWith(items));
+
+    // Closing expanded gallery animates out symmetrically before unmounting
+    rerender(
+      <ThemeProvider>
+        <I18nProvider initialLocale="en">
+          <CanvasStage
+            baseUrl=""
+            items={items}
+            selected={items[0]}
+            isGenerating={false}
+            galleryExpanded={false}
+            onSetGalleryExpanded={onSetGalleryExpanded}
+            onSelect={vi.fn()}
+            onRefresh={vi.fn()}
+            onZoom={vi.fn()}
+            onCopy={vi.fn()}
+            onSaveAs={vi.fn()}
+            onDelete={vi.fn().mockResolvedValue(undefined)}
+            onDeleteBatch={onDeleteBatch}
+            onUpdateOutputMeta={onUpdateMeta}
+            onUpdateOutputsMetaBatch={onUpdateMetaBatch}
+            onReuseParams={vi.fn()}
+            onCopyText={vi.fn()}
+          />
+        </I18nProvider>
+      </ThemeProvider>,
+    );
+    const closingSheet = screen.getByTestId("gallery-sheet");
+    expect(closingSheet).toHaveAttribute("data-state", "closed");
+    fireEvent.animationEnd(closingSheet);
+    expect(screen.queryByTestId("gallery-sheet")).toBeNull();
+
+    // Lightbox inspector also exposes rating & favorite controls
+    onUpdateMeta.mockClear();
+    wrap(
+      <Lightbox
+        open={true}
+        baseUrl=""
+        items={items}
+        current={items[1]}
+        onSelect={vi.fn()}
+        onClose={vi.fn()}
+        onCopy={vi.fn()}
+        onSaveAs={vi.fn()}
+        onDelete={vi.fn().mockResolvedValue(undefined)}
+        onUpdateOutputMeta={onUpdateMeta}
+        onReuseParams={vi.fn()}
+        onCopyText={vi.fn()}
+      />,
+      "en",
+    );
+
+    const lbStars = screen.getAllByLabelText("Rate 3 out of 5");
+    fireEvent.click(lbStars[lbStars.length - 1]);
+    expect(onUpdateMeta).toHaveBeenCalledWith("forest.png", { rating: 3 });
+  });
+
+  it("GalleryGrid merges batches into stacked cards and expands/collapses them dynamically on click", () => {
+    const batchItems: OutputItem[] = [
+      {
+        filename: "batch_0.png",
+        url: "/v1/outputs/batch_0.png",
+        thumb_url: "/v1/outputs/batch_0.png?thumb=160&v=3000",
+        mime_type: "image/png",
+        size_bytes: 1024,
+        width: 1024,
+        height: 1024,
+        modified_ms: 3000,
+        meta: {
+          recipe: "krea2/t2i",
+          batch: { id: "grp1", index: 0, size: 2 },
+        },
+      },
+      {
+        filename: "batch_1.png",
+        url: "/v1/outputs/batch_1.png",
+        thumb_url: "/v1/outputs/batch_1.png?thumb=160&v=3000",
+        mime_type: "image/png",
+        size_bytes: 1024,
+        width: 1024,
+        height: 1024,
+        modified_ms: 3000,
+        meta: {
+          recipe: "krea2/t2i",
+          batch: { id: "grp1", index: 1, size: 2 },
+        },
+      },
+    ];
+
+    const onSelect = vi.fn();
+    const onSetGalleryExpanded = vi.fn();
+    wrap(
+      <CanvasStage
+        baseUrl=""
+        items={batchItems}
+        selected={batchItems[0]}
+        isGenerating={false}
+        galleryExpanded={true}
+        onSetGalleryExpanded={onSetGalleryExpanded}
+        onSelect={onSelect}
+        onRefresh={vi.fn()}
+        onZoom={vi.fn()}
+        onCopy={vi.fn()}
+        onSaveAs={vi.fn()}
+        onDelete={vi.fn().mockResolvedValue(undefined)}
+        onDeleteBatch={vi.fn().mockResolvedValue(undefined)}
+        onUpdateOutputMeta={vi.fn().mockResolvedValue(undefined)}
+        onUpdateOutputsMetaBatch={vi.fn().mockResolvedValue(undefined)}
+        onReuseParams={vi.fn()}
+        onCopyText={vi.fn()}
+      />,
+      "en",
+    );
+
+    // Initially merged into a single batch stack card; batch_1 is hidden inside gallery-grid
+    const grid = within(screen.getByTestId("gallery-grid"));
+    const stackCard = grid.getByTestId("gallery-batch-card-grp1");
+    expect(stackCard).toBeInTheDocument();
+    expect(grid.queryByAltText("batch_1.png")).toBeNull();
+
+    // Clicking the stack card dynamically expands it: original slot becomes a blurred
+    // pseudo collapse card followed by each individual image card
+    fireEvent.click(stackCard);
+    expect(onSetGalleryExpanded).not.toHaveBeenCalled();
+    expect(grid.queryByTestId("gallery-batch-card-grp1")).toBeNull();
+    const collapseCard = grid.getByTestId("gallery-batch-collapse-grp1");
+    expect(collapseCard).toBeInTheDocument();
+    expect(grid.getByAltText("batch_0.png")).toBeInTheDocument();
+    expect(grid.getByAltText("batch_1.png")).toBeInTheDocument();
+
+    // Clicking a single expanded card opens Lightbox directly without closing gallery
+    const onZoomItem = vi.fn();
+    const galleryAnchorGetterRef: {
+      current: ((filename: string) => import("../components/Lightbox").FlipRect | null) | null;
+    } = { current: null };
+
+    // Re-verify cover-crop FLIP computation for square gallery cards -> non-square lightbox
+    const coverFlip = computeFlipStateFromRects(
+      { left: 100, top: 100, width: 1280, height: 720 },
+      { left: 40, top: 60, width: 200, height: 200, fit: "cover", borderRadius: 10 },
+    );
+    expect(coverFlip).not.toBeNull();
+    expect(coverFlip!.transform).toContain("scale(0.27778)");
+    expect(coverFlip!.clipPath).toContain("inset(0.000% 21.875% 0.000% 21.875%");
+    expect(coverFlip!.fullClipPath).toBe("inset(0% 0% 0% 0% round 8px 8px 8px 8px)");
+
+    const onSetExpanded2 = vi.fn();
+    wrap(
+      <CanvasStage
+        baseUrl=""
+        items={[batchItems[0]]}
+        selected={batchItems[0]}
+        isGenerating={false}
+        galleryExpanded={true}
+        galleryAnchorGetterRef={galleryAnchorGetterRef}
+        onSetGalleryExpanded={onSetExpanded2}
+        onSelect={vi.fn()}
+        onRefresh={vi.fn()}
+        onZoom={vi.fn()}
+        onZoomItem={onZoomItem}
+        onCopy={vi.fn()}
+        onSaveAs={vi.fn()}
+        onDelete={vi.fn().mockResolvedValue(undefined)}
+        onDeleteBatch={vi.fn().mockResolvedValue(undefined)}
+        onUpdateOutputMeta={vi.fn().mockResolvedValue(undefined)}
+        onUpdateOutputsMetaBatch={vi.fn().mockResolvedValue(undefined)}
+        onReuseParams={vi.fn()}
+        onCopyText={vi.fn()}
+      />,
+      "en",
+    );
+    const grids = screen.getAllByTestId("gallery-grid");
+    const lastGrid = within(grids[grids.length - 1]);
+    fireEvent.click(lastGrid.getByAltText("batch_0.png"));
+    expect(onZoomItem).toHaveBeenCalledWith(batchItems[0]);
+    expect(onSetExpanded2).not.toHaveBeenCalled();
+
+    // Clicking the pseudo collapse card folds the batch back into the single stack card
+    fireEvent.click(collapseCard);
+    expect(grid.getByTestId("gallery-batch-card-grp1")).toBeInTheDocument();
+    expect(grid.queryByTestId("gallery-batch-collapse-grp1")).toBeNull();
+    expect(grid.queryByAltText("batch_1.png")).toBeNull();
+  });
+
+  it("GalleryGrid automatically scrolls to the currently selected image on open", () => {
+    const items: OutputItem[] = Array.from({ length: 6 }, (_, i) => ({
+      filename: `photo_${i}.png`,
+      url: `/v1/outputs/photo_${i}.png`,
+      mime_type: "image/png",
+      size_bytes: 1024,
+      width: 1024,
+      height: 1024,
+      modified_ms: 10_000 - i * 100,
+      meta: null,
+    }));
+
+    const scrollIntoViewMock = vi.fn();
+    const origScrollIntoView = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = scrollIntoViewMock;
+
+    try {
+      wrap(
+        <CanvasStage
+          baseUrl=""
+          items={items}
+          selected={items[4]}
+          isGenerating={false}
+          galleryExpanded={true}
+          onSetGalleryExpanded={vi.fn()}
+          onSelect={vi.fn()}
+          onRefresh={vi.fn()}
+          onZoom={vi.fn()}
+          onCopy={vi.fn()}
+          onSaveAs={vi.fn()}
+          onDelete={vi.fn().mockResolvedValue(undefined)}
+          onDeleteBatch={vi.fn().mockResolvedValue(undefined)}
+          onUpdateOutputMeta={vi.fn().mockResolvedValue(undefined)}
+          onUpdateOutputsMetaBatch={vi.fn().mockResolvedValue(undefined)}
+          onReuseParams={vi.fn()}
+          onCopyText={vi.fn()}
+        />,
+        "en",
+      );
+
+      expect(scrollIntoViewMock).toHaveBeenCalledTimes(1);
+      expect(scrollIntoViewMock).toHaveBeenCalledWith({
+        block: "center",
+        inline: "nearest",
+      });
+    } finally {
+      Element.prototype.scrollIntoView = origScrollIntoView;
+    }
   });
 });

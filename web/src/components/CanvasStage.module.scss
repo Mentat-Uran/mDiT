@@ -1,6 +1,7 @@
 @use "../styles/tokens" as *;
 
 .stage {
+  position: relative;
   flex: 1;
   min-width: 0;
   min-height: 0;
@@ -22,6 +23,25 @@
   contain: layout style;
   background-image: radial-gradient(var(--canvas-dot) 1px, transparent 1px);
   background-size: 22px 22px;
+  transition:
+    opacity 220ms $ease-out,
+    transform 240ms $ease-out;
+}
+
+.viewportRecessed {
+  opacity: 0.25;
+  transform: scale(0.985);
+  pointer-events: none;
+}
+
+.galleryLayer {
+  position: absolute;
+  inset: 0;
+  z-index: $z-floating + 5;
+  display: flex;
+  flex-direction: column;
+  background: $bg-canvas;
+  @include motion-sheet-up(240ms, 200ms);
 }
 
 .generatingBar {
@@ -32,7 +52,7 @@
   left: 0;
   right: 0;
   height: 2px;
-  z-index: $z-floating;
+  z-index: $z-floating + 10;
   background: $accent-soft;
   pointer-events: none;
 }
@@ -52,6 +72,7 @@
 }
 
 .infoPill,
+.ratingPill,
 .actionPill {
   pointer-events: auto;
   @include glass-panel;
@@ -61,12 +82,86 @@
   align-items: center;
 }
 
+.topRightPills {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  pointer-events: none;
+  flex-shrink: 0;
+}
+
+.ratingPill {
+  height: 34px;
+  padding: 0 8px 0 4px;
+  gap: 4px;
+}
+
+.pillSep {
+  width: 1px;
+  height: 14px;
+  background: $border-hairline;
+  margin-right: 2px;
+}
+
 .infoPill {
   height: 34px;
-  padding: 0 13px;
-  gap: 8px;
-  max-width: min(520px, 52vw);
+  padding: 0 10px 0 13px;
+  gap: 7px;
+  max-width: min(360px, 46vw);
   min-width: 0;
+  font: inherit;
+  cursor: pointer;
+  transition:
+    border-color $dur-fast $ease-out,
+    background $dur-fast $ease-out,
+    box-shadow $dur-fast $ease-out;
+
+  &:hover {
+    border-color: $border-strong;
+  }
+
+  @include motion-press(0.985);
+}
+
+.infoPillOpen {
+  border-color: $accent;
+  box-shadow:
+    0 0 0 2px $accent-soft,
+    $shadow-sm;
+
+  .infoChevron {
+    color: $text-primary;
+    transform: rotate(180deg);
+  }
+}
+
+.infoChevron {
+  flex-shrink: 0;
+  color: $text-tertiary;
+  transition:
+    transform $dur-normal $ease-out,
+    color $dur-fast $ease-out;
+}
+
+.infoPopoverScroll {
+  max-height: min(68vh, 540px);
+}
+
+.infoPopoverBody {
+  padding: 14px 16px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.infoPopoverFilename {
+  font-family: $font-mono;
+  font-size: $text-xs;
+  font-weight: 500;
+  color: $text-primary;
+  word-break: break-all;
+  padding-bottom: 8px;
+  border-bottom: 1px solid $border-hairline;
 }
 
 .filename {
@@ -183,6 +278,25 @@
   justify-content: center;
   gap: 6px;
   pointer-events: none;
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+  transition:
+    opacity 200ms $ease-out,
+    transform 220ms $ease-out;
+}
+
+.batchRailHidden {
+  opacity: 0;
+  transform: translate3d(8px, 0, 0);
+  transition:
+    opacity 120ms $ease-out,
+    transform 140ms $ease-out;
+
+  .batchNavBtn,
+  .batchRailScroll,
+  .batchItem {
+    pointer-events: none;
+  }
 }
 
 .batchNavBtn {

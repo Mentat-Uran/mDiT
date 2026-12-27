@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { LoraEntry, MditClient, OutputItem } from "../../client";
+import type { LoraEntry, MditClient, OutputItem, OutputMetaPatch } from "../../client";
+import { itemFavorite, itemRating } from "../../galleryView";
 import type { PushToast } from "../../hooks/useToasts";
 import { useI18n } from "../../i18n";
 import { formatBytes, formatDurationMs } from "../../imageActions";
@@ -27,31 +28,28 @@ import {
   LoraList,
   ScrollArea,
 } from "../../ui";
+import { FavoriteButton, StarRating } from "../ImageRatingBar";
 import styles from "../Lightbox.module.scss";
 
-export interface LightboxInspectorProps {
-  open: boolean;
-  isLightboxOpen: boolean;
+export interface ImageInspectorContentProps {
+  active: boolean;
   item: OutputItem;
   client?: MditClient;
   canTranslate?: boolean;
   onToast?: PushToast;
-  onReuseParams: (item: OutputItem) => void;
+  onUpdateOutputMeta?: (filename: string, patch: OutputMetaPatch) => Promise<void>;
   onCopyText: (label: string, text: string) => void;
-  onClose: () => void;
 }
 
-export function LightboxInspector({
-  open,
-  isLightboxOpen,
+export function ImageInspectorContent({
+  active,
   item,
   client,
   canTranslate = false,
   onToast,
-  onReuseParams,
+  onUpdateOutputMeta,
   onCopyText,
-  onClose,
-}: LightboxInspectorProps) {
+}: ImageInspectorContentProps) {
   const { locale, messages, timingLabel, residencyLabel } = useI18n();
   const meta = item.meta;
   const metaParams = meta?.params ?? null;
@@ -78,12 +76,12 @@ export function LightboxInspector({
     abortRef.current?.abort();
   }, [client]);
 
-  // Reset toggle & cancel in-flight translation when image, locale, or lightbox closes.
+  // Reset toggle & cancel in-flight translation when image, locale, or host closes.
   useEffect(() => {
     cancelTranslation();
     setShowTranslated(false);
     setStreamingText("");
-  }, [item.filename, locale, isLightboxOpen, cancelTranslation]);
+  }, [item.filename, locale, active, cancelTranslation]);
 
   useEffect(() => {
     return () => {
@@ -184,6 +182,232 @@ export function LightboxInspector({
     ? Object.entries(meta.timings).filter(([, v]) => typeof v === "number" && v > 0.01)
     : [];
 
+  return (
+    <>
+      <InspectorSection
+        title={messages.lightbox.fileAndRecipe}
+        end={
+          meta?.recipe ? (
+            <Badge tone="accent" mono>
+              {meta.recipe}
+            </Badge>
+          ) : undefined
+        }
+      >
+        <KvGrid>
+          <KvItem
+            label={messages.lightbox.resolution}
+            value={item.width && item.height ? `${item.width} × ${item.height}` : "-"}
+          />
+          <KvItem
+            label={messages.lightbox.sizeFormat}
+            value={`${formatBytes(item.size_bytes)} · ${item.mime_type
+              .replace("image/", "")
+              .toUpperCase()}`}
+          />
+          {meta?.residency && (
+            <KvItem
+              label={messages.lightbox.residency}
+              value={residencyLabel(meta.residency)}
+            />
+          )}
+          <KvItem
+            label={messages.lightbox.createdAt}
+            value={formatTimestamp(meta?.created_at_ms ?? item.modified_ms)}
+          />
+        </KvGrid>
+        {onUpdateOutputMeta && (
+          <div className={styles.ratingRow}>
+            <span className={styles.ratingLabel}>{messages.gallery.ratingLabel}</span>
+            <div className={styles.ratingControls}>
+              <StarRating
+                value={itemRating(item)}
+                size="md"
+                onChange={(next) =>
+                  void onUpdateOutputMeta(item.filename, { rating: next })
+                }
+              />
+              <FavoriteButton
+                active={itemFavorite(item)}
+                size="md"
+                onToggle={() =>
+                  void onUpdateOutputMeta(item.filename, {
+                    favorite: !itemFavorite(item),
+                  })
+                }
+              />
+            </div>
+          </div>
+        )}
+      </InspectorSection>
+
+      {!meta ? (
+        <div className={styles.emptyMeta}>{messages.lightbox.noMeta}</div>
+      ) : (
+        <>
+          {promptText && (
+            <InspectorSection
+              title={messages.lightbox.prompt}
+              end={
+                <div className={styles.promptHeadActions}>
+                  {client && (
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      active={showTranslated && !isTranslating}
+                      disabled={
+                        !isTranslating &&
+                        !showTranslated &&
+                        !canTranslate &&
+                        cachedTranslation === undefined
+                      }
+                      onClick={() => void handleToggleTranslate()}
+                    >
+                      {isTranslating
+                        ? messages.lightbox.stopTranslate
+                        : showTranslated
+                          ? messages.lightbox.showOriginalPrompt
+                          : messages.lightbox.translatePrompt}
+                    </Button>
+                  )}
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    onClick={() => onCopyText(messages.lightbox.prompt, displayedPrompt)}
+                  >
+                    {messages.common.copy}
+                  </Button>
+                </div>
+              }
+            >
+              <div
+                className={`${styles.promptBox} ${
+                  isTranslating ? styles.promptTranslating : ""
+                }`}
+              >
+                {displayedPrompt}
+              </div>
+            </InspectorSection>
+          )}
+
+          {negPromptText && (
+            <InspectorSection
+              title={messages.lightbox.negativePrompt}
+              end={
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  onClick={() =>
+                    onCopyText(messages.lightbox.negativePrompt, negPromptText)
+                  }
+                >
+                  {messages.common.copy}
+                </Button>
+              }
+            >
+              <div className={`${styles.promptBox} ${styles.promptNeg}`}>
+                {negPromptText}
+              </div>
+            </InspectorSection>
+          )}
+
+          {scalarParams.length > 0 && (
+            <InspectorSection
+              title={`${messages.lightbox.parameters} (${scalarParams.length})`}
+            >
+              <KvGrid>
+                {scalarParams.map(([k, v]) => (
+                  <KvItem
+                    key={k}
+                    label={messages.fields[k]?.label ?? k}
+                    value={formatParamValue(v)}
+                  />
+                ))}
+              </KvGrid>
+            </InspectorSection>
+          )}
+
+          {modelEntries.length > 0 && (
+            <InspectorSection title={messages.lightbox.models}>
+              <KvGrid>
+                {modelEntries.map(([k, v]) => {
+                  if (Array.isArray(v)) {
+                    const loras = (v as LoraEntry[]).map((l) => {
+                      const raw = l.path || l.name || "";
+                      return {
+                        label: shortPathName(raw),
+                        tooltip: raw,
+                        strength: l.strength,
+                      };
+                    });
+                    return (
+                      <div key={k} className={styles.kvFull}>
+                        <InspectorSection
+                          title={`${messages.modelSlots[k] ?? k} (${loras.length})`}
+                        >
+                          <LoraList items={loras} emptyLabel={messages.common.none} />
+                        </InspectorSection>
+                      </div>
+                    );
+                  }
+                  const raw = String(v ?? "");
+                  return (
+                    <KvItem
+                      key={k}
+                      full
+                      label={messages.modelSlots[k] ?? k}
+                      value={shortPathName(raw) || "-"}
+                      tooltip={raw || undefined}
+                    />
+                  );
+                })}
+              </KvGrid>
+            </InspectorSection>
+          )}
+
+          {timingEntries.length > 0 && (
+            <InspectorSection title={messages.lightbox.timings}>
+              <KvGrid>
+                {timingEntries.map(([k, v]) => (
+                  <KvItem key={k} label={timingLabel(k)} value={formatDurationMs(v)} />
+                ))}
+              </KvGrid>
+            </InspectorSection>
+          )}
+        </>
+      )}
+    </>
+  );
+}
+
+export interface LightboxInspectorProps {
+  open: boolean;
+  isLightboxOpen: boolean;
+  item: OutputItem;
+  client?: MditClient;
+  canTranslate?: boolean;
+  onToast?: PushToast;
+  onUpdateOutputMeta?: (filename: string, patch: OutputMetaPatch) => Promise<void>;
+  onReuseParams: (item: OutputItem) => void;
+  onCopyText: (label: string, text: string) => void;
+  onClose: () => void;
+}
+
+export function LightboxInspector({
+  open,
+  isLightboxOpen,
+  item,
+  client,
+  canTranslate = false,
+  onToast,
+  onUpdateOutputMeta,
+  onReuseParams,
+  onCopyText,
+  onClose,
+}: LightboxInspectorProps) {
+  const { messages } = useI18n();
+  const meta = item.meta;
+  const metaParams = meta?.params ?? null;
   const canReuse = Boolean(metaParams && Object.keys(metaParams).length > 0);
   const requestJson = buildExportableRequestJson(meta);
 
@@ -201,168 +425,15 @@ export function LightboxInspector({
         className={styles.sideScroll}
         contentClassName={styles.sideScrollContent}
       >
-        <InspectorSection
-          title={messages.lightbox.fileAndRecipe}
-          end={
-            meta?.recipe ? (
-              <Badge tone="accent" mono>
-                {meta.recipe}
-              </Badge>
-            ) : undefined
-          }
-        >
-          <KvGrid>
-            <KvItem
-              label={messages.lightbox.resolution}
-              value={item.width && item.height ? `${item.width} × ${item.height}` : "-"}
-            />
-            <KvItem
-              label={messages.lightbox.sizeFormat}
-              value={`${formatBytes(item.size_bytes)} · ${item.mime_type
-                .replace("image/", "")
-                .toUpperCase()}`}
-            />
-            {meta?.residency && (
-              <KvItem
-                label={messages.lightbox.residency}
-                value={residencyLabel(meta.residency)}
-              />
-            )}
-            <KvItem
-              label={messages.lightbox.createdAt}
-              value={formatTimestamp(meta?.created_at_ms ?? item.modified_ms)}
-            />
-          </KvGrid>
-        </InspectorSection>
-
-        {!meta ? (
-          <div className={styles.emptyMeta}>{messages.lightbox.noMeta}</div>
-        ) : (
-          <>
-            {promptText && (
-              <InspectorSection
-                title={messages.lightbox.prompt}
-                end={
-                  <div className={styles.promptHeadActions}>
-                    {client && (
-                      <Button
-                        variant="ghost"
-                        size="xs"
-                        active={showTranslated && !isTranslating}
-                        disabled={!isTranslating && !showTranslated && !canTranslate && cachedTranslation === undefined}
-                        onClick={() => void handleToggleTranslate()}
-                      >
-                        {isTranslating
-                          ? messages.lightbox.stopTranslate
-                          : showTranslated
-                            ? messages.lightbox.showOriginalPrompt
-                            : messages.lightbox.translatePrompt}
-                      </Button>
-                    )}
-                    <Button
-                      variant="ghost"
-                      size="xs"
-                      onClick={() =>
-                        onCopyText(messages.lightbox.prompt, displayedPrompt)
-                      }
-                    >
-                      {messages.common.copy}
-                    </Button>
-                  </div>
-                }
-              >
-                <div
-                  className={`${styles.promptBox} ${
-                    isTranslating ? styles.promptTranslating : ""
-                  }`}
-                >
-                  {displayedPrompt}
-                </div>
-              </InspectorSection>
-            )}
-
-            {negPromptText && (
-              <InspectorSection
-                title={messages.lightbox.negativePrompt}
-                end={
-                  <Button
-                    variant="ghost"
-                    size="xs"
-                    onClick={() =>
-                      onCopyText(messages.lightbox.negativePrompt, negPromptText)
-                    }
-                  >
-                    {messages.common.copy}
-                  </Button>
-                }
-              >
-                <div className={`${styles.promptBox} ${styles.promptNeg}`}>
-                  {negPromptText}
-                </div>
-              </InspectorSection>
-            )}
-
-            {scalarParams.length > 0 && (
-              <InspectorSection
-                title={`${messages.lightbox.parameters} (${scalarParams.length})`}
-              >
-                <KvGrid>
-                  {scalarParams.map(([k, v]) => (
-                    <KvItem
-                      key={k}
-                      label={messages.fields[k]?.label ?? k}
-                      value={formatParamValue(v)}
-                    />
-                  ))}
-                </KvGrid>
-              </InspectorSection>
-            )}
-
-            {modelEntries.length > 0 && (
-              <InspectorSection title={messages.lightbox.models}>
-                <KvGrid>
-                  {modelEntries.map(([k, v]) => {
-                    if (Array.isArray(v)) {
-                      const loras = (v as LoraEntry[]).map((l) => {
-                        const raw = l.path || l.name || "";
-                        return { label: shortPathName(raw), tooltip: raw, strength: l.strength };
-                      });
-                      return (
-                        <div key={k} className={styles.kvFull}>
-                          <InspectorSection
-                            title={`${messages.modelSlots[k] ?? k} (${loras.length})`}
-                          >
-                            <LoraList items={loras} emptyLabel={messages.common.none} />
-                          </InspectorSection>
-                        </div>
-                      );
-                    }
-                    const raw = String(v ?? "");
-                    return (
-                      <KvItem
-                        key={k}
-                        full
-                        label={messages.modelSlots[k] ?? k}
-                        value={shortPathName(raw) || "-"}
-                        tooltip={raw || undefined}
-                      />
-                    );
-                  })}
-                </KvGrid>
-              </InspectorSection>
-            )}
-
-            {timingEntries.length > 0 && (
-              <InspectorSection title={messages.lightbox.timings}>
-                <KvGrid>
-                  {timingEntries.map(([k, v]) => (
-                    <KvItem key={k} label={timingLabel(k)} value={formatDurationMs(v)} />
-                  ))}
-                </KvGrid>
-              </InspectorSection>
-            )}
-          </>
-        )}
+        <ImageInspectorContent
+          active={open && isLightboxOpen}
+          item={item}
+          client={client}
+          canTranslate={canTranslate}
+          onToast={onToast}
+          onUpdateOutputMeta={onUpdateOutputMeta}
+          onCopyText={onCopyText}
+        />
       </ScrollArea>
 
       {(canReuse || requestJson) && (

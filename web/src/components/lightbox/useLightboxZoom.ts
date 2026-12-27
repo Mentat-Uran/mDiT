@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent } from "react";
 import type { OutputItem } from "../../client";
 import {
+  computeFlipStateFromRects,
   computeFlipTransformFromRects,
   measureUntransformedImageRect,
   prefersReducedMotion,
@@ -14,7 +15,7 @@ export interface UseLightboxZoomOptions {
   mounted: boolean;
   isOpen: boolean;
   activeItem: OutputItem | null;
-  getAnchorRect?: () => DOMRect | null;
+  getAnchorRect?: (item: OutputItem) => FlipRect | null;
   finishExit: () => void;
 }
 
@@ -204,12 +205,12 @@ export function useLightboxZoom({
     const liveScreenRect = !isOpen ? img.getBoundingClientRect() : null;
     cancelActiveAnim();
 
-    const anchor = getAnchorRectRef.current?.() ?? null;
+    const anchor = getAnchorRectRef.current?.(activeItem) ?? null;
     const baseRect = anchor
       ? measureUntransformedImageRect(img, container, activeItem, fitMode)
       : null;
-    const flipTransform =
-      anchor && baseRect ? computeFlipTransformFromRects(baseRect, anchor) : null;
+    const flipState =
+      anchor && baseRect ? computeFlipStateFromRects(baseRect, anchor) : null;
 
     if (isOpen) {
       if (prefersReducedMotion() || typeof img.animate !== "function") {
@@ -217,13 +218,23 @@ export function useLightboxZoom({
         return;
       }
       setFlipping(true);
-      const fromKey: Keyframe = flipTransform
-        ? { transform: flipTransform, opacity: 1 }
+      const fromKey: Keyframe = flipState
+        ? {
+            transform: flipState.transform,
+            ...(flipState.clipPath ? { clipPath: flipState.clipPath } : {}),
+            opacity: 1,
+          }
         : { transform: "scale(0.92)", opacity: 0 };
-      const anim = img.animate(
-        [fromKey, { transform: "translate3d(0px, 0px, 0) scale(1)", opacity: 1 }],
-        { duration: 280, easing: "cubic-bezier(0.16, 1, 0.3, 1)", fill: "both" },
-      );
+      const toKey: Keyframe = {
+        transform: "translate3d(0px, 0px, 0) scale(1)",
+        ...(flipState?.fullClipPath ? { clipPath: flipState.fullClipPath } : {}),
+        opacity: 1,
+      };
+      const anim = img.animate([fromKey, toKey], {
+        duration: 280,
+        easing: "cubic-bezier(0.16, 1, 0.3, 1)",
+        fill: "both",
+      });
       activeAnimRef.current = anim;
       anim.onfinish = () => {
         if (activeAnimRef.current === anim) {
@@ -248,13 +259,22 @@ export function useLightboxZoom({
         ? computeFlipTransformFromRects(baseRect, liveScreenRect) ?? fallbackStart
         : fallbackStart;
 
-    const anim = img.animate(
-      [
-        { transform: startTransform, opacity: 1 },
-        { transform: flipTransform ?? "scale(0.92)", opacity: flipTransform ? 1 : 0 },
-      ],
-      { duration: 240, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "forwards" },
-    );
+    const closeFrom: Keyframe = {
+      transform: startTransform,
+      ...(flipState?.fullClipPath ? { clipPath: flipState.fullClipPath } : {}),
+      opacity: 1,
+    };
+    const closeTo: Keyframe = {
+      transform: flipState?.transform ?? "scale(0.92)",
+      ...(flipState?.clipPath ? { clipPath: flipState.clipPath } : {}),
+      opacity: flipState ? 1 : 0,
+    };
+
+    const anim = img.animate([closeFrom, closeTo], {
+      duration: 240,
+      easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+      fill: "forwards",
+    });
     activeAnimRef.current = anim;
     anim.onfinish = () => {
       if (activeAnimRef.current === anim) {
@@ -266,11 +286,11 @@ export function useLightboxZoom({
 
   const handlePointerDown = (e: PointerEvent<HTMLDivElement>) => {
     if (!isOpen || e.button !== 0 || fitMode) return;
-    if ((e.target as HTMLElement | null)?.closest("button")) return;
+    if (e.target !== imgRef.current) return;
     cancelActiveAnim();
     setDragging(true);
     dragStart.current = { x: e.clientX, y: e.clientY, ox: offset.x, oy: offset.y };
-    e.currentTarget.setPointerCapture(e.pointerId);
+    e.currentTarget.setPointerCapture?.(e.pointerId);
   };
 
   const handlePointerMove = (e: PointerEvent<HTMLDivElement>) => {

@@ -114,14 +114,7 @@
   min-height: 0;
   overflow: hidden;
   user-select: none;
-
-  &.fit {
-    cursor: zoom-in;
-  }
-
-  &.zoomed {
-    cursor: grab;
-  }
+  cursor: default;
 
   &.dragging {
     cursor: grabbing;
@@ -161,6 +154,7 @@
   max-height: 100%;
   width: auto;
   height: auto;
+  cursor: zoom-in;
   transition: none;
 }
 
@@ -173,10 +167,12 @@
   max-height: none;
   width: auto;
   height: auto;
+  cursor: grab;
   transition: transform 110ms $ease-out;
 }
 
 .dragging .img {
+  cursor: grabbing;
   transition: none;
 }
 
@@ -247,6 +243,30 @@
   display: flex;
   flex-direction: column;
   gap: 16px;
+}
+
+.ratingRow {
+  margin-top: 10px;
+  padding: 7px 10px;
+  border-radius: $radius-sm;
+  background: $bg-subtle;
+  border: 1px solid $border-hairline;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ratingLabel {
+  font-size: $text-xs;
+  color: $text-tertiary;
+  font-weight: 500;
+}
+
+.ratingControls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .promptHeadActions {

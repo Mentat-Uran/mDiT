@@ -3,6 +3,14 @@ export interface FlipRect {
   top: number;
   width: number;
   height: number;
+  fit?: "contain" | "cover";
+  borderRadius?: number;
+}
+
+export interface FlipKeyframeState {
+  transform: string;
+  clipPath?: string;
+  fullClipPath?: string;
 }
 
 export function prefersReducedMotion(): boolean {
@@ -21,6 +29,17 @@ export function computeFlipTransformFromRects(
   baseRect: FlipRect,
   anchorRect: FlipRect,
 ): string | null {
+  return computeFlipStateFromRects(baseRect, anchorRect)?.transform ?? null;
+}
+
+/**
+ * Computes transform + optional `clip-path` so both `object-fit: contain` (preview)
+ * and `object-fit: cover` (square gallery cards) animate seamlessly without aspect-ratio snap.
+ */
+export function computeFlipStateFromRects(
+  baseRect: FlipRect,
+  anchorRect: FlipRect,
+): FlipKeyframeState | null {
   if (
     baseRect.width <= 0 ||
     baseRect.height <= 0 ||
@@ -35,11 +54,35 @@ export function computeFlipTransformFromRects(
   const anchorCy = anchorRect.top + anchorRect.height / 2;
   const dx = anchorCx - baseCx;
   const dy = anchorCy - baseCy;
+
+  if (anchorRect.fit === "cover") {
+    const s = Math.max(
+      0.02,
+      Math.min(8, Math.max(anchorRect.width / baseRect.width, anchorRect.height / baseRect.height)),
+    );
+    const scaledW = baseRect.width * s;
+    const scaledH = baseRect.height * s;
+    const insetX = Math.max(0, ((scaledW - anchorRect.width) / 2) / scaledW) * 100;
+    const insetY = Math.max(0, ((scaledH - anchorRect.height) / 2) / scaledH) * 100;
+    const r = Math.min(
+      (anchorRect.borderRadius ?? 10) / s,
+      baseRect.width / 2,
+      baseRect.height / 2,
+    );
+    return {
+      transform: `translate3d(${dx.toFixed(2)}px, ${dy.toFixed(2)}px, 0) scale(${s.toFixed(5)})`,
+      clipPath: `inset(${insetY.toFixed(3)}% ${insetX.toFixed(3)}% ${insetY.toFixed(3)}% ${insetX.toFixed(3)}% round ${r.toFixed(1)}px ${r.toFixed(1)}px 0px 0px)`,
+      fullClipPath: "inset(0% 0% 0% 0% round 8px 8px 8px 8px)",
+    };
+  }
+
   const s = Math.max(
     0.02,
     Math.min(8, Math.min(anchorRect.width / baseRect.width, anchorRect.height / baseRect.height)),
   );
-  return `translate3d(${dx.toFixed(2)}px, ${dy.toFixed(2)}px, 0) scale(${s.toFixed(5)})`;
+  return {
+    transform: `translate3d(${dx.toFixed(2)}px, ${dy.toFixed(2)}px, 0) scale(${s.toFixed(5)})`,
+  };
 }
 
 /**

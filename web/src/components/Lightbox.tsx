@@ -5,7 +5,7 @@ import {
   flattenBatchNavOrder,
   groupOutputsIntoBatches,
 } from "../batchGroups";
-import type { MditClient, OutputItem } from "../client";
+import type { MditClient, OutputItem, OutputMetaPatch } from "../client";
 import type { PushToast } from "../hooks/useToasts";
 import { resolveApiUrl } from "../client";
 import { useI18n } from "../i18n";
@@ -15,12 +15,17 @@ import {
   Tooltip,
   useAnimatedPresence,
 } from "../ui";
+import type { FlipRect } from "./lightbox/flip";
 import { LightboxInspector } from "./lightbox/LightboxInspector";
 import { LightboxToolbar } from "./lightbox/LightboxToolbar";
 import { useLightboxZoom } from "./lightbox/useLightboxZoom";
 import styles from "./Lightbox.module.scss";
 
-export { computeFlipTransformFromRects, type FlipRect } from "./lightbox/flip";
+export {
+  computeFlipStateFromRects,
+  computeFlipTransformFromRects,
+  type FlipRect,
+} from "./lightbox/flip";
 
 export interface LightboxProps {
   open?: boolean;
@@ -30,13 +35,14 @@ export interface LightboxProps {
   client?: MditClient;
   canTranslate?: boolean;
   onToast?: PushToast;
-  getAnchorRect?: () => DOMRect | null;
+  getAnchorRect?: (item: OutputItem) => FlipRect | null;
   onMountedChange?: (mounted: boolean) => void;
   onSelect: (item: OutputItem) => void;
   onClose: () => void;
   onCopy: (item: OutputItem) => void;
   onSaveAs: (item: OutputItem) => void;
   onDelete: (item: OutputItem) => Promise<void>;
+  onUpdateOutputMeta?: (filename: string, patch: OutputMetaPatch) => Promise<void>;
   onReuseParams: (item: OutputItem) => void;
   onCopyText: (label: string, text: string) => void;
 }
@@ -58,6 +64,7 @@ export function Lightbox({
   onCopy,
   onSaveAs,
   onDelete,
+  onUpdateOutputMeta,
   onReuseParams,
   onCopyText,
 }: LightboxProps) {
@@ -77,6 +84,7 @@ export function Lightbox({
 
   const [infoOpen, setInfoOpen] = useState(true);
   const [animateSwitch, setAnimateSwitch] = useState(false);
+  const suppressBackdropClickRef = useRef(false);
 
   const zoom = useLightboxZoom({
     mounted,
@@ -187,14 +195,21 @@ export function Lightbox({
             e.preventDefault();
             zoom.zoomBy(e.deltaY < 0 ? 1.15 : 1 / 1.15);
           }}
-          onPointerDown={zoom.handlePointerDown}
+          onPointerDown={(e) => {
+            suppressBackdropClickRef.current = e.target === zoom.imgRef.current;
+            zoom.handlePointerDown(e);
+          }}
           onPointerMove={zoom.handlePointerMove}
           onPointerUp={zoom.stopDragging}
           onPointerCancel={zoom.stopDragging}
-          onDoubleClick={(e) => {
+          onClick={(e) => {
+            if (!isOpen) return;
+            const suppressed = suppressBackdropClickRef.current;
+            suppressBackdropClickRef.current = false;
+            if (suppressed) return;
+            if (e.target === zoom.imgRef.current) return;
             if ((e.target as HTMLElement | null)?.closest("button")) return;
-            if (zoom.fitMode) zoom.setNativeOneToOne();
-            else zoom.resetToFit();
+            onClose();
           }}
         >
           <div ref={zoom.stageRef} className={styles.stage}>
@@ -206,6 +221,12 @@ export function Lightbox({
               width={activeItem.width || undefined}
               height={activeItem.height || undefined}
               draggable={false}
+              onDoubleClick={(e) => {
+                e.stopPropagation();
+                if (!isOpen) return;
+                if (zoom.fitMode) zoom.setNativeOneToOne();
+                else zoom.resetToFit();
+              }}
               className={[
                 styles.img,
                 animateSwitch && zoom.fitMode && isOpen ? styles.imgSwitch : "",
@@ -265,6 +286,7 @@ export function Lightbox({
           client={client}
           canTranslate={canTranslate}
           onToast={onToast}
+          onUpdateOutputMeta={onUpdateOutputMeta}
           onReuseParams={onReuseParams}
           onCopyText={onCopyText}
           onClose={onClose}

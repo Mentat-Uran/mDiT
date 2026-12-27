@@ -1,13 +1,22 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MutableRefObject,
+  type RefObject,
+} from "react";
 import {
   findGroupForFilename,
   groupOutputsIntoBatches,
   type OutputGroup,
 } from "../batchGroups";
-import type { OutputItem } from "../client";
+import type { MditClient, OutputItem, OutputMetaPatch } from "../client";
 import { resolveApiUrl } from "../client";
+import { itemFavorite, itemRating } from "../galleryView";
+import type { PushToast } from "../hooks/useToasts";
 import { useI18n } from "../i18n";
-import { formatDurationMs } from "../imageActions";
 import { buildExportableRequestJson, extractPromptText } from "../outputMeta";
 import {
   Button,
@@ -22,27 +31,42 @@ import {
   IconReuse,
   IconSpark,
   IconTrash,
+  Popover,
   ScrollArea,
   Tooltip,
+  useAnimatedPresence,
   type MenuEntry,
 } from "../ui";
+import { GalleryGrid } from "./GalleryGrid";
 import { GalleryStrip } from "./GalleryStrip";
+import { FavoriteButton, StarRating } from "./ImageRatingBar";
+import type { FlipRect } from "./lightbox/flip";
+import { ImageInspectorContent } from "./lightbox/LightboxInspector";
 import styles from "./CanvasStage.module.scss";
 
 export interface CanvasStageProps {
   baseUrl: string;
   items: OutputItem[];
   selected: OutputItem | null;
+  client?: MditClient;
+  canTranslate?: boolean;
+  onToast?: PushToast;
   isGenerating: boolean;
   hideImage?: boolean;
+  galleryExpanded?: boolean;
   imageRef?: RefObject<HTMLImageElement | null>;
+  galleryAnchorGetterRef?: MutableRefObject<((filename: string) => FlipRect | null) | null>;
+  onSetGalleryExpanded?: (open: boolean) => void;
   onSelect: (item: OutputItem) => void;
   onRefresh: () => void;
   onZoom: () => void;
+  onZoomItem?: (item: OutputItem) => void;
   onCopy: (item: OutputItem) => void;
   onSaveAs: (item: OutputItem) => void;
   onDelete: (item: OutputItem) => Promise<void>;
   onDeleteBatch?: (items: OutputItem[]) => Promise<void>;
+  onUpdateOutputMeta?: (filename: string, patch: OutputMetaPatch) => Promise<void>;
+  onUpdateOutputsMetaBatch?: (filenames: string[], patch: OutputMetaPatch) => Promise<void>;
   onReuseParams: (item: OutputItem) => void;
   onCopyText: (label: string, text: string) => void;
 }
@@ -51,6 +75,7 @@ interface BatchRailProps {
   baseUrl: string;
   group: OutputGroup;
   selectedFilename: string;
+  hidden?: boolean;
   onSelect: (item: OutputItem) => void;
   onPrev: () => void;
   onNext: () => void;
@@ -60,6 +85,7 @@ function BatchRail({
   baseUrl,
   group,
   selectedFilename,
+  hidden = false,
   onSelect,
   onPrev,
   onNext,
@@ -79,8 +105,10 @@ function BatchRail({
 
   return (
     <aside
-      className={styles.batchRail}
+      className={`${styles.batchRail} ${hidden ? styles.batchRailHidden : ""}`}
       aria-label={messages.stage.batchPreviewTitle}
+      aria-hidden={hidden || undefined}
+      data-hidden={hidden ? "true" : "false"}
       data-testid="batch-rail"
     >
       <Button
@@ -157,22 +185,39 @@ export function CanvasStage({
   baseUrl,
   items,
   selected,
+  client,
+  canTranslate = false,
+  onToast,
   isGenerating,
   hideImage = false,
+  galleryExpanded = false,
   imageRef,
+  galleryAnchorGetterRef,
+  onSetGalleryExpanded,
   onSelect,
   onRefresh,
   onZoom,
+  onZoomItem,
   onCopy,
   onSaveAs,
   onDelete,
   onDeleteBatch,
+  onUpdateOutputMeta,
+  onUpdateOutputsMetaBatch,
   onReuseParams,
   onCopyText,
 }: CanvasStageProps) {
   const { messages, fmt } = useI18n();
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [confirmDeleteBatch, setConfirmDeleteBatch] = useState(false);
+  const [infoPopoverOpen, setInfoPopoverOpen] = useState(false);
+  const galleryPresence = useAnimatedPresence(galleryExpanded, 240);
+
+  useEffect(() => {
+    if (galleryExpanded || hideImage || !selected) {
+      setInfoPopoverOpen(false);
+    }
+  }, [galleryExpanded, hideImage, selected]);
 
   const groups = useMemo(() => groupOutputsIntoBatches(items), [items]);
   const selectedGroup = useMemo(
@@ -203,7 +248,7 @@ export function CanvasStage({
 
   // Up/Down keyboard shortcuts to step through images within the active batch.
   useEffect(() => {
-    if (!isViewingBatch || hideImage) return;
+    if (!isViewingBatch || hideImage || galleryExpanded) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
       if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
@@ -304,37 +349,114 @@ export function CanvasStage({
       ]
     : [];
 
-  const metaBits: string[] = [];
-  if (selectedGroup?.isBatch && selected) {
+  const batchIndexLabel = useMemo(() => {
+    if (!selectedGroup?.isBatch || !selected) return null;
     const idx = selectedGroup.items.findIndex((it) => it.filename === selected.filename);
-    if (idx >= 0) {
-      metaBits.push(`${idx + 1}/${selectedGroup.items.length}`);
-    }
-  }
-  if (selected?.width && selected?.height) {
-    metaBits.push(`${selected.width}×${selected.height}`);
-  }
-  if (meta?.timings?.total_ms !== undefined) {
-    metaBits.push(formatDurationMs(meta.timings.total_ms));
-  }
+    return idx >= 0 ? `${idx + 1}/${selectedGroup.items.length}` : null;
+  }, [selected, selectedGroup]);
+
+  const handleGridOpenLightbox = useCallback(
+    (item: OutputItem) => {
+      if (onZoomItem) {
+        onZoomItem(item);
+      } else {
+        handleGallerySelect(item);
+        onZoom();
+      }
+    },
+    [handleGallerySelect, onZoom, onZoomItem],
+  );
+
+  const handleGridDeleteBatch = useCallback(
+    async (batchItems: OutputItem[]) => {
+      if (onDeleteBatch) {
+        await onDeleteBatch(batchItems);
+      } else {
+        for (const it of batchItems) {
+          await onDelete(it);
+        }
+      }
+    },
+    [onDelete, onDeleteBatch],
+  );
 
   return (
     <section className={styles.stage}>
-      <div className={styles.viewport}>
-        {isGenerating && <div className={styles.generatingBar} aria-hidden="true" />}
+      {isGenerating && <div className={styles.generatingBar} aria-hidden="true" />}
 
+      <div
+        className={`${styles.viewport} ${galleryExpanded ? styles.viewportRecessed : ""}`}
+        aria-hidden={galleryExpanded || undefined}
+      >
         {selected && (
           <div className={styles.floatingTop}>
-            <div className={styles.infoPill}>
-              <Tooltip content={selected.filename}>
-                <span className={styles.filename}>{selected.filename}</span>
-              </Tooltip>
-              {metaBits.length > 0 && (
-                <span className={styles.metaText}>{metaBits.join(" · ")}</span>
-              )}
-            </div>
+            <Popover
+              open={infoPopoverOpen}
+              onOpenChange={setInfoPopoverOpen}
+              align="start"
+              width={360}
+              paddingless
+              trigger={
+                <Tooltip content={infoPopoverOpen ? undefined : messages.stage.toggleImageInfo}>
+                  <button
+                    type="button"
+                    className={`${styles.infoPill} ${
+                      infoPopoverOpen ? styles.infoPillOpen : ""
+                    }`}
+                    onClick={() => setInfoPopoverOpen((v) => !v)}
+                    aria-expanded={infoPopoverOpen}
+                    aria-label={messages.stage.toggleImageInfo}
+                    data-testid="stage-info-pill"
+                  >
+                    <span className={styles.filename}>{selected.filename}</span>
+                    {batchIndexLabel && (
+                      <span className={styles.metaText}>{batchIndexLabel}</span>
+                    )}
+                    <IconChevronDown size={13} className={styles.infoChevron} />
+                  </button>
+                </Tooltip>
+              }
+            >
+              <ScrollArea
+                className={styles.infoPopoverScroll}
+                contentClassName={styles.infoPopoverBody}
+              >
+                <div className={styles.infoPopoverFilename}>{selected.filename}</div>
+                <ImageInspectorContent
+                  active={infoPopoverOpen}
+                  item={selected}
+                  client={client}
+                  canTranslate={canTranslate}
+                  onToast={onToast}
+                  onCopyText={onCopyText}
+                />
+              </ScrollArea>
+            </Popover>
 
-            <div className={styles.actionPill}>
+            <div className={styles.topRightPills}>
+              {onUpdateOutputMeta && (
+                <div className={styles.ratingPill}>
+                  <FavoriteButton
+                    active={itemFavorite(selected)}
+                    size="sm"
+                    onToggle={() =>
+                      void onUpdateOutputMeta(selected.filename, {
+                        favorite: !itemFavorite(selected),
+                      })
+                    }
+                  />
+                  <span className={styles.pillSep} aria-hidden="true" />
+                  <StarRating
+                    value={itemRating(selected)}
+                    size="sm"
+                    onChange={(next) =>
+                      void onUpdateOutputMeta(selected.filename, { rating: next })
+                    }
+                  />
+                </div>
+              )}
+
+              <div className={styles.actionPill}>
               <Button
                 variant="ghost"
                 size="xs"
@@ -399,6 +521,7 @@ export function CanvasStage({
                 )}
               />
             </div>
+            </div>
           </div>
         )}
 
@@ -435,6 +558,7 @@ export function CanvasStage({
             baseUrl={baseUrl}
             group={selectedGroup}
             selectedFilename={selected.filename}
+            hidden={hideImage}
             onSelect={handleGallerySelect}
             onPrev={() => stepInBatch(-1)}
             onNext={() => stepInBatch(1)}
@@ -449,7 +573,37 @@ export function CanvasStage({
         selected={selected}
         onSelect={handleGallerySelect}
         onRefresh={onRefresh}
+        onExpandGallery={
+          onSetGalleryExpanded ? () => onSetGalleryExpanded(true) : undefined
+        }
       />
+
+      {galleryPresence.mounted && (
+        <div
+          className={styles.galleryLayer}
+          data-state={galleryPresence.state}
+          data-testid="gallery-sheet"
+          onAnimationEnd={(e) => {
+            if (e.target === e.currentTarget && !galleryExpanded) {
+              galleryPresence.finishExit();
+            }
+          }}
+        >
+          <GalleryGrid
+            baseUrl={baseUrl}
+            items={items}
+            selected={selected}
+            hiddenFilename={hideImage ? selected?.filename ?? null : null}
+            anchorGetterRef={galleryAnchorGetterRef}
+            onOpenLightbox={handleGridOpenLightbox}
+            onClose={() => onSetGalleryExpanded?.(false)}
+            onRefresh={onRefresh}
+            onUpdateMeta={onUpdateOutputMeta ?? (async () => {})}
+            onUpdateMetaBatch={onUpdateOutputsMetaBatch ?? (async () => {})}
+            onDeleteBatch={handleGridDeleteBatch}
+          />
+        </div>
+      )}
     </section>
   );
 }
