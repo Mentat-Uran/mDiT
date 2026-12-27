@@ -175,26 +175,6 @@ __global__ void nhwc_bf16_to_nchw_f32_kernel(
       __bfloat162float(in_nhwc[idx]);
 }
 
-__global__ void build_1d_rope_tables_padded_kernel(float *__restrict__ cos_out,
-                                                   float *__restrict__ sin_out,
-                                                   int seq_len, int valid_len,
-                                                   int half_dim, float theta) {
-  const int idx =
-      static_cast<int>(blockIdx.x) * THREADS + static_cast<int>(threadIdx.x);
-  if (idx >= seq_len * half_dim) {
-    return;
-  }
-  const int tok = idx / half_dim;
-  const int p = idx % half_dim;
-  const int pos = (tok < valid_len) ? tok : 1;
-  const double omega =
-      1.0 / pow(static_cast<double>(theta),
-                static_cast<double>(2 * p) / static_cast<double>(2 * half_dim));
-  const double angle = static_cast<double>(pos) * omega;
-  cos_out[idx] = static_cast<float>(cos(angle));
-  sin_out[idx] = static_cast<float>(sin(angle));
-}
-
 __global__ void residual_add_bf16_kernel(__nv_bfloat16 *__restrict__ x,
                                          const __nv_bfloat16 *__restrict__ out,
                                          std::size_t count) {
@@ -948,25 +928,6 @@ __global__ void per_head_rmsnorm_rope_to_fp8_k_128_kernel(
   }
 }
 
-__global__ void build_1d_rope_tables_kernel(float *__restrict__ cos_out,
-                                            float *__restrict__ sin_out,
-                                            int seq_len, int half_dim,
-                                            float theta) {
-  const int idx =
-      static_cast<int>(blockIdx.x) * THREADS + static_cast<int>(threadIdx.x);
-  if (idx >= seq_len * half_dim) {
-    return;
-  }
-  const int tok = idx / half_dim;
-  const int p = idx % half_dim;
-  const double omega =
-      1.0 / pow(static_cast<double>(theta),
-                static_cast<double>(2 * p) / static_cast<double>(2 * half_dim));
-  const double angle = static_cast<double>(tok) * omega;
-  cos_out[idx] = static_cast<float>(cos(angle));
-  sin_out[idx] = static_cast<float>(sin(angle));
-}
-
 __global__ void sinusoidal_timestep_embed_kernel(
     float timestep_scaled, __nv_bfloat16 *__restrict__ out, int dim) {
   const int half = dim / 2;
@@ -1289,28 +1250,6 @@ void vec_add(cudaStream_t stream, const __nv_bfloat16 *a,
   const int grid = static_cast<int>((count + THREADS - 1) / THREADS);
   vec_add_bf16_kernel<<<grid, THREADS, 0, stream>>>(a, b, out, count);
   check_cuda(cudaPeekAtLastError(), "Launch vec_add_bf16_kernel");
-}
-
-void build_1d_rope_tables(cudaStream_t stream, float *cos_out, float *sin_out,
-                          int seq_len, int head_dim, float theta) {
-  const int half_dim = head_dim / 2;
-  const int total = seq_len * half_dim;
-  const int grid = (total + THREADS - 1) / THREADS;
-  build_1d_rope_tables_kernel<<<grid, THREADS, 0, stream>>>(
-      cos_out, sin_out, seq_len, half_dim, theta);
-  check_cuda(cudaPeekAtLastError(), "Launch build_1d_rope_tables_kernel");
-}
-
-void build_1d_rope_tables_padded(cudaStream_t stream, float *cos_out,
-                                 float *sin_out, int seq_len, int valid_len,
-                                 int head_dim, float theta) {
-  const int half_dim = head_dim / 2;
-  const int total = seq_len * half_dim;
-  const int grid = (total + THREADS - 1) / THREADS;
-  build_1d_rope_tables_padded_kernel<<<grid, THREADS, 0, stream>>>(
-      cos_out, sin_out, seq_len, valid_len, half_dim, theta);
-  check_cuda(cudaPeekAtLastError(),
-             "Launch build_1d_rope_tables_padded_kernel");
 }
 
 void sinusoidal_timestep_embed(cudaStream_t stream, float timestep_scaled,

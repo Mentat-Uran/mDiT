@@ -1,5 +1,6 @@
 #pragma once
 
+#include "models/llm_sampler.hpp"
 #include "models/weights_io.hpp"
 #include "types.hpp"
 
@@ -32,6 +33,7 @@ struct Qwen35Config {
   int conv_kernel_size = 4;
   float rms_norm_eps = 1.0e-6F;
   float rope_theta = 10000000.0F;
+  bool load_lm_head = false; // If true, preload lm_head on GPU
 };
 
 class Qwen35Encoder {
@@ -49,6 +51,17 @@ public:
   gpu::DeviceBuffer<__nv_bfloat16>
   encode(cublasHandle_t blas, cudaStream_t stream,
          std::span<const std::int32_t> token_ids);
+
+  // Autoregressive text generation (prefill + hybrid GatedDeltaNet recurrent
+  // state + GatedAttention KV-cache M=1 fused W4A8/INT8 GEMV decode).
+  LlmGenerateResult generate(cublasHandle_t blas, cudaStream_t stream,
+                             std::span<const std::int32_t> prompt_ids,
+                             const LlmGenerateParams &params,
+                             const LlmTokenCallback &on_token = nullptr,
+                             const LlmCancelCheck &is_cancelled = nullptr);
+
+  // Release lazily cached lm_head weights (~970 MiB) before diffusion starts.
+  void release_lm_head();
 
   const Qwen35Config &config() const { return cfg_; }
   std::size_t weight_bytes() const { return total_weight_bytes_; }
@@ -106,6 +119,7 @@ private:
   SafeTensorsFile st_; // kept open for CPU-mmap embed_tokens lookup
   std::vector<LayerWeights> layers_;
   gpu::DeviceBuffer<__nv_bfloat16> final_norm_; // [4096] (zero-centered: 1 + w)
+  QuantLinear lm_head_;                         // optional resident INT8 [248320, 4096]
   std::size_t total_weight_bytes_ = 0;
 };
 

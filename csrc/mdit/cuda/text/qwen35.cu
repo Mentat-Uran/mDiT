@@ -102,7 +102,8 @@ __global__ void qwen35_gated_delta_rule_f32_kernel(
     const __nv_bfloat16 *__restrict__ a_in,
     const __nv_bfloat16 *__restrict__ b_in, const float *__restrict__ a_log,
     const __nv_bfloat16 *__restrict__ dt_bias, float *__restrict__ out_f32,
-    int seq_len, int num_k_heads, int num_v_heads) {
+    int seq_len, int num_k_heads, int num_v_heads,
+    float *__restrict__ state_io, bool init_state_from_io) {
   constexpr int D = 128;
   constexpr int V_TILE = 32;
   __shared__ float s_v[V_TILE];
@@ -131,9 +132,18 @@ __global__ void qwen35_gated_delta_rule_f32_kernel(
   constexpr float Q_SCALE = 0.08838834764831845F; // 1 / sqrt(128)
 
   float state[V_TILE];
-  #pragma unroll
-  for (int j = 0; j < V_TILE; ++j) {
-    state[j] = 0.0F;
+  if (state_io != nullptr && init_state_from_io) {
+    const std::size_t s_base =
+        (static_cast<std::size_t>(v_head) * D + tid) * D + v_col0;
+    #pragma unroll
+    for (int j = 0; j < V_TILE; ++j) {
+      state[j] = state_io[s_base + j];
+    }
+  } else {
+    #pragma unroll
+    for (int j = 0; j < V_TILE; ++j) {
+      state[j] = 0.0F;
+    }
   }
 
   for (int t = 0; t < seq_len; ++t) {
@@ -230,6 +240,15 @@ __global__ void qwen35_gated_delta_rule_f32_kernel(
               v_col0 + tid] = out_val;
     }
     __syncthreads();
+  }
+
+  if (state_io != nullptr) {
+    const std::size_t s_base =
+        (static_cast<std::size_t>(v_head) * D + tid) * D + v_col0;
+    #pragma unroll
+    for (int j = 0; j < V_TILE; ++j) {
+      state_io[s_base + j] = state[j];
+    }
   }
 }
 
@@ -403,6 +422,193 @@ __global__ void qwen35_causal_gated_attn_d256_kernel(
   out_ptr[tid + 128] = __float2bfloat16(y1);
 }
 
+// Qwen3.5 Conv1d state save (prefill) & single-step update (decode)
+__global__ void qwen35_conv1d_save_state_kernel(
+    const __nv_bfloat16 *__restrict__ in_qkv,
+    __nv_bfloat16 *__restrict__ conv_state, int seq_len, int conv_dim) {
+  const int c = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (c >= conv_dim) {
+    return;
+  }
+  // conv_state[0] = x[seq_len - 3], [1] = x[seq_len - 2], [2] = x[seq_len - 1]
+  for (int s = 0; s < 3; ++s) {
+    const int src_t = seq_len - 3 + s;
+    const __nv_bfloat16 val =
+        (src_t >= 0) ? in_qkv[static_cast<std::size_t>(src_t) * conv_dim + c]
+                     : __float2bfloat16(0.0F);
+    conv_state[static_cast<std::size_t>(s) * conv_dim + c] = val;
+  }
+}
+
+__global__ void qwen35_conv1d_silu_step_kernel(
+    const __nv_bfloat16 *__restrict__ in_qkv,
+    const __nv_bfloat16 *__restrict__ weight,
+    __nv_bfloat16 *__restrict__ conv_state,
+    __nv_bfloat16 *__restrict__ out_qkv, int conv_dim) {
+  const int c = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (c >= conv_dim) {
+    return;
+  }
+  const __nv_bfloat16 *wc = weight + static_cast<std::size_t>(c) * 4U;
+  const __nv_bfloat16 x0 = conv_state[c];
+  const __nv_bfloat16 x1 = conv_state[static_cast<std::size_t>(conv_dim) + c];
+  const __nv_bfloat16 x2 =
+      conv_state[static_cast<std::size_t>(2 * conv_dim) + c];
+  const __nv_bfloat16 x3 = in_qkv[c];
+
+  float acc = __bfloat162float(x0) * __bfloat162float(wc[0]);
+  acc = __fmaf_rn(__bfloat162float(x1), __bfloat162float(wc[1]), acc);
+  acc = __fmaf_rn(__bfloat162float(x2), __bfloat162float(wc[2]), acc);
+  acc = __fmaf_rn(__bfloat162float(x3), __bfloat162float(wc[3]), acc);
+
+  const float y = acc / (1.0F + __expf(-acc));
+  out_qkv[c] = __float2bfloat16(y);
+
+  // Shift sliding window: [x1, x2, x3]
+  conv_state[c] = x1;
+  conv_state[static_cast<std::size_t>(conv_dim) + c] = x2;
+  conv_state[static_cast<std::size_t>(2 * conv_dim) + c] = x3;
+}
+
+// Qwen3.5 Single-step GatedAttention (D = 256, rotary_dim = 64, GQA 16:4)
+__global__ void qwen35_qk_norm_partial_rope_step_256_kernel(
+    __nv_bfloat16 *__restrict__ qg, __nv_bfloat16 *__restrict__ k,
+    const __nv_bfloat16 *__restrict__ v,
+    const __nv_bfloat16 *__restrict__ q_norm,
+    const __nv_bfloat16 *__restrict__ k_norm,
+    __nv_bfloat16 *__restrict__ k_cache, __nv_bfloat16 *__restrict__ v_cache,
+    int pos, int num_heads, int num_kv_heads, int rotary_dim, float eps,
+    float rope_theta) {
+  constexpr int D = 256;
+  const int warp_id =
+      static_cast<int>(blockIdx.x) * (blockDim.x >> 5) + (threadIdx.x >> 5);
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  if (warp_id >= num_heads + num_kv_heads) {
+    return;
+  }
+
+  const bool is_q = (warp_id < num_heads);
+  const int head = is_q ? warp_id : (warp_id - num_heads);
+  __nv_bfloat16 *ptr =
+      is_q ? (qg + static_cast<std::size_t>(head) * (2U * D))
+           : (k + static_cast<std::size_t>(head) * D);
+  const __nv_bfloat16 *nw = is_q ? q_norm : k_norm;
+
+  float vals[8];
+  float sq = 0.0F;
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const int d = lane + i * 32;
+    vals[i] = __bfloat162float(ptr[d]);
+    sq = __fmaf_rn(vals[i], vals[i], sq);
+  }
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    sq += __shfl_xor_sync(0xFFFFFFFFU, sq, off);
+  }
+  const float inv = rsqrtf(sq * (1.0F / 256.0F) + eps);
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const int d = lane + i * 32;
+    vals[i] *= inv * (1.0F + __bfloat162float(nw[d]));
+  }
+
+  // Partial split-half RoPE on [0..63]: pair (lane, lane + 32)
+  const int half_rot = rotary_dim >> 1; // 32
+  if (lane < half_rot) {
+    const double inv_f =
+        1.0 / pow(static_cast<double>(rope_theta),
+                  static_cast<double>(2 * lane) /
+                      static_cast<double>(rotary_dim));
+    const float ang = static_cast<float>(static_cast<double>(pos) * inv_f);
+    float s, c;
+    sincosf(ang, &s, &c);
+    const float a = vals[0];
+    const float b = vals[1];
+    vals[0] = a * c - b * s;
+    vals[1] = b * c + a * s;
+  }
+
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const int d = lane + i * 32;
+    ptr[d] = __float2bfloat16(vals[i]);
+  }
+
+  if (!is_q) {
+    const std::size_t dst_off =
+        (static_cast<std::size_t>(pos) * num_kv_heads + head) * D;
+    const __nv_bfloat16 *v_src = v + static_cast<std::size_t>(head) * D;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int d = lane + i * 32;
+      k_cache[dst_off + d] = __float2bfloat16(vals[i]);
+      v_cache[dst_off + d] = v_src[d];
+    }
+  }
+}
+
+__global__ void qwen35_gated_attn_decode_d256_kernel(
+    const __nv_bfloat16 *__restrict__ qg,
+    const __nv_bfloat16 *__restrict__ k_cache,
+    const __nv_bfloat16 *__restrict__ v_cache,
+    __nv_bfloat16 *__restrict__ out, int kv_len, int num_heads,
+    int num_kv_heads) {
+  constexpr int D = 256;
+  constexpr float INV_SQRT_D = 0.0625F; // 1 / sqrt(256)
+  __shared__ float s_red[4];
+
+  const int q_head = static_cast<int>(blockIdx.x);
+  const int gqa = num_heads / num_kv_heads;
+  const int kv_head = q_head / gqa;
+  const int tid = static_cast<int>(threadIdx.x); // 0..127 (d0=tid, d1=tid+128)
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+
+  const __nv_bfloat16 *qg_ptr = qg + static_cast<std::size_t>(q_head) * (2U * D);
+  const float q0 = __bfloat162float(qg_ptr[tid]) * INV_SQRT_D;
+  const float q1 = __bfloat162float(qg_ptr[tid + 128]) * INV_SQRT_D;
+
+  const std::size_t kv_stride = static_cast<std::size_t>(num_kv_heads) * D;
+  const std::size_t kv_head_off = static_cast<std::size_t>(kv_head) * D;
+
+  float m = -1.0e30F;
+  float l = 0.0F;
+  float o0 = 0.0F;
+  float o1 = 0.0F;
+
+  for (int t = 0; t < kv_len; ++t) {
+    const std::size_t base = static_cast<std::size_t>(t) * kv_stride + kv_head_off;
+    float dot = q0 * __bfloat162float(k_cache[base + tid]) +
+                q1 * __bfloat162float(k_cache[base + tid + 128]);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      dot += __shfl_xor_sync(0xFFFFFFFFU, dot, off);
+    }
+    if (lane == 0) {
+      s_red[warp] = dot;
+    }
+    __syncthreads();
+    const float score = (s_red[0] + s_red[1]) + (s_red[2] + s_red[3]);
+    const float new_m = fmaxf(m, score);
+    const float scale_prev = (t == 0) ? 0.0F : expf(m - new_m);
+    const float w = expf(score - new_m);
+    l = l * scale_prev + w;
+    o0 = o0 * scale_prev + w * __bfloat162float(v_cache[base + tid]);
+    o1 = o1 * scale_prev + w * __bfloat162float(v_cache[base + tid + 128]);
+    m = new_m;
+    __syncthreads();
+  }
+
+  const float inv_l = (l > 0.0F) ? (1.0F / l) : 0.0F;
+  const float g0 = __bfloat162float(qg_ptr[D + tid]);
+  const float g1 = __bfloat162float(qg_ptr[D + tid + 128]);
+  __nv_bfloat16 *out_ptr = out + static_cast<std::size_t>(q_head) * D;
+  out_ptr[tid] = __float2bfloat16((o0 * inv_l) * (1.0F / (1.0F + __expf(-g0))));
+  out_ptr[tid + 128] =
+      __float2bfloat16((o1 * inv_l) * (1.0F / (1.0F + __expf(-g1))));
+}
+
 } // namespace
 
 void qwen35_rmsnorm_add1(cudaStream_t stream, const __nv_bfloat16 *x,
@@ -434,7 +640,8 @@ void qwen35_gated_delta_rule(
     const __nv_bfloat16 *a_in, const __nv_bfloat16 *b_in, const float *a_log,
     const __nv_bfloat16 *dt_bias, const __nv_bfloat16 *z_gate,
     const float *norm_w, __nv_bfloat16 *out, int seq_len, int num_k_heads,
-    int num_v_heads, int head_dim, float eps, float *workspace_f32) {
+    int num_v_heads, int head_dim, float eps, float *workspace_f32,
+    float *state_io, bool init_state_from_io) {
   if (head_dim != 128) {
     throw std::invalid_argument(
         "qwen35_gated_delta_rule requires head_dim=128");
@@ -450,7 +657,7 @@ void qwen35_gated_delta_rule(
   const dim3 grid(static_cast<unsigned>(num_v_heads), 4U);
   qwen35_gated_delta_rule_f32_kernel<<<grid, 128, 0, stream>>>(
       qkv_conv, a_in, b_in, a_log, dt_bias, tmp_f32, seq_len, num_k_heads,
-      num_v_heads);
+      num_v_heads, state_io, init_state_from_io);
   check_cuda(cudaPeekAtLastError(),
              "Launch qwen35_gated_delta_rule_f32_kernel");
 
@@ -498,6 +705,51 @@ void qwen35_gated_attention_d256(
       qg, k, v, out, seq_len, num_heads, num_kv_heads);
   check_cuda(cudaPeekAtLastError(),
              "Launch qwen35_causal_gated_attn_d256_kernel");
+}
+
+void qwen35_conv1d_save_state(cudaStream_t stream, const __nv_bfloat16 *in_qkv,
+                              __nv_bfloat16 *conv_state, int seq_len,
+                              int conv_dim) {
+  const int blocks = (conv_dim + THREADS - 1) / THREADS;
+  qwen35_conv1d_save_state_kernel<<<blocks, THREADS, 0, stream>>>(
+      in_qkv, conv_state, seq_len, conv_dim);
+  check_cuda(cudaPeekAtLastError(), "Launch qwen35_conv1d_save_state_kernel");
+}
+
+void qwen35_conv1d_silu_step(cudaStream_t stream, const __nv_bfloat16 *in_qkv,
+                             const __nv_bfloat16 *weight,
+                             __nv_bfloat16 *conv_state, __nv_bfloat16 *out_qkv,
+                             int conv_dim) {
+  const int blocks = (conv_dim + THREADS - 1) / THREADS;
+  qwen35_conv1d_silu_step_kernel<<<blocks, THREADS, 0, stream>>>(
+      in_qkv, weight, conv_state, out_qkv, conv_dim);
+  check_cuda(cudaPeekAtLastError(), "Launch qwen35_conv1d_silu_step_kernel");
+}
+
+void qwen35_gated_attn_decode_step_d256(
+    cudaStream_t stream, __nv_bfloat16 *qg, __nv_bfloat16 *k,
+    const __nv_bfloat16 *v, const __nv_bfloat16 *q_norm,
+    const __nv_bfloat16 *k_norm, __nv_bfloat16 *k_cache, __nv_bfloat16 *v_cache,
+    __nv_bfloat16 *out, int pos, int num_heads, int num_kv_heads, int head_dim,
+    int rotary_dim, float eps, float rope_theta) {
+  if (head_dim != 256 || rotary_dim != 64) {
+    throw std::invalid_argument(
+        "qwen35_gated_attn_decode_step_d256 requires head_dim=256, rotary_dim=64");
+  }
+  const int total_warps = num_heads + num_kv_heads;
+  const int warps_per_block = 4;
+  const int blocks = (total_warps + warps_per_block - 1) / warps_per_block;
+  qwen35_qk_norm_partial_rope_step_256_kernel<<<blocks, warps_per_block * 32, 0,
+                                                stream>>>(
+      qg, k, v, q_norm, k_norm, k_cache, v_cache, pos, num_heads, num_kv_heads,
+      rotary_dim, eps, rope_theta);
+  check_cuda(cudaPeekAtLastError(),
+             "Launch qwen35_qk_norm_partial_rope_step_256_kernel");
+
+  qwen35_gated_attn_decode_d256_kernel<<<num_heads, 128, 0, stream>>>(
+      qg, k_cache, v_cache, out, pos + 1, num_heads, num_kv_heads);
+  check_cuda(cudaPeekAtLastError(),
+             "Launch qwen35_gated_attn_decode_d256_kernel");
 }
 
 } // namespace mdit::gpu

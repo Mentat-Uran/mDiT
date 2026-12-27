@@ -34,7 +34,8 @@ void qwen35_gated_delta_rule(
     const __nv_bfloat16 *dt_bias, const __nv_bfloat16 *z_gate,
     const float *norm_w, __nv_bfloat16 *out, int seq_len, int num_k_heads,
     int num_v_heads, int head_dim, float eps,
-    float *workspace_f32 = nullptr);
+    float *workspace_f32 = nullptr, float *state_io = nullptr,
+    bool init_state_from_io = false);
 
 // Qwen3.5 GatedAttention (head_dim=256, partial split-half RoPE rotary_dim=64,
 // GQA 16:4, zero-centered QK RMSNorm (1+w), causal mask, output * sigmoid(gate)):
@@ -50,5 +51,29 @@ void qwen35_gated_attention_d256(
     const __nv_bfloat16 *k_norm, const float *rope_cos, const float *rope_sin,
     __nv_bfloat16 *out, int seq_len, int num_heads, int num_kv_heads,
     int head_dim, int rotary_dim, float eps);
+
+// Save the last 3 pre-conv rows of `in_qkv` [seq_len, conv_dim] into
+// `conv_state` [3, conv_dim] BF16 (left-padded with zeros if seq_len < 3).
+void qwen35_conv1d_save_state(cudaStream_t stream, const __nv_bfloat16 *in_qkv,
+                              __nv_bfloat16 *conv_state, int seq_len,
+                              int conv_dim);
+
+// Single-step causal depthwise Conv1d (k=4) + SiLU using `conv_state` [3, conv_dim]
+// and current `in_qkv` [conv_dim], shifting `conv_state` in-place.
+void qwen35_conv1d_silu_step(cudaStream_t stream, const __nv_bfloat16 *in_qkv,
+                             const __nv_bfloat16 *weight,
+                             __nv_bfloat16 *conv_state, __nv_bfloat16 *out_qkv,
+                             int conv_dim);
+
+// Single-step Qwen3.5 GatedAttention (head_dim=256, rotary_dim=64, 16:4 GQA):
+//   - Applies zero-centered (1+w) Q/K RMSNorm + partial split-half RoPE at `pos`
+//   - Writes normed+RoPE `k` and raw `v` to `k_cache[pos]` / `v_cache[pos]`
+//   - Computes exact FP32 causal GQA attention over [0..pos] * sigmoid(gate)
+void qwen35_gated_attn_decode_step_d256(
+    cudaStream_t stream, __nv_bfloat16 *qg, __nv_bfloat16 *k,
+    const __nv_bfloat16 *v, const __nv_bfloat16 *q_norm,
+    const __nv_bfloat16 *k_norm, __nv_bfloat16 *k_cache, __nv_bfloat16 *v_cache,
+    __nv_bfloat16 *out, int pos, int num_heads, int num_kv_heads, int head_dim,
+    int rotary_dim, float eps, float rope_theta);
 
 } // namespace mdit::gpu

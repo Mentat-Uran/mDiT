@@ -1,5 +1,6 @@
 #pragma once
 
+#include "models/llm_sampler.hpp"
 #include "models/weights_io.hpp"
 #include "types.hpp"
 
@@ -20,11 +21,13 @@ struct Qwen3VLConfig {
   int hidden_size = 2560;
   int intermediate_size = 9728;
   int num_layers_to_run = 35; // Layers 0..34 produce all 12 Krea2 taps [2..35]
+  int total_layers = 36;      // Full LM depth for autoregressive generate()
   int num_heads = 32;
   int num_kv_heads = 8;
   int head_dim = 128;
   float rms_norm_eps = 1.0e-6F;
   float rope_theta = 5000000.0F;
+  bool load_lm_head = false; // If true, preload final_norm + tied lm_head on GPU
   std::vector<int> tap_layers = {2,  5,  8,  11, 14, 17,
                                  20, 23, 26, 29, 32, 35};
 };
@@ -47,6 +50,19 @@ public:
   encode(cudaStream_t stream, std::span<const std::int32_t> token_ids,
          int strip_prefix, int valid_len = -1);
 
+  // Autoregressive text generation (prefill + KV-cached M=1 FP8 GEMV decode).
+  // Reuses any resident layers and temporarily loads missing tail layers /
+  // final_norm / tied embed_tokens lm_head when constructed in encode-only mode.
+  LlmGenerateResult generate(cudaStream_t stream,
+                             std::span<const std::int32_t> prompt_ids,
+                             const LlmGenerateParams &params,
+                             const LlmTokenCallback &on_token = nullptr,
+                             const LlmCancelCheck &is_cancelled = nullptr);
+
+  // Release any lazily cached LM tail layers / final_norm / lm_head weights
+  // (reclaims ~0.8-1.1 GB VRAM before diffusion starts).
+  void release_lm_head();
+
   const Qwen3VLConfig &config() const { return cfg_; }
   std::size_t weight_bytes() const { return total_weight_bytes_; }
 
@@ -64,12 +80,26 @@ private:
     Fp8LinearWeight fp8_gate;
     Fp8LinearWeight fp8_up;
     Fp8LinearWeight fp8_down;
+
+    std::size_t allocated_bytes() const noexcept {
+      return input_ln.bytes() + post_attn_ln.bytes() + q_norm.bytes() +
+             k_norm.bytes() + fp8_q.allocated_bytes() +
+             fp8_k.allocated_bytes() + fp8_v.allocated_bytes() +
+             fp8_o.allocated_bytes() + fp8_gate.allocated_bytes() +
+             fp8_up.allocated_bytes() + fp8_down.allocated_bytes();
+    }
   };
+
+  LayerWeights load_layer(cudaStream_t stream, int layer_idx,
+                          WeightLoadScratch &scratch);
 
   DeviceId dev_;
   Qwen3VLConfig cfg_;
   SafeTensorsFile st_; // kept open for CPU-mmap embed_tokens lookup
   std::vector<LayerWeights> layers_;
+  std::vector<LayerWeights> extra_layers_; // lazily cached tail layers for generate()
+  gpu::DeviceBuffer<__nv_bfloat16> final_norm_; // [2560]
+  gpu::DeviceBuffer<__nv_bfloat16> lm_head_;    // [151936, 2560]
   std::size_t total_weight_bytes_ = 0;
 };
 

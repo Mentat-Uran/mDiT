@@ -138,16 +138,6 @@ void vec_add(cudaStream_t stream, const __nv_bfloat16 *a,
                   const __nv_bfloat16 *b, __nv_bfloat16 *out,
                   std::size_t count);
 
-// Precompute 1D RoPE (cos, sin) [seq_len, head_dim/2] FP32 on GPU.
-void build_1d_rope_tables(cudaStream_t stream, float *cos_out, float *sin_out,
-                          int seq_len, int head_dim, float theta);
-
-// Precompute 1D RoPE (cos, sin) [seq_len, head_dim/2] FP32 with right-padding
-// mapped to position 1 for `tok >= valid_len` (Flux3 Qwen3-VL convention).
-void build_1d_rope_tables_padded(cudaStream_t stream, float *cos_out,
-                                 float *sin_out, int seq_len, int valid_len,
-                                 int head_dim, float theta);
-
 // Sinusoidal timestep embedding ([cos(phase), sin(phase)], max_period=10000)
 // taking a pre-scaled scalar `timestep_scaled` (e.g. sigma * 1000).
 void sinusoidal_timestep_embed(cudaStream_t stream, float timestep_scaled,
