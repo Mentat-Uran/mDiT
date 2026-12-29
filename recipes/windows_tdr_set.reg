@@ -1,0 +1,7 @@
+Windows Registry Editor Version 5.00
+
+; Relax Windows WDDM GPU TDR timeout for heavy CUDA workloads (reboot required).
+; Default values: TdrDelay = 2s, TdrDdiDelay = 5s.
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\GraphicsDrivers]
+"TdrDelay"=dword:0000000a
+"TdrDdiDelay"=dword:0000000f

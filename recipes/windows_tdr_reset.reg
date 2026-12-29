@@ -1,0 +1,6 @@
+Windows Registry Editor Version 5.00
+
+; Restore Windows WDDM GPU TDR timeout to system defaults (reboot required).
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\GraphicsDrivers]
+"TdrDelay"=-
+"TdrDdiDelay"=-
