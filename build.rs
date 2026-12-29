@@ -503,6 +503,7 @@ fn main() {
 
     if is_msvc {
         cxx_b
+            .static_crt(false)
             .flag("/std:c++20")
             .flag("/utf-8")
             .flag("/Zc:preprocessor")
@@ -538,6 +539,12 @@ fn main() {
     println!("cargo:rustc-link-lib=static=cudart_static");
     println!("cargo:rustc-link-lib=dylib=cublas");
     println!("cargo:rustc-link-lib=dylib=cuda");
+
+    if is_msvc {
+        // Unify CRT linkage onto dynamic MSVCRT (/MD) and suppress LNK4098
+        // when prebuilt CUDA static libs carry a defaultlib:LIBCMT directive.
+        println!("cargo:rustc-link-arg=/NODEFAULTLIB:LIBCMT");
+    }
 
     if cfg!(target_os = "linux") {
         println!("cargo:rustc-link-lib=dylib=stdc++");

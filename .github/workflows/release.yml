@@ -175,6 +175,7 @@ jobs:
           Copy-Item "target\release\${{ matrix.target.bin_name }}" $stage
           Copy-Item "README.md", "LICENSE" $stage
           Copy-Item "examples\*.example.json" (Join-Path $stage "examples")
+          Copy-Item "recipes" (Join-Path $stage "recipes") -Recurse
           Compress-Archive -Path $stage -DestinationPath "dist\$pkg.zip" -Force
 
       - name: Package release archive (Linux)
@@ -189,6 +190,7 @@ jobs:
           chmod +x "${STAGE}/${{ matrix.target.bin_name }}"
           cp README.md LICENSE "${STAGE}/"
           cp examples/*.example.json "${STAGE}/examples/"
+          cp -r recipes "${STAGE}/recipes"
           tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
 
       - name: Upload packaged artifact
