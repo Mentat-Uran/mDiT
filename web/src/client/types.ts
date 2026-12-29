@@ -304,6 +304,7 @@ export interface GenerateAcceptedMeta {
   batch_size?: number;
   started_at_ms?: number;
   attached?: boolean;
+  finished?: boolean;
   first_batch_filename?: string | null;
 }
 

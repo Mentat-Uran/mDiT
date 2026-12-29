@@ -63,6 +63,23 @@ export function useGeneration({
   const pendingResumeIdRef = useRef<string | null>(null);
   const activeRequestIdRef = useRef<string | null>(null);
   activeRequestIdRef.current = activeRequestId;
+  const settledRequestIdsRef = useRef<Set<string>>(new Set());
+  const onBatchCompletedRef = useRef(onBatchCompleted);
+  onBatchCompletedRef.current = onBatchCompleted;
+  const onGeneratedRef = useRef(onGenerated);
+  onGeneratedRef.current = onGenerated;
+
+  const markRequestSettled = useCallback((id?: string | null): boolean => {
+    if (!id) return false;
+    const set = settledRequestIdsRef.current;
+    if (set.has(id)) return true;
+    set.add(id);
+    if (set.size > 64) {
+      const oldest = set.values().next().value;
+      if (oldest !== undefined) set.delete(oldest);
+    }
+    return false;
+  }, []);
 
   useEffect(() => {
     if (!isGenerating) return;
@@ -131,15 +148,17 @@ export function useGeneration({
               if (meta?.first_batch_filename) {
                 focusedFirstBatch = true;
               }
-              saveActiveGenerationSession({
-                requestId: acceptedId,
-                recipe: meta?.recipe ?? opts.initialRecipe ?? "",
-                startedAtMs: startedAtMsRef.current,
-                backendUrl,
-              });
-              if (opts.notifyResumed && meta?.attached && !resumedToastShown) {
-                resumedToastShown = true;
-                pushToast("info", messages.toasts.generationResumed);
+              if (!meta?.finished) {
+                saveActiveGenerationSession({
+                  requestId: acceptedId,
+                  recipe: meta?.recipe ?? opts.initialRecipe ?? "",
+                  startedAtMs: startedAtMsRef.current,
+                  backendUrl,
+                });
+                if (opts.notifyResumed && meta?.attached && !resumedToastShown) {
+                  resumedToastShown = true;
+                  pushToast("info", messages.toasts.generationResumed);
+                }
               }
             },
             onQueued: () => setActiveStage("queued"),
@@ -151,7 +170,7 @@ export function useGeneration({
             onBatchCompleted: (ev) => {
               if (ev.batch_index === 0 && ev.first_filename) {
                 focusedFirstBatch = true;
-                onBatchCompleted?.(ev.first_filename);
+                onBatchCompletedRef.current?.(ev.first_filename);
               }
             },
             onCancelled: () => pushToast("info", messages.toasts.generationCancelled),
@@ -160,39 +179,45 @@ export function useGeneration({
         );
 
         if (notFound) {
+          markRequestSettled(reqId);
           finishGeneratingState(reqId ?? undefined);
-          await onGenerated(undefined);
+          await onGeneratedRef.current(undefined);
           return;
         }
 
         if (result && !cancelled) {
+          const settledId = reqId ?? result.request_id ?? null;
+          const alreadySettled = markRequestSettled(settledId);
           setLastTimings(result.timings);
-          finishGeneratingState(reqId ?? undefined);
-          await onGenerated(focusedFirstBatch ? undefined : result.filename);
-          const totalImages = result.total_images ?? 1;
-          const totalSec = ((result.timings.total_ms ?? 0) / 1000).toFixed(2);
-          if (totalImages > 1) {
-            pushToast(
-              "success",
-              fmt(messages.toasts.generationDoneBatch, {
-                count: totalImages,
-                width: result.width,
-                height: result.height,
-              }),
-            );
-          } else {
-            pushToast(
-              "success",
-              fmt(messages.toasts.generationDone, {
-                width: result.width,
-                height: result.height,
-                sec: totalSec,
-              }),
-            );
+          finishGeneratingState(settledId ?? undefined);
+          await onGeneratedRef.current(focusedFirstBatch ? undefined : result.filename);
+          if (!alreadySettled) {
+            const totalImages = result.total_images ?? 1;
+            const totalSec = ((result.timings.total_ms ?? 0) / 1000).toFixed(2);
+            if (totalImages > 1) {
+              pushToast(
+                "success",
+                fmt(messages.toasts.generationDoneBatch, {
+                  count: totalImages,
+                  width: result.width,
+                  height: result.height,
+                }),
+              );
+            } else {
+              pushToast(
+                "success",
+                fmt(messages.toasts.generationDone, {
+                  width: result.width,
+                  height: result.height,
+                  sec: totalSec,
+                }),
+              );
+            }
           }
           return;
         }
 
+        markRequestSettled(reqId);
         finishGeneratingState(reqId ?? undefined);
       } catch (err) {
         // Keep generation session alive across transient WS disconnects so the
@@ -226,6 +251,7 @@ export function useGeneration({
           }
         }
 
+        markRequestSettled(reqId);
         finishGeneratingState(reqId ?? undefined);
         if (err instanceof DOMException && err.name === "AbortError") {
           pushToast("info", messages.toasts.generationAborted);
@@ -241,6 +267,7 @@ export function useGeneration({
       backendUrl,
       finishGeneratingState,
       fmt,
+      markRequestSettled,
       messages.toasts.generationAborted,
       messages.toasts.generationCancelled,
       messages.toasts.generationDone,
@@ -248,8 +275,6 @@ export function useGeneration({
       messages.toasts.generationFailed,
       messages.toasts.generationReconnecting,
       messages.toasts.generationResumed,
-      onBatchCompleted,
-      onGenerated,
       pushToast,
     ],
   );
@@ -258,9 +283,24 @@ export function useGeneration({
   useEffect(() => {
     if (connectionState !== "online" || streamActiveRef.current) return;
 
-    const serverJob = activeServerJob;
-    const savedSession = loadActiveGenerationSession(backendUrl);
-    const pendingId = pendingResumeIdRef.current;
+    const settled = settledRequestIdsRef.current;
+    const serverJob =
+      activeServerJob && !settled.has(activeServerJob.request_id)
+        ? activeServerJob
+        : null;
+    const rawPendingId = pendingResumeIdRef.current;
+    const pendingId = rawPendingId && !settled.has(rawPendingId) ? rawPendingId : null;
+    if (rawPendingId && !pendingId) {
+      pendingResumeIdRef.current = null;
+    }
+    const rawSavedSession = loadActiveGenerationSession(backendUrl);
+    const savedSession =
+      rawSavedSession && !settled.has(rawSavedSession.requestId)
+        ? rawSavedSession
+        : null;
+    if (rawSavedSession && !savedSession) {
+      clearActiveGenerationSession(rawSavedSession.requestId);
+    }
 
     const targetId = serverJob?.request_id ?? pendingId ?? savedSession?.requestId ?? null;
     if (!targetId) return;

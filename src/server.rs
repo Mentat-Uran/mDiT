@@ -478,10 +478,13 @@ impl GenerateJob {
         let _ = self.events.send((ev_name.to_string(), payload));
     }
 
-    fn finish(&self, ev_name: &str, payload: Value) {
+    fn mark_terminal(&self, ev_name: &str, payload: &Value) {
         if let Ok(mut st) = self.state.lock() {
             st.terminal = Some((ev_name.to_string(), payload.clone()));
         }
+    }
+
+    fn emit_terminal(&self, ev_name: &str, payload: Value) {
         let _ = self.events.send((ev_name.to_string(), payload));
     }
 
@@ -831,6 +834,7 @@ impl ServerState {
                 "batch_size": job.batch_size,
                 "started_at_ms": job.started_at_ms,
                 "attached": true,
+                "finished": terminal.is_some(),
                 "first_batch_filename": first_batch_filename,
             }),
         ));
@@ -2604,24 +2608,20 @@ fn handle_ws_text_message(
                     cj.attached_gen.remove(&req_id_c);
                 }
 
-                match outcome {
-                    Ok(val) => {
-                        gen_job_c.finish("result", val);
-                    }
-                    Err(e) if is_cancelled_err(&e) => {
-                        gen_job_c.finish(
-                            "cancelled",
-                            json!({ "request_id": req_id_c, "reason": format_err_chain(&e) }),
-                        );
-                    }
-                    Err(e) => {
-                        gen_job_c.finish(
-                            "error",
-                            json!({ "request_id": req_id_c, "error": format_err_chain(&e) }),
-                        );
-                    }
-                }
+                let (term_event, term_payload) = match outcome {
+                    Ok(val) => ("result", val),
+                    Err(e) if is_cancelled_err(&e) => (
+                        "cancelled",
+                        json!({ "request_id": req_id_c, "reason": format_err_chain(&e) }),
+                    ),
+                    Err(e) => (
+                        "error",
+                        json!({ "request_id": req_id_c, "error": format_err_chain(&e) }),
+                    ),
+                };
+                gen_job_c.mark_terminal(term_event, &term_payload);
                 st_c.broadcast_server_info();
+                gen_job_c.emit_terminal(term_event, term_payload);
                 st_c.schedule_generate_job_cleanup(req_id_c);
             });
         }
@@ -3733,10 +3733,10 @@ mod tests {
         assert!(!cancel_a.load(Ordering::SeqCst));
         tokio::time::sleep(Duration::from_millis(140)).await;
         assert!(cancel_a.load(Ordering::SeqCst));
-        gen_a.finish(
-            "cancelled",
-            json!({ "request_id": "job_timeout", "reason": "watchdog expired" }),
-        );
+        let cancel_payload =
+            json!({ "request_id": "job_timeout", "reason": "watchdog expired" });
+        gen_a.mark_terminal("cancelled", &cancel_payload);
+        gen_a.emit_terminal("cancelled", cancel_payload);
         state.unregister_job("job_timeout");
 
         // 3. Detaching then reattaching within grace window disarms watchdog,
@@ -3789,6 +3789,7 @@ mod tests {
         let m2: Value = serde_json::from_str(&rx_re.recv().await.unwrap()).unwrap();
         assert_eq!(m1["event"], "accepted");
         assert_eq!(m1["data"]["attached"], true);
+        assert_eq!(m1["data"]["finished"], false);
         assert_eq!(m2["event"], "progress");
         assert_eq!(m2["data"]["step"], 3);
 
@@ -3797,10 +3798,10 @@ mod tests {
         assert!(!cancel_b.load(Ordering::SeqCst));
 
         // Job finishes -> attached client receives live result
-        gen_b.finish(
-            "result",
-            json!({ "request_id": "job_resume", "filename": "out.png", "width": 1024, "height": 1024 }),
-        );
+        let res_payload =
+            json!({ "request_id": "job_resume", "filename": "out.png", "width": 1024, "height": 1024 });
+        gen_b.mark_terminal("result", &res_payload);
+        gen_b.emit_terminal("result", res_payload);
         state.unregister_job("job_resume");
         let m3: Value = serde_json::from_str(&rx_re.recv().await.unwrap()).unwrap();
         assert_eq!(m3["event"], "result");
@@ -3818,6 +3819,7 @@ mod tests {
         let l1: Value = serde_json::from_str(&rx_late.recv().await.unwrap()).unwrap();
         let l2: Value = serde_json::from_str(&rx_late.recv().await.unwrap()).unwrap();
         assert_eq!(l1["event"], "accepted");
+        assert_eq!(l1["data"]["finished"], true);
         assert_eq!(l2["event"], "result");
         assert_eq!(l2["data"]["filename"], "out.png");
 

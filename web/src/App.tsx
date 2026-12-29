@@ -66,6 +66,21 @@ export function App() {
   const canvasImageRef = useRef<HTMLImageElement | null>(null);
   const galleryAnchorGetterRef = useRef<((filename: string) => FlipRect | null) | null>(null);
 
+  const handleBatchCompleted = useCallback(
+    (firstFilename?: string) => {
+      if (firstFilename) studio.setSelectedFilename(firstFilename);
+    },
+    [studio.setSelectedFilename],
+  );
+
+  const handleGenerated = useCallback(
+    async (filename?: string) => {
+      if (filename) studio.setSelectedFilename(filename);
+      await studio.loadOutputs(filename);
+    },
+    [studio.loadOutputs, studio.setSelectedFilename],
+  );
+
   const gen = useGeneration({
     client: studio.client,
     backendUrl: studio.backendUrl,
@@ -76,13 +91,8 @@ export function App() {
     currentParams: studio.currentParams,
     batchCount: studio.batchCount,
     batchSize: studio.batchSize,
-    onBatchCompleted: (firstFilename) => {
-      if (firstFilename) studio.setSelectedFilename(firstFilename);
-    },
-    onGenerated: async (filename) => {
-      if (filename) studio.setSelectedFilename(filename);
-      await studio.loadOutputs(filename);
-    },
+    onBatchCompleted: handleBatchCompleted,
+    onGenerated: handleGenerated,
     pushToast,
   });
 
