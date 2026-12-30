@@ -16,6 +16,7 @@ import {
 } from "../../ui";
 import { ImageInputField } from "../ImageInputField";
 import { ResolutionField } from "../ResolutionField";
+import { StoryboardField } from "../StoryboardField";
 import styles from "../ComposerPanel.module.scss";
 
 export interface SchemaFieldProps {
@@ -77,6 +78,22 @@ export function SchemaField({
       </div>
     );
   };
+
+  if (field.widget === "storyboard") {
+    return (
+      <div className={styles.fieldBlock}>
+        <StoryboardField
+          field={field}
+          params={params}
+          value={val}
+          canQuickGenerate={canQuickGenerate}
+          onGenerate={onGenerate}
+          onChange={(next) => onChangeField(field.key, next)}
+          onPatchParams={onPatchParams}
+        />
+      </div>
+    );
+  }
 
   if (field.widget === "image" || field.widget === "image_list") {
     return (
@@ -207,9 +224,15 @@ export function SchemaField({
     const hk = field.height_key || "height";
     const w = Number(params[wk] ?? 1024);
     const h = Number(params[hk] ?? 1024);
+    const uf = Number(params.upscale_factor ?? 1.0);
+    const hasUpscale = Number.isFinite(uf) && uf > 1.01 && w > 0 && h > 0;
+    const outW = hasUpscale ? Math.max(2, Math.round(w * uf) & ~1) : w;
+    const outH = hasUpscale ? Math.max(2, Math.round(h * uf) & ~1) : h;
     const mpLabel =
       w > 0 && h > 0
-        ? `${((w * h) / 1_000_000).toFixed(2)} MP`
+        ? hasUpscale
+          ? `→ ${outW}×${outH}`
+          : `${((w * h) / 1_000_000).toFixed(2)} MP`
         : messages.composer.resolutionAutoNote;
 
     return (
@@ -308,12 +331,17 @@ export function SchemaField({
   }
 
   const isInt = field.widget === "integer";
+  const numVal = Number(val ?? field.default ?? 0);
+  const rightMeta: ReactNode =
+    field.key === "upscale_factor" && (!Number.isFinite(numVal) || numVal <= 1.01) ? (
+      <span className={styles.metaRight}>{messages.composer.upscalerSkipped}</span>
+    ) : undefined;
   return (
     <div className={styles.fieldBlock}>
-      {renderLabel()}
+      {renderLabel(rightMeta)}
       <NumberField
         id={`f-${field.key}`}
-        value={Number(val ?? field.default ?? 0)}
+        value={numVal}
         defaultValue={Number(field.default ?? 0)}
         min={field.min}
         max={field.max}

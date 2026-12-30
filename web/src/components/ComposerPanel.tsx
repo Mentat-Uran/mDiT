@@ -93,8 +93,19 @@ export function ComposerPanel({
 
   const recipeId = recipe?.id ?? "";
   const schema = recipe?.request_schema ?? [];
-  const primaryFields = schema.filter((f) => f.group === "primary");
-  const samplingFields = schema.filter((f) => f.group === "sampling");
+  const storyboardField = schema.find((f) => f.widget === "storyboard");
+  const storyboardShots =
+    storyboardField && Array.isArray(params[storyboardField.key])
+      ? (params[storyboardField.key] as Array<{ prompt?: unknown }>)
+      : [];
+  const isStoryboardActive = storyboardShots.length > 0;
+
+  const primaryFields = schema.filter(
+    (f) => f.group === "primary" && !(isStoryboardActive && f.key === "prompt"),
+  );
+  const samplingFields = schema.filter(
+    (f) => f.group === "sampling" && !(isStoryboardActive && f.key === "duration_sec"),
+  );
   const advancedFields = schema.filter((f) => f.group === "advanced");
 
   const setField = (key: string, value: unknown) => {
@@ -105,7 +116,15 @@ export function ComposerPanel({
   };
 
   const hasRequiredFilled = schema.every((f) => {
+    if (f.widget === "storyboard" && isStoryboardActive) {
+      return storyboardShots.every(
+        (s) => typeof s?.prompt === "string" && s.prompt.trim().length > 0,
+      );
+    }
     if (!f.required) return true;
+    if (isStoryboardActive && (f.key === "prompt" || f.key === "duration_sec")) {
+      return true;
+    }
     if (f.widget === "resolution") {
       return Number(params[f.width_key || "width"]) > 0 && Number(params[f.height_key || "height"]) > 0;
     }
@@ -215,10 +234,10 @@ export function ComposerPanel({
         isCancelling={isCancelling}
         canGenerate={canGenerate && !isPolishingPrompt}
         hasRequiredFilled={hasRequiredFilled}
-        batchCount={batchCount}
-        batchSize={batchSize}
-        onChangeBatchCount={onChangeBatchCount}
-        onChangeBatchSize={onChangeBatchSize}
+        batchCount={storyboardField ? 1 : batchCount}
+        batchSize={storyboardField ? 1 : batchSize}
+        onChangeBatchCount={storyboardField ? undefined : onChangeBatchCount}
+        onChangeBatchSize={storyboardField ? undefined : onChangeBatchSize}
         progress={progress}
         activeStage={activeStage}
         elapsedSec={elapsedSec}

@@ -36,6 +36,7 @@ export interface FieldSpec {
     | "resolution"
     | "image"
     | "image_list"
+    | "storyboard"
     | string;
   default: unknown;
   required?: boolean;
@@ -161,15 +162,40 @@ export interface BatchMeta {
   batch_count?: number;
 }
 
+export interface StoryboardShotInput {
+  prompt: string;
+  duration_sec?: number | null;
+  seed?: number | null;
+}
+
+export interface StoryboardMeta {
+  role: "final" | "shot" | string;
+  shot_index?: number;
+  shot_count?: number;
+  folder?: string;
+  transition?: string;
+  transition_sec?: number;
+  audio_loudnorm?: boolean;
+  scripts?: string[];
+}
+
 export interface OutputMeta {
   recipe?: string;
   residency?: string;
   models?: Record<string, unknown>;
   params?: Record<string, unknown>;
   batch?: BatchMeta;
+  storyboard?: StoryboardMeta;
   // Backward-read tolerance for previously saved outputs
   prompt?: string;
   seed?: number;
+  width?: number;
+  height?: number;
+  frames?: number;
+  fps?: number;
+  duration_sec?: number;
+  audio_sample_rate?: number;
+  audio_channels?: number;
   timings?: Record<string, number>;
   created_at_ms?: number;
 }
@@ -178,14 +204,39 @@ export interface OutputItem {
   filename: string;
   url: string;
   thumb_url?: string;
+  poster_url?: string;
   mime_type: string;
   size_bytes: number;
   width: number | null;
   height: number | null;
+  frames?: number | null;
+  fps?: number | null;
+  duration_sec?: number | null;
   modified_ms: number;
   favorite?: boolean;
   rating?: number;
   meta: OutputMeta | null;
+}
+
+export function isVideoOutput(
+  item: { mime_type?: string | null; filename?: string | null } | null | undefined,
+): boolean {
+  if (!item) return false;
+  if (item.mime_type && item.mime_type.toLowerCase().startsWith("video/")) {
+    return true;
+  }
+  const low = item.filename?.toLowerCase() ?? "";
+  return low.endsWith(".mp4") || low.endsWith(".mkv");
+}
+
+export function videoPosterUrl(
+  item: { url: string; poster_url?: string | null; modified_ms?: number | null } | null | undefined,
+): string | undefined {
+  if (!item) return undefined;
+  if (item.poster_url) return item.poster_url;
+  const sep = item.url.includes("?") ? "&" : "?";
+  const v = item.modified_ms ? `&v=${item.modified_ms}` : "";
+  return `${item.url}${sep}poster=1${v}`;
 }
 
 export interface OutputsListResponse {
@@ -237,8 +288,12 @@ export interface GenerateProgressEvent {
   total_steps: number;
   step_ms: number;
   progress: number;
+  shot_index?: number;
+  shot_count?: number;
+  shot_progress?: number;
   batch_index?: number;
   batch_count?: number;
+  batch_progress?: number;
   image_index?: number;
   batch_size?: number;
 }
@@ -268,6 +323,9 @@ export interface GenerateResultImage {
   seed: number;
   mime_type: string;
   image_bytes: number;
+  frames?: number;
+  fps?: number;
+  duration_sec?: number;
   batch_id?: string;
   batch_index?: number;
   image_index?: number;
@@ -275,6 +333,7 @@ export interface GenerateResultImage {
   filename?: string;
   url?: string;
   thumb_url?: string;
+  poster_url?: string;
   image_base64?: string;
 }
 
@@ -286,11 +345,15 @@ export interface GenerateResult {
   seed: number;
   mime_type: string;
   image_bytes: number;
+  frames?: number;
+  fps?: number;
+  duration_sec?: number;
   timings: Record<string, number>;
   saved_path?: string;
   filename?: string;
   url?: string;
   thumb_url?: string;
+  poster_url?: string;
   image_base64?: string;
   batch_count?: number;
   batch_size?: number;

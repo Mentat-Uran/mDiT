@@ -374,8 +374,15 @@ export function useGeneration({
       return;
     }
 
-    const safeBatchCount = Math.max(1, Math.min(64, Math.round(batchCount || 1)));
-    const safeBatchSize = Math.max(1, Math.min(16, Math.round(batchSize || 1)));
+    const isVideoStoryboardRecipe = selectedRecipe.request_schema.some(
+      (f) => f.widget === "storyboard",
+    );
+    const safeBatchCount = isVideoStoryboardRecipe
+      ? 1
+      : Math.max(1, Math.min(64, Math.round(batchCount || 1)));
+    const safeBatchSize = isVideoStoryboardRecipe
+      ? 1
+      : Math.max(1, Math.min(16, Math.round(batchSize || 1)));
 
     await runStreamLifecycle(
       (callbacks, signal) =>

@@ -90,6 +90,7 @@ export const en: Messages = {
     uploadedImage: "Uploaded image",
     removeImageAria: "Remove image {index}",
     resolutionAutoNote: "Auto-match reference",
+    upscalerSkipped: "Skipped",
     customSize: "Custom",
     resPresets: "Aspect & Size",
     resizeHandle: "Drag to resize · Double-click to reset",
@@ -98,11 +99,25 @@ export const en: Messages = {
     batchSize: "Batch size",
     generateBatch: "Generate ({total})",
     batchProgressPrefix: "Batch {batch}/{batches}",
+    batchOverall: "Batches · {batch}/{batches}",
+    shotProgressPrefix: "Shot {shot}/{shots}",
+    storyboardOverall: "Storyboard · Shot {shot}/{shots}",
     polishPrompt: "Polish",
     stopPromptAssist: "Stop",
     undoPromptAssist: "Undo",
     promptAssistDone: "Prompt polished ({tps} tok/s)",
     promptAssistFailed: "Prompt assist failed",
+    enableStoryboard: "Multi-shot storyboard",
+    storyboardTitle: "Storyboard",
+    storyboardSummary: "{count} shots · ~{sec}s",
+    switchToSingleShot: "Single shot",
+    addShot: "Add shot ({count}/{max})",
+    moveShotUp: "Move shot up",
+    moveShotDown: "Move shot down",
+    removeShot: "Remove shot",
+    shotPromptPlaceholder: "Describe this shot's scene, action, camera, and audio...",
+    shotDuration: "Sec",
+    shotSeed: "Seed",
   },
 
   stage: {
@@ -122,11 +137,13 @@ export const en: Messages = {
     toggleImageInfo: "Image details",
     promptLabel: "Prompt",
     batchBadgeTooltip: "Batch ({count} images)",
+    storyboardBadgeTooltip: "Storyboard ({shots} shots + Full)",
     batchPreviewTitle: "Batch images",
     prevInBatch: "Previous in batch (↑)",
     nextInBatch: "Next in batch (↓)",
     deleteBatch: "Delete batch ({count})",
     confirmDeleteBatch: "Confirm delete {count}?",
+    storyboardFinalBadge: "Full",
   },
 
   gallery: {
@@ -178,6 +195,9 @@ export const en: Messages = {
     expandBatch: "Expand batch ({count} images)",
     collapseBatch: "Collapse batch",
     batchExpandHint: "{count} images",
+    expandStoryboard: "Expand storyboard ({shots} shots + Full)",
+    collapseStoryboard: "Collapse storyboard",
+    storyboardExpandHint: "{shots} shots + Full",
     batchCollapseHint: "Click to collapse",
   },
 
@@ -341,8 +361,12 @@ export const en: Messages = {
     prepare_cond: "Preparing conditioning",
     preprocess_refs: "Precomputing Ref-KV",
     denoise: "Denoising",
-    vae_decode: "Decoding image",
-    image_encode: "Saving image",
+    latent_upscale: "Upscaling latent",
+    refine: "High-res refining",
+    vae_decode: "Decoding video/image",
+    audio_decode: "Decoding audio",
+    video_stitch: "Stitching storyboard",
+    image_encode: "Saving output",
   },
 
   timings: {
@@ -355,9 +379,17 @@ export const en: Messages = {
     preprocess_refs_ms: "Ref-KV Cache",
     graph_capture_ms: "CUDA Graph Capture",
     denoise_ms: "Denoise",
+    load_upscaler_ms: "Upscaler Load",
+    upscale_ms: "Latent Upscale",
+    pass2_denoise_ms: "High-Res Refine",
     load_vae_ms: "VAE Load",
     vae_decode_ms: "VAE Decode",
-    image_encode_ms: "Image Encode",
+    load_video_vae_ms: "Video VAE Load",
+    video_vae_decode_ms: "Video VAE Decode",
+    load_audio_vae_ms: "Audio VAE Load",
+    audio_vae_decode_ms: "Audio VAE Decode",
+    video_stitch_ms: "Storyboard Stitch",
+    image_encode_ms: "Media Encode",
   },
 
   residency: {
@@ -482,6 +514,55 @@ export const en: Messages = {
     use_cuda_graph: {
       label: "CUDA Graph",
       description: "Reuse static CUDA Graphs across steps to eliminate launch gaps.",
+    },
+    duration_sec: {
+      label: "Duration (s)",
+      description: "Clip duration in seconds (snapped to the model's frame grid).",
+    },
+    fps: {
+      label: "FPS",
+      description: "Output frame rate (24 native; 30/60 re-timed output).",
+    },
+    upscale_factor: {
+      label: "Upscaler",
+      description: "<= 1.0 skips upscaler; 1.5–2.0 enables 3D Latent Upscaler.",
+    },
+    upscale_refine: {
+      label: "Refine",
+      description: "Run Pass-2 high-res SplitSigmas denoising after upscaling.",
+    },
+    upscale_refine_ratio: {
+      label: "Refine Ratio",
+      description: "Fraction of tail sigmas denoised in Pass 2.",
+    },
+    shift_video: {
+      label: "Video Shift",
+      description: "Flow-matching sigma shift for video stream.",
+    },
+    shift_audio: {
+      label: "Audio Shift",
+      description: "Flow-matching sigma shift for audio stream.",
+    },
+    transition: {
+      label: "Transition",
+      description: "Transition between storyboard shots.",
+    },
+    transition_sec: {
+      label: "Transition (s)",
+      description: "Crossfade duration in seconds.",
+    },
+    audio_loudnorm: {
+      label: "Loudnorm",
+      description: "Apply EBU R128 loudness normalization when stitching.",
+    },
+    video_encoder: {
+      label: "Encoder",
+      description: "FFmpeg video encoder (auto prefers HEVC NVENC).",
+    },
+    ffmpeg_args: {
+      label: "FFmpeg Args",
+      placeholder: "e.g. -cq 16 -preset p7",
+      description: "Extra FFmpeg output flags appended after encoder defaults.",
     },
   },
 

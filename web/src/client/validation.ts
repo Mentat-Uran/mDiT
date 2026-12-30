@@ -240,9 +240,19 @@ function validateModelSlot(
   return norm;
 }
 
+function hasActiveStoryboard(
+  schema: FieldSpec[],
+  rawParams: Record<string, unknown>,
+): boolean {
+  return schema.some(
+    (f) => f.widget === "storyboard" && Array.isArray(rawParams[f.key]) && (rawParams[f.key] as unknown[]).length > 0,
+  );
+}
+
 function validateParamField(
   field: FieldSpec,
   rawParams: Record<string, unknown>,
+  schema: FieldSpec[],
   issues: ValidationIssue[],
 ): void {
   if (field.widget === "resolution") {
@@ -273,8 +283,11 @@ function validateParamField(
   }
 
   const val = rawParams[field.key];
+  const coveredByStoryboard =
+    (field.key === "prompt" || field.key === "duration_sec") &&
+    hasActiveStoryboard(schema, rawParams);
   if (val === undefined) {
-    if (field.required) {
+    if (field.required && !coveredByStoryboard) {
       issues.push(
         makeIssue("paramMissingRequired", { key: field.key, label: field.label }),
       );
@@ -282,10 +295,27 @@ function validateParamField(
     return;
   }
 
+  if (field.widget === "storyboard") {
+    if (!Array.isArray(val)) {
+      issues.push(makeIssue("paramImageArrayRequired", { key: field.key }));
+      return;
+    }
+    if (field.max !== undefined && val.length > field.max) {
+      issues.push(makeIssue("paramMaxValue", { key: field.key, max: field.max, value: val.length }));
+    }
+    for (const item of val) {
+      if (!isPlainObject(item) || typeof item.prompt !== "string" || !item.prompt.trim()) {
+        issues.push(makeIssue("paramEmptyRequired", { key: field.key }));
+        break;
+      }
+    }
+    return;
+  }
+
   if (field.widget === "textarea" || field.widget === "text" || field.widget === "image") {
     if (typeof val !== "string") {
       issues.push(makeIssue("paramStringRequired", { key: field.key }));
-    } else if (field.required && !val.trim()) {
+    } else if (field.required && !coveredByStoryboard && !val.trim()) {
       issues.push(makeIssue("paramEmptyRequired", { key: field.key }));
     }
     return;
@@ -493,7 +523,7 @@ export function validateRequestDocument(
         }
       }
       for (const field of recipe.request_schema) {
-        validateParamField(field, doc.params, issues);
+        validateParamField(field, doc.params, recipe.request_schema, issues);
       }
       Object.assign(mergedParams, structuredClone(doc.params));
     }

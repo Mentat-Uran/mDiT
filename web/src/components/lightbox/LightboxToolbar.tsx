@@ -18,6 +18,7 @@ import styles from "../Lightbox.module.scss";
 export interface LightboxToolbarProps {
   state: PresenceState;
   item: OutputItem;
+  isVideo?: boolean;
   fitMode: boolean;
   scale: number;
   infoOpen: boolean;
@@ -35,6 +36,7 @@ export interface LightboxToolbarProps {
 export function LightboxToolbar({
   state,
   item,
+  isVideo = false,
   fitMode,
   scale,
   infoOpen,
@@ -71,41 +73,45 @@ export function LightboxToolbar({
       </div>
 
       <div className={styles.controls}>
-        <div className={styles.zoomPill}>
-          <Button
-            variant="ghost"
-            size="xs"
-            iconOnly
-            onClick={onZoomOut}
-            title={messages.lightbox.zoomOut}
-            aria-label={messages.lightbox.zoomOut}
-          >
-            <IconZoomOut size={14} />
-          </Button>
-          <span className={styles.zoomVal}>{displayZoomPct}</span>
-          <Button
-            variant="ghost"
-            size="xs"
-            iconOnly
-            onClick={onZoomIn}
-            title={messages.lightbox.zoomIn}
-            aria-label={messages.lightbox.zoomIn}
-          >
-            <IconZoomIn size={14} />
-          </Button>
-          <Button variant={fitMode ? "primary" : "ghost"} size="xs" onClick={onResetFit}>
-            {messages.lightbox.fit}
-          </Button>
-          <Button
-            variant={!fitMode && Math.abs(scale - 1) < 0.01 ? "primary" : "ghost"}
-            size="xs"
-            onClick={onOneToOne}
-          >
-            1:1
-          </Button>
-        </div>
+        {!isVideo && (
+          <>
+            <div className={styles.zoomPill}>
+              <Button
+                variant="ghost"
+                size="xs"
+                iconOnly
+                onClick={onZoomOut}
+                title={messages.lightbox.zoomOut}
+                aria-label={messages.lightbox.zoomOut}
+              >
+                <IconZoomOut size={14} />
+              </Button>
+              <span className={styles.zoomVal}>{displayZoomPct}</span>
+              <Button
+                variant="ghost"
+                size="xs"
+                iconOnly
+                onClick={onZoomIn}
+                title={messages.lightbox.zoomIn}
+                aria-label={messages.lightbox.zoomIn}
+              >
+                <IconZoomIn size={14} />
+              </Button>
+              <Button variant={fitMode ? "primary" : "ghost"} size="xs" onClick={onResetFit}>
+                {messages.lightbox.fit}
+              </Button>
+              <Button
+                variant={!fitMode && Math.abs(scale - 1) < 0.01 ? "primary" : "ghost"}
+                size="xs"
+                onClick={onOneToOne}
+              >
+                1:1
+              </Button>
+            </div>
 
-        <div className={styles.sep} />
+            <div className={styles.sep} />
+          </>
+        )}
 
         <Button variant={infoOpen ? "primary" : "ghost"} size="xs" onClick={onToggleInfo}>
           <IconInfo size={14} />

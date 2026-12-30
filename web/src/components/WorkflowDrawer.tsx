@@ -24,7 +24,10 @@ const STAGE_ORDER = [
   "prepare_cond",
   "preprocess_refs",
   "denoise",
+  "latent_upscale",
+  "refine",
   "vae_decode",
+  "audio_decode",
   "image_encode",
 ];
 
@@ -45,9 +48,17 @@ function getStageTiming(
   if (node.stage === "denoise") {
     return timings.denoise_ms !== undefined ? formatDurationMs(timings.denoise_ms) : null;
   }
+  if (node.stage === "latent_upscale") {
+    const t = (timings.upscale_ms ?? 0) + (timings.pass2_denoise_ms ?? 0);
+    return t > 0 ? formatDurationMs(t) : null;
+  }
   if (node.stage === "vae_decode") {
-    return timings.vae_decode_ms !== undefined
-      ? formatDurationMs(timings.vae_decode_ms)
+    const t = timings.vae_decode_ms ?? timings.video_vae_decode_ms;
+    return t !== undefined ? formatDurationMs(t) : null;
+  }
+  if (node.stage === "audio_decode") {
+    return timings.audio_vae_decode_ms !== undefined
+      ? formatDurationMs(timings.audio_vae_decode_ms)
       : null;
   }
   if (node.stage === "image_encode") {
@@ -144,7 +155,23 @@ export function WorkflowDrawer({
       ) : (
         <>
           <div className={styles.summaryRow}>
-            <Badge tone="neutral">{messages.workflow.pipelineFlow}</Badge>
+            <Badge tone="neutral">
+              {progress &&
+              (progress.shot_count ?? 0) > 1 &&
+              typeof progress.shot_index === "number"
+                ? `${messages.workflow.pipelineFlow} · ${fmt(messages.composer.shotProgressPrefix, {
+                    shot: progress.shot_index + 1,
+                    shots: progress.shot_count ?? 1,
+                  })}`
+                : progress &&
+                    (progress.batch_count ?? 1) > 1 &&
+                    typeof progress.batch_index === "number"
+                  ? `${messages.workflow.pipelineFlow} · ${fmt(messages.composer.batchProgressPrefix, {
+                      batch: progress.batch_index + 1,
+                      batches: progress.batch_count ?? 1,
+                    })}`
+                  : messages.workflow.pipelineFlow}
+            </Badge>
             <div className={styles.legend}>
               <span className={styles.legendItem}>
                 <i className={`${styles.dot} ${styles.dotRunning}`} />
@@ -164,9 +191,11 @@ export function WorkflowDrawer({
               const isSelected = selectedNode?.id === node.id;
               const stepBadge =
                 state === "running" &&
-                node.stage === "denoise" &&
-                progress?.stage === "denoise" &&
-                progress.total_steps > 0
+                progress &&
+                progress.step > 0 &&
+                progress.total_steps > 0 &&
+                ((node.stage === "denoise" && progress.stage === "denoise") ||
+                  (node.stage === "latent_upscale" && progress.stage === "refine"))
                   ? `${progress.step}/${progress.total_steps}`
                   : null;
               const edgeLabels = outgoingEdgeMap.get(node.id);

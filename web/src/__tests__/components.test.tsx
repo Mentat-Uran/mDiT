@@ -156,6 +156,85 @@ describe("Modular Studio UI components & i18n", () => {
     expect(onCancel).toHaveBeenCalledTimes(1);
   });
 
+  it("ComposerPanel renders dual progress bars for storyboard shots and multi-batch generation", () => {
+    const { rerender } = wrap(
+      <ComposerPanel
+        recipe={CUSTOM_RECIPE}
+        params={{ ...CUSTOM_RECIPE.default_params }}
+        onChangeParams={vi.fn()}
+        isLoaded={true}
+        isLoadingRecipe={false}
+        isGenerating={true}
+        isCancelling={false}
+        canGenerate={true}
+        progress={{
+          stage: "refine",
+          step: 2,
+          total_steps: 4,
+          step_ms: 14500,
+          progress: 0.28,
+          shot_index: 1,
+          shot_count: 6,
+          shot_progress: 0.68,
+          batch_index: 1,
+          batch_count: 6,
+          batch_size: 1,
+        }}
+        activeStage="refine"
+        elapsedSec={215.3}
+        onGenerate={vi.fn()}
+        onCancel={vi.fn()}
+        onOpenRecipeConfig={vi.fn()}
+      />,
+      "zh-CN",
+    );
+
+    expect(screen.getByText("总进度 · 分镜 2/6")).toBeInTheDocument();
+    expect(screen.getByText("28% · 已耗时 215.3s")).toBeInTheDocument();
+    let sub = screen.getByTestId("sub-item-progress");
+    expect(sub).toHaveTextContent("高分辨率精修");
+    expect(sub).toHaveTextContent("2/4 · 14.50s");
+
+    rerender(
+      <ThemeProvider>
+        <I18nProvider initialLocale="zh-CN">
+          <ComposerPanel
+            recipe={CUSTOM_RECIPE}
+            params={{ ...CUSTOM_RECIPE.default_params }}
+            onChangeParams={vi.fn()}
+            isLoaded={true}
+            isLoadingRecipe={false}
+            isGenerating={true}
+            isCancelling={false}
+            canGenerate={true}
+            progress={{
+              stage: "denoise",
+              step: 5,
+              total_steps: 8,
+              step_ms: 620,
+              progress: 0.41,
+              batch_index: 1,
+              batch_count: 4,
+              batch_progress: 0.64,
+              batch_size: 2,
+            }}
+            activeStage="denoise"
+            elapsedSec={18.2}
+            onGenerate={vi.fn()}
+            onCancel={vi.fn()}
+            onOpenRecipeConfig={vi.fn()}
+          />
+        </I18nProvider>
+      </ThemeProvider>,
+    );
+
+    expect(screen.getByText("总进度 · 第 2/4 批")).toBeInTheDocument();
+    expect(screen.getByText("41% · 已耗时 18.2s")).toBeInTheDocument();
+    sub = screen.getByTestId("sub-item-progress");
+    expect(sub).toHaveTextContent("扩散去噪");
+    expect(sub).toHaveTextContent("5/8 · 0.62s");
+  });
+
   it("ComposerPanel supports dragging, keyboard nudge, and double-click width reset", () => {
     const onResizeWidth = vi.fn();
     const onResetWidth = vi.fn();
@@ -1615,5 +1694,69 @@ describe("Modular Studio UI components & i18n", () => {
     } finally {
       Element.prototype.scrollIntoView = origScrollIntoView;
     }
+  });
+
+  it("Video players use full-resolution poster_url (not square thumb_url) on main stage and lightbox", () => {
+    const videoItem: OutputItem = {
+      filename: "reimu_spring_daily_720p/final.mp4",
+      url: "/v1/outputs/reimu_spring_daily_720p/final.mp4",
+      thumb_url: "/v1/outputs/reimu_spring_daily_720p/final.mp4?thumb=160&v=5000",
+      poster_url: "/v1/outputs/reimu_spring_daily_720p/final.mp4?poster=1&v=5000",
+      mime_type: "video/mp4",
+      size_bytes: 20_000_000,
+      width: 1280,
+      height: 720,
+      duration_sec: 29.25,
+      modified_ms: 5000,
+      meta: null,
+    };
+
+    const { container } = wrap(
+      <CanvasStage
+        baseUrl=""
+        items={[videoItem]}
+        selected={videoItem}
+        isGenerating={false}
+        onSelect={vi.fn()}
+        onRefresh={vi.fn()}
+        onZoom={vi.fn()}
+        onCopy={vi.fn()}
+        onSaveAs={vi.fn()}
+        onDelete={vi.fn().mockResolvedValue(undefined)}
+        onReuseParams={vi.fn()}
+        onCopyText={vi.fn()}
+      />,
+      "en",
+    );
+    const stageVideo = container.querySelector("video");
+    expect(stageVideo).not.toBeNull();
+    expect(stageVideo?.getAttribute("poster")).toBe(
+      "/v1/outputs/reimu_spring_daily_720p/final.mp4?poster=1&v=5000",
+    );
+    expect(stageVideo?.getAttribute("preload")).toBe("metadata");
+
+    // Fallback when poster_url is omitted still uses ?poster=1 (never thumb_url)
+    const legacyVideo: OutputItem = { ...videoItem, poster_url: undefined };
+    wrap(
+      <Lightbox
+        open={true}
+        baseUrl=""
+        items={[legacyVideo]}
+        current={legacyVideo}
+        onSelect={vi.fn()}
+        onClose={vi.fn()}
+        onCopy={vi.fn()}
+        onSaveAs={vi.fn()}
+        onDelete={vi.fn().mockResolvedValue(undefined)}
+        onReuseParams={vi.fn()}
+        onCopyText={vi.fn()}
+      />,
+      "en",
+    );
+    const videos = document.body.querySelectorAll("video");
+    const lbVideo = videos[videos.length - 1];
+    expect(lbVideo?.getAttribute("poster")).toBe(
+      "/v1/outputs/reimu_spring_daily_720p/final.mp4?poster=1&v=5000",
+    );
   });
 });

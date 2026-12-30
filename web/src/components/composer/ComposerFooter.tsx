@@ -55,13 +55,57 @@ export function ComposerFooter({
       ? stageLabel(activeStage)
       : messages.common.loading;
 
-  const currentStageText =
-    !isCancelling && progress && (progress.batch_count ?? 1) > 1
-      ? `${fmt(messages.composer.batchProgressPrefix, {
+  const isStoryboardShot =
+    !isCancelling &&
+    progress != null &&
+    (progress.shot_count ?? 0) > 1 &&
+    typeof progress.shot_index === "number" &&
+    typeof progress.shot_progress === "number";
+
+  const isMultiBatch =
+    !isCancelling &&
+    !isStoryboardShot &&
+    progress != null &&
+    (progress.shot_count ?? 0) <= 1 &&
+    (progress.batch_count ?? 1) > 1 &&
+    typeof progress.batch_index === "number";
+
+  const hasDualProgress = isStoryboardShot || isMultiBatch;
+
+  const subProgressFraction = isStoryboardShot
+    ? (progress?.shot_progress ?? 0)
+    : isMultiBatch
+      ? typeof progress?.batch_progress === "number"
+        ? progress.batch_progress
+        : progress && progress.total_steps > 0
+          ? progress.step / progress.total_steps
+          : 0
+      : 0;
+
+  const subPct = hasDualProgress
+    ? Math.max(0, Math.min(100, Math.round(subProgressFraction * 100)))
+    : 0;
+
+  const overallLabel = isStoryboardShot && progress
+    ? fmt(messages.composer.storyboardOverall, {
+        shot: (progress.shot_index ?? 0) + 1,
+        shots: progress.shot_count ?? 1,
+      })
+    : isMultiBatch && progress
+      ? fmt(messages.composer.batchOverall, {
           batch: (progress.batch_index ?? 0) + 1,
           batches: progress.batch_count ?? 1,
-        })} · ${baseStageText}`
+        })
       : baseStageText;
+
+  const isStepStage =
+    (progress?.stage === "denoise" || progress?.stage === "refine") &&
+    progress.step > 0 &&
+    progress.total_steps > 0;
+
+  const subInternalStat = isStepStage && progress
+    ? `${progress.step}/${progress.total_steps} · ${(progress.step_ms / 1000).toFixed(2)}s`
+    : `${subPct}%`;
 
   return (
     <div className={styles.footer}>
@@ -118,17 +162,42 @@ export function ComposerFooter({
 
       {isGenerating && (
         <div className={styles.progressBox}>
-          <div className={styles.progressTop}>
-            <span className={styles.progressStage}>{currentStageText}</span>
-            <span className={styles.progressStat}>
-              {progress?.stage === "denoise" && progress.total_steps > 0
-                ? `${progress.step}/${progress.total_steps} · ${(progress.step_ms / 1000).toFixed(2)}s`
-                : `${pct}% · ${fmt(messages.composer.elapsed, { sec: elapsedSec.toFixed(1) })}`}
-            </span>
-          </div>
-          <div className={styles.progressTrack}>
-            <div className={styles.progressFill} style={{ width: `${pct}%` }} />
-          </div>
+          {hasDualProgress && progress ? (
+            <>
+              <div className={styles.progressTop}>
+                <span className={styles.progressStage}>{overallLabel}</span>
+                <span className={styles.progressStat}>
+                  {`${pct}% · ${fmt(messages.composer.elapsed, { sec: elapsedSec.toFixed(1) })}`}
+                </span>
+              </div>
+              <div className={styles.progressTrack}>
+                <div className={styles.progressFill} style={{ width: `${pct}%` }} />
+              </div>
+              <div className={styles.subProgress} data-testid="sub-item-progress">
+                <div className={styles.subProgressTop}>
+                  <span className={styles.subProgressStage}>{baseStageText}</span>
+                  <span className={styles.progressStat}>{subInternalStat}</span>
+                </div>
+                <div className={styles.subProgressTrack}>
+                  <div className={styles.subProgressFill} style={{ width: `${subPct}%` }} />
+                </div>
+              </div>
+            </>
+          ) : (
+            <>
+              <div className={styles.progressTop}>
+                <span className={styles.progressStage}>{baseStageText}</span>
+                <span className={styles.progressStat}>
+                  {isStepStage && progress
+                    ? `${progress.step}/${progress.total_steps} · ${(progress.step_ms / 1000).toFixed(2)}s`
+                    : `${pct}% · ${fmt(messages.composer.elapsed, { sec: elapsedSec.toFixed(1) })}`}
+                </span>
+              </div>
+              <div className={styles.progressTrack}>
+                <div className={styles.progressFill} style={{ width: `${pct}%` }} />
+              </div>
+            </>
+          )}
         </div>
       )}
 

@@ -13,7 +13,7 @@ import {
   type OutputGroup,
 } from "../batchGroups";
 import type { OutputItem } from "../client";
-import { resolveApiUrl } from "../client";
+import { isVideoOutput, resolveApiUrl } from "../client";
 import { useI18n } from "../i18n";
 import {
   Button,
@@ -117,12 +117,34 @@ const GalleryThumb = memo(function GalleryThumb({
             )}
           </span>
         )}
-        {group.isBatch && (
-          <span className={styles.batchBadge} aria-label={`${group.items.length}`}>
-            <IconLayers size={9} />
-            <span>{group.items.length}</span>
-          </span>
-        )}
+        {(() => {
+          const isVideoGroup =
+            isVideoOutput(cover) || group.items.some((it) => Boolean(it.meta?.storyboard));
+          if (isVideoGroup) {
+            const finalItem = group.items.find(
+              (it) => it.meta?.storyboard?.role === "final",
+            );
+            const totalDur =
+              finalItem?.duration_sec ??
+              (cover.duration_sec && cover.duration_sec > 0
+                ? cover.duration_sec
+                : group.items.reduce((acc, it) => acc + (it.duration_sec ?? 0), 0));
+            return totalDur > 0 ? (
+              <span className={styles.batchBadge} aria-label={`${totalDur.toFixed(1)}s`}>
+                <span>{`${totalDur.toFixed(1)}s`}</span>
+              </span>
+            ) : null;
+          }
+          if (group.isBatch) {
+            return (
+              <span className={styles.batchBadge} aria-label={`${group.items.length}`}>
+                <IconLayers size={9} />
+                <span>{group.items.length}</span>
+              </span>
+            );
+          }
+          return null;
+        })()}
       </button>
     </Tooltip>
   );
@@ -324,18 +346,37 @@ export const GalleryStrip = memo(function GalleryStrip({
                 className={styles.trackWindow}
                 style={{ transform: `translate3d(${offsetX}px, 0, 0)` }}
               >
-                {visibleGroups.map((group) => (
-                  <GalleryThumb
-                    key={group.id}
-                    baseUrl={baseUrl}
-                    group={group}
-                    active={activeGroupId === group.id}
-                    batchTooltipPrefix={fmt(messages.stage.batchBadgeTooltip, {
-                      count: group.items.length,
-                    })}
-                    onSelect={handleSelectGroup}
-                  />
-                ))}
+                {visibleGroups.map((group) => {
+                  const isStoryboard = group.items.some((x) =>
+                    Boolean(x.meta?.storyboard),
+                  );
+                  const shotCount =
+                    group.items.find((x) => x.meta?.storyboard?.shot_count)?.meta
+                      ?.storyboard?.shot_count ??
+                    Math.max(
+                      1,
+                      group.items.filter((x) => x.meta?.storyboard?.role === "shot")
+                        .length,
+                    );
+                  return (
+                    <GalleryThumb
+                      key={group.id}
+                      baseUrl={baseUrl}
+                      group={group}
+                      active={activeGroupId === group.id}
+                      batchTooltipPrefix={
+                        isStoryboard
+                          ? fmt(messages.stage.storyboardBadgeTooltip, {
+                              shots: shotCount,
+                            })
+                          : fmt(messages.stage.batchBadgeTooltip, {
+                              count: group.items.length,
+                            })
+                      }
+                      onSelect={handleSelectGroup}
+                    />
+                  );
+                })}
               </div>
             </div>
           )}

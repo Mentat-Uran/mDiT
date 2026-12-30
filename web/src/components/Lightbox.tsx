@@ -7,7 +7,7 @@ import {
 } from "../batchGroups";
 import type { MditClient, OutputItem, OutputMetaPatch } from "../client";
 import type { PushToast } from "../hooks/useToasts";
-import { resolveApiUrl } from "../client";
+import { isVideoOutput, resolveApiUrl, videoPosterUrl } from "../client";
 import { useI18n } from "../i18n";
 import {
   IconChevronLeft,
@@ -120,22 +120,24 @@ export function Lightbox({
     onSelect(item);
   };
 
+  const isVideo = activeItem ? isVideoOutput(activeItem) : false;
+
   useEffect(() => {
     if (!isOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
       else if (e.key === "ArrowLeft" && hasPrev) navigateTo(navItems[currentIdx - 1]);
       else if (e.key === "ArrowRight" && hasNext) navigateTo(navItems[currentIdx + 1]);
-      else if (e.key === "+" || e.key === "=") {
+      else if (!isVideo && (e.key === "+" || e.key === "=")) {
         e.preventDefault();
         zoom.zoomBy(1.25);
-      } else if (e.key === "-" || e.key === "_") {
+      } else if (!isVideo && (e.key === "-" || e.key === "_")) {
         e.preventDefault();
         zoom.zoomBy(0.8);
-      } else if (e.key === "0") {
+      } else if (!isVideo && e.key === "0") {
         e.preventDefault();
         zoom.resetToFit();
-      } else if (e.key === "1") {
+      } else if (!isVideo && e.key === "1") {
         e.preventDefault();
         zoom.setNativeOneToOne();
       } else if (e.key === "i" || e.key === "I") {
@@ -165,6 +167,7 @@ export function Lightbox({
       <LightboxToolbar
         state={state}
         item={activeItem}
+        isVideo={isVideo}
         fitMode={zoom.fitMode}
         scale={zoom.scale}
         infoOpen={infoOpen}
@@ -191,13 +194,15 @@ export function Lightbox({
             .filter(Boolean)
             .join(" ")}
           onWheel={(e) => {
-            if (!isOpen) return;
+            if (!isOpen || isVideo) return;
             e.preventDefault();
             zoom.zoomBy(e.deltaY < 0 ? 1.15 : 1 / 1.15);
           }}
           onPointerDown={(e) => {
-            suppressBackdropClickRef.current = e.target === zoom.imgRef.current;
-            zoom.handlePointerDown(e);
+            suppressBackdropClickRef.current =
+              e.target === zoom.imgRef.current ||
+              (e.target instanceof HTMLElement && Boolean(e.target.closest("video")));
+            if (!isVideo) zoom.handlePointerDown(e);
           }}
           onPointerMove={zoom.handlePointerMove}
           onPointerUp={zoom.stopDragging}
@@ -208,39 +213,63 @@ export function Lightbox({
             suppressBackdropClickRef.current = false;
             if (suppressed) return;
             if (e.target === zoom.imgRef.current) return;
-            if ((e.target as HTMLElement | null)?.closest("button")) return;
+            if ((e.target as HTMLElement | null)?.closest("button, video")) return;
             onClose();
           }}
         >
           <div ref={zoom.stageRef} className={styles.stage}>
-            <img
-              ref={zoom.imgRef}
-              key={activeItem.filename}
-              src={imgUrl}
-              alt={activeItem.filename}
-              width={activeItem.width || undefined}
-              height={activeItem.height || undefined}
-              draggable={false}
-              onDoubleClick={(e) => {
-                e.stopPropagation();
-                if (!isOpen) return;
-                if (zoom.fitMode) zoom.setNativeOneToOne();
-                else zoom.resetToFit();
-              }}
-              className={[
-                styles.img,
-                animateSwitch && zoom.fitMode && isOpen ? styles.imgSwitch : "",
-              ]
-                .filter(Boolean)
-                .join(" ")}
-              style={
-                zoom.fitMode
-                  ? undefined
-                  : {
-                      transform: `translate3d(${zoom.offset.x}px, ${zoom.offset.y}px, 0) scale(${zoom.scale})`,
-                    }
-              }
-            />
+            {isVideo ? (
+              <video
+                ref={zoom.imgRef as React.RefObject<HTMLVideoElement>}
+                key={activeItem.filename}
+                src={imgUrl}
+                poster={resolveApiUrl(baseUrl, videoPosterUrl(activeItem)!)}
+                width={activeItem.width || undefined}
+                height={activeItem.height || undefined}
+                controls
+                autoPlay
+                loop
+                playsInline
+                className={[
+                  styles.img,
+                  styles.video,
+                  animateSwitch && zoom.fitMode && isOpen ? styles.imgSwitch : "",
+                ]
+                  .filter(Boolean)
+                  .join(" ")}
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => e.stopPropagation()}
+              />
+            ) : (
+              <img
+                ref={zoom.imgRef as React.RefObject<HTMLImageElement>}
+                key={activeItem.filename}
+                src={imgUrl}
+                alt={activeItem.filename}
+                width={activeItem.width || undefined}
+                height={activeItem.height || undefined}
+                draggable={false}
+                onDoubleClick={(e) => {
+                  e.stopPropagation();
+                  if (!isOpen) return;
+                  if (zoom.fitMode) zoom.setNativeOneToOne();
+                  else zoom.resetToFit();
+                }}
+                className={[
+                  styles.img,
+                  animateSwitch && zoom.fitMode && isOpen ? styles.imgSwitch : "",
+                ]
+                  .filter(Boolean)
+                  .join(" ")}
+                style={
+                  zoom.fitMode
+                    ? undefined
+                    : {
+                        transform: `translate3d(${zoom.offset.x}px, ${zoom.offset.y}px, 0) scale(${zoom.scale})`,
+                      }
+                }
+              />
+            )}
           </div>
 
           {hasPrev && isOpen && (
@@ -297,9 +326,18 @@ export function Lightbox({
         <span>{messages.lightbox.shortcutsHint}</span>
         <span className={styles.counter}>
           {currentIdx >= 0
-            ? currentGroup?.isBatch && inBatchIdx >= 0
-              ? `Batch ${inBatchIdx + 1}/${currentGroup.items.length} · ${currentIdx + 1} / ${navItems.length}`
-              : `${currentIdx + 1} / ${navItems.length}`
+            ? (() => {
+                const sb = activeItem.meta?.storyboard;
+                if (sb?.role === "final") {
+                  return `${messages.stage.storyboardFinalBadge} · ${currentIdx + 1} / ${navItems.length}`;
+                }
+                if (sb?.role === "shot" && sb.shot_index) {
+                  return `S${sb.shot_index}${sb.shot_count ? `/${sb.shot_count}` : ""} · ${currentIdx + 1} / ${navItems.length}`;
+                }
+                return currentGroup?.isBatch && inBatchIdx >= 0
+                  ? `Batch ${inBatchIdx + 1}/${currentGroup.items.length} · ${currentIdx + 1} / ${navItems.length}`
+                  : `${currentIdx + 1} / ${navItems.length}`;
+              })()
             : ""}
         </span>
       </div>

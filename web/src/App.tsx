@@ -63,7 +63,7 @@ export function App() {
   } | null>(null);
 
   const importInputRef = useRef<HTMLInputElement>(null);
-  const canvasImageRef = useRef<HTMLImageElement | null>(null);
+  const canvasImageRef = useRef<HTMLImageElement | HTMLVideoElement | null>(null);
   const galleryAnchorGetterRef = useRef<((filename: string) => FlipRect | null) | null>(null);
 
   const handleBatchCompleted = useCallback(

@@ -107,6 +107,7 @@ export interface Messages {
     uploadedImage: string;
     removeImageAria: string;
     resolutionAutoNote: string;
+    upscalerSkipped: string;
     customSize: string;
     resPresets: string;
     resizeHandle: string;
@@ -115,11 +116,25 @@ export interface Messages {
     batchSize: string;
     generateBatch: string;
     batchProgressPrefix: string;
+    batchOverall: string;
+    shotProgressPrefix: string;
+    storyboardOverall: string;
     polishPrompt: string;
     stopPromptAssist: string;
     undoPromptAssist: string;
     promptAssistDone: string;
     promptAssistFailed: string;
+    enableStoryboard: string;
+    storyboardTitle: string;
+    storyboardSummary: string;
+    switchToSingleShot: string;
+    addShot: string;
+    moveShotUp: string;
+    moveShotDown: string;
+    removeShot: string;
+    shotPromptPlaceholder: string;
+    shotDuration: string;
+    shotSeed: string;
   };
 
   // Canvas & gallery stage
@@ -140,11 +155,13 @@ export interface Messages {
     toggleImageInfo: string;
     promptLabel: string;
     batchBadgeTooltip: string;
+    storyboardBadgeTooltip: string;
     batchPreviewTitle: string;
     prevInBatch: string;
     nextInBatch: string;
     deleteBatch: string;
     confirmDeleteBatch: string;
+    storyboardFinalBadge: string;
   };
 
   // Expanded gallery view & ratings
@@ -197,6 +214,9 @@ export interface Messages {
     expandBatch: string;
     collapseBatch: string;
     batchExpandHint: string;
+    expandStoryboard: string;
+    collapseStoryboard: string;
+    storyboardExpandHint: string;
     batchCollapseHint: string;
   };
 

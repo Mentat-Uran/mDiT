@@ -90,6 +90,7 @@ export const zhCN: Messages = {
     uploadedImage: "本地上传图像",
     removeImageAria: "移除第 {index} 张图像",
     resolutionAutoNote: "自动匹配参考图",
+    upscalerSkipped: "跳过",
     customSize: "自定义",
     resPresets: "画幅与分辨率",
     resizeHandle: "拖拽调节宽度 · 双击恢复默认",
@@ -98,11 +99,25 @@ export const zhCN: Messages = {
     batchSize: "单次数量",
     generateBatch: "批量生成 ({total} 张)",
     batchProgressPrefix: "第 {batch}/{batches} 批",
+    batchOverall: "总进度 · 第 {batch}/{batches} 批",
+    shotProgressPrefix: "分镜 {shot}/{shots}",
+    storyboardOverall: "总进度 · 分镜 {shot}/{shots}",
     polishPrompt: "润色",
     stopPromptAssist: "停止",
     undoPromptAssist: "撤销",
     promptAssistDone: "提示词已润色 ({tps} tok/s)",
     promptAssistFailed: "提示词处理失败",
+    enableStoryboard: "多镜头分镜模式",
+    storyboardTitle: "分镜脚本",
+    storyboardSummary: "{count} 镜 · 约 {sec}s",
+    switchToSingleShot: "切回单镜",
+    addShot: "添加分镜 ({count}/{max})",
+    moveShotUp: "上移分镜",
+    moveShotDown: "下移分镜",
+    removeShot: "删除分镜",
+    shotPromptPlaceholder: "描述当前分镜的画面、动作、运镜与音效...",
+    shotDuration: "时长(s)",
+    shotSeed: "种子",
   },
 
   stage: {
@@ -122,11 +137,13 @@ export const zhCN: Messages = {
     toggleImageInfo: "查看图像详细信息",
     promptLabel: "提示词",
     batchBadgeTooltip: "Batch（{count} 张）",
+    storyboardBadgeTooltip: "分镜（{shots} 镜 + 成片）",
     batchPreviewTitle: "当前 Batch 预览",
     prevInBatch: "上一张 (↑)",
     nextInBatch: "下一张 (↓)",
     deleteBatch: "删除整个 Batch ({count} 张)",
     confirmDeleteBatch: "确认删除 {count} 张?",
+    storyboardFinalBadge: "成片",
   },
 
   gallery: {
@@ -178,6 +195,9 @@ export const zhCN: Messages = {
     expandBatch: "展开 Batch（{count} 张）",
     collapseBatch: "收起 Batch",
     batchExpandHint: "{count} 张",
+    expandStoryboard: "展开分镜（{shots} 镜 + 成片）",
+    collapseStoryboard: "收起分镜",
+    storyboardExpandHint: "{shots} 镜 + 成片",
     batchCollapseHint: "点击收起",
   },
 
@@ -340,7 +360,11 @@ export const zhCN: Messages = {
     prepare_cond: "条件预处理",
     preprocess_refs: "预计算参考特征",
     denoise: "扩散去噪",
+    latent_upscale: "潜空间超分",
+    refine: "高分辨率精修",
     vae_decode: "VAE 解码",
+    audio_decode: "音频解码",
+    video_stitch: "分镜剪辑合成",
     image_encode: "编码保存",
   },
 
@@ -354,9 +378,17 @@ export const zhCN: Messages = {
     preprocess_refs_ms: "Ref-KV 缓存",
     graph_capture_ms: "CUDA Graph 捕获",
     denoise_ms: "扩散去噪",
+    load_upscaler_ms: "超分模型加载",
+    upscale_ms: "潜空间超分",
+    pass2_denoise_ms: "高分辨率精修",
     load_vae_ms: "VAE 加载",
     vae_decode_ms: "VAE 解码",
-    image_encode_ms: "图像编码",
+    load_video_vae_ms: "视频 VAE 加载",
+    video_vae_decode_ms: "视频 VAE 解码",
+    load_audio_vae_ms: "音频 VAE 加载",
+    audio_vae_decode_ms: "音频 VAE 解码",
+    video_stitch_ms: "分镜剪辑合成",
+    image_encode_ms: "封装保存",
   },
 
   residency: {
@@ -481,6 +513,55 @@ export const zhCN: Messages = {
     use_cuda_graph: {
       label: "CUDA Graph",
       description: "复用静态 CUDA 图消除步间主机发射开销。",
+    },
+    duration_sec: {
+      label: "时长 (秒)",
+      description: "视频时长（秒），自动按模型帧网格取整计算帧数。",
+    },
+    fps: {
+      label: "帧率",
+      description: "输出帧率（24 原生；30 / 60 按目标帧率封装）。",
+    },
+    upscale_factor: {
+      label: "超分倍率",
+      description: "<= 1.0 跳过超分；1.5–2.0 启用 3D 潜空间超分。",
+    },
+    upscale_refine: {
+      label: "二段精修",
+      description: "超分后执行第二阶段高分辨率 SplitSigmas 去噪精修。",
+    },
+    upscale_refine_ratio: {
+      label: "精修比例",
+      description: "二段精修执行的尾部时间步比例（0.5 = steps/2）。",
+    },
+    shift_video: {
+      label: "视频 Shift",
+      description: "视频流时间步偏移系数。",
+    },
+    shift_audio: {
+      label: "音频 Shift",
+      description: "音频流时间步偏移系数。",
+    },
+    transition: {
+      label: "转场",
+      description: "多镜头分镜拼接转场方式。",
+    },
+    transition_sec: {
+      label: "转场时长",
+      description: "淡入淡出重叠时长（秒）。",
+    },
+    audio_loudnorm: {
+      label: "响度均衡",
+      description: "分镜合成时启用 EBU R128 音频响度标准化。",
+    },
+    video_encoder: {
+      label: "编码器",
+      description: "FFmpeg 视频编码器（默认自动优先 HEVC NVENC）。",
+    },
+    ffmpeg_args: {
+      label: "FFmpeg 参数",
+      placeholder: "例如：-cq 16 -preset p7",
+      description: "追加在默认编码选项之后的自定义 FFmpeg 输出参数。",
     },
   },
 

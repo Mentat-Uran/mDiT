@@ -68,6 +68,30 @@ export function buildReusePlan(
     ...structuredClone(match.default_params || {}),
     ...structuredClone(meta.params || {}),
   };
+  if (Array.isArray(params.shots)) {
+    params.shots = (params.shots as Array<Record<string, unknown>>).map((raw) => {
+      if (!raw || typeof raw !== "object") return raw;
+      const next: Record<string, unknown> = { ...raw };
+      const rawDur = Number(next.duration_sec);
+      const rawFrames = Number(next.frames);
+      if (Number.isFinite(rawDur) && rawDur > 0) {
+        next.duration_sec = Math.round(rawDur * 10) / 10;
+      } else if (Number.isFinite(rawFrames) && rawFrames > 0) {
+        next.duration_sec = Math.round((rawFrames / 24) * 10) / 10;
+      }
+      delete next.frames;
+      return next;
+    });
+  }
+  if (
+    params.duration_sec === undefined &&
+    typeof params.frames === "number" &&
+    Number.isFinite(params.frames) &&
+    params.frames > 0
+  ) {
+    params.duration_sec = Math.round((params.frames / 24) * 10) / 10;
+  }
+  delete params.frames;
 
   const baseDraft = currentLoadDrafts[match.id] ?? match.default_load;
   const residency =

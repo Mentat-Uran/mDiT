@@ -309,6 +309,41 @@
   transition: width 220ms $ease-out;
 }
 
+.subProgress {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 2px;
+}
+
+.subProgressTop {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+}
+
+.subProgressStage {
+  color: $text-secondary;
+  @include truncate;
+}
+
+.subProgressTrack {
+  height: 3px;
+  border-radius: $radius-pill;
+  background: $border-subtle;
+  overflow: hidden;
+}
+
+.subProgressFill {
+  height: 100%;
+  border-radius: $radius-pill;
+  background: $accent;
+  opacity: 0.72;
+  transition: width 180ms $ease-out;
+}
+
 .kbd {
   font-family: $font-mono;
   font-size: 10.5px;

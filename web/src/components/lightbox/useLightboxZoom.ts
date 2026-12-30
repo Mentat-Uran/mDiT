@@ -35,7 +35,7 @@ export function useLightboxZoom({
   const dragStart = useRef({ x: 0, y: 0, ox: 0, oy: 0 });
   const viewportRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
-  const imgRef = useRef<HTMLImageElement>(null);
+  const imgRef = useRef<HTMLImageElement | HTMLVideoElement>(null);
   const fitModeRef = useRef(fitMode);
   fitModeRef.current = fitMode;
   const scaleRef = useRef(scale);
@@ -98,8 +98,10 @@ export function useLightboxZoom({
 
   const computeFitScale = () => {
     const img = imgRef.current;
-    const natW = activeItem?.width || img?.naturalWidth || 0;
-    const natH = activeItem?.height || img?.naturalHeight || 0;
+    const elNatW = img ? (img instanceof HTMLImageElement ? img.naturalWidth : img.videoWidth) : 0;
+    const elNatH = img ? (img instanceof HTMLImageElement ? img.naturalHeight : img.videoHeight) : 0;
+    const natW = activeItem?.width || elNatW || 0;
+    const natH = activeItem?.height || elNatH || 0;
     if (!natW || !natH) return 1;
     if (fitModeRef.current && img) {
       const renderedW = img.getBoundingClientRect().width;

@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { LoraEntry, MditClient, OutputItem, OutputMetaPatch } from "../../client";
+import {
+  isVideoOutput,
+  type LoraEntry,
+  type MditClient,
+  type OutputItem,
+  type OutputMetaPatch,
+} from "../../client";
 import { itemFavorite, itemRating } from "../../galleryView";
 import type { PushToast } from "../../hooks/useToasts";
 import { useI18n } from "../../i18n";
@@ -172,9 +178,15 @@ export function ImageInspectorContent({
       : cachedTranslation ?? promptText
     : promptText;
 
+  const rawShots = Array.isArray(metaParams?.shots)
+    ? (metaParams.shots as Array<Record<string, unknown>>)
+    : [];
+  const storyboardShots = rawShots.filter(
+    (s) => s && typeof s === "object" && typeof s.prompt === "string",
+  );
   const scalarParams = metaParams
     ? Object.entries(metaParams).filter(
-        ([k]) => k !== "prompt" && k !== "negative_prompt",
+        ([k]) => k !== "prompt" && k !== "negative_prompt" && k !== "shots",
       )
     : [];
   const modelEntries = meta?.models ? Object.entries(meta.models) : [];
@@ -201,9 +213,15 @@ export function ImageInspectorContent({
           />
           <KvItem
             label={messages.lightbox.sizeFormat}
-            value={`${formatBytes(item.size_bytes)} · ${item.mime_type
-              .replace("image/", "")
-              .toUpperCase()}`}
+            value={
+              isVideoOutput(item)
+                ? item.duration_sec && item.duration_sec > 0
+                  ? `${formatBytes(item.size_bytes)} · ${item.duration_sec.toFixed(1)}s`
+                  : formatBytes(item.size_bytes)
+                : `${formatBytes(item.size_bytes)} · ${item.mime_type
+                    .replace("image/", "")
+                    .toUpperCase()}`
+            }
           />
           {meta?.residency && (
             <KvItem
@@ -307,6 +325,55 @@ export function ImageInspectorContent({
             >
               <div className={`${styles.promptBox} ${styles.promptNeg}`}>
                 {negPromptText}
+              </div>
+            </InspectorSection>
+          )}
+
+          {storyboardShots.length > 0 && (
+            <InspectorSection
+              title={`${messages.composer.storyboardTitle} (${storyboardShots.length})`}
+            >
+              <div className={styles.shotList} data-testid="inspector-storyboard-shots">
+                {storyboardShots.map((shot, idx) => {
+                  const shotPrompt = String(shot.prompt ?? "");
+                  const rawDur = Number(shot.duration_sec);
+                  const rawFrames = Number(shot.frames);
+                  const secLabel =
+                    Number.isFinite(rawDur) && rawDur > 0
+                      ? `${rawDur.toFixed(1)}s`
+                      : Number.isFinite(rawFrames) && rawFrames > 0
+                        ? `${(rawFrames / 24).toFixed(1)}s`
+                        : null;
+                  const seedVal =
+                    shot.seed !== null && shot.seed !== undefined && shot.seed !== ""
+                      ? String(shot.seed)
+                      : null;
+                  return (
+                    <div key={idx} className={styles.shotCard}>
+                      <div className={styles.shotHead}>
+                        <div className={styles.shotMeta}>
+                          <span className={styles.shotTag}>{`S${idx + 1}`}</span>
+                          {secLabel && <span>{secLabel}</span>}
+                          {seedVal && <span>{`seed ${seedVal}`}</span>}
+                        </div>
+                        {shotPrompt && (
+                          <Button
+                            variant="ghost"
+                            size="xs"
+                            onClick={() =>
+                              onCopyText(`S${idx + 1} ${messages.lightbox.prompt}`, shotPrompt)
+                            }
+                          >
+                            {messages.common.copy}
+                          </Button>
+                        )}
+                      </div>
+                      {shotPrompt && (
+                        <div className={styles.shotPrompt}>{shotPrompt}</div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             </InspectorSection>
           )}

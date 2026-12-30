@@ -13,7 +13,7 @@ import {
   type OutputGroup,
 } from "../batchGroups";
 import type { MditClient, OutputItem, OutputMetaPatch } from "../client";
-import { resolveApiUrl } from "../client";
+import { isVideoOutput, resolveApiUrl, videoPosterUrl } from "../client";
 import { itemFavorite, itemRating } from "../galleryView";
 import type { PushToast } from "../hooks/useToasts";
 import { useI18n } from "../i18n";
@@ -54,7 +54,7 @@ export interface CanvasStageProps {
   isGenerating: boolean;
   hideImage?: boolean;
   galleryExpanded?: boolean;
-  imageRef?: RefObject<HTMLImageElement | null>;
+  imageRef?: RefObject<HTMLImageElement | HTMLVideoElement | null>;
   galleryAnchorGetterRef?: MutableRefObject<((filename: string) => FlipRect | null) | null>;
   onSetGalleryExpanded?: (open: boolean) => void;
   onSelect: (item: OutputItem) => void;
@@ -173,10 +173,23 @@ function BatchRail({
           {group.items.map((item, idx) => {
             const active = item.filename === selectedFilename;
             const thumbSrc = resolveApiUrl(baseUrl, item.thumb_url ?? item.url);
+            const sb = item.meta?.storyboard;
+            const badgeText =
+              sb?.role === "final"
+                ? messages.stage.storyboardFinalBadge
+                : sb?.role === "shot" && sb.shot_index
+                  ? `S${sb.shot_index}`
+                  : String(idx + 1);
+            const tipPrefix =
+              sb?.role === "final"
+                ? messages.stage.storyboardFinalBadge
+                : sb?.role === "shot" && sb.shot_index
+                  ? `Shot #${sb.shot_index}`
+                  : `#${idx + 1}`;
             return (
               <Tooltip
                 key={item.filename}
-                content={`#${idx + 1} · ${item.filename}${
+                content={`${tipPrefix} · ${item.filename}${
                   item.meta?.params?.seed !== undefined
                     ? ` · seed ${String(item.meta.params.seed)}`
                     : ""
@@ -199,7 +212,7 @@ function BatchRail({
                     draggable={false}
                     decoding="async"
                   />
-                  <span className={styles.batchItemIdx}>{idx + 1}</span>
+                  <span className={styles.batchItemIdx}>{badgeText}</span>
                 </button>
               </Tooltip>
             );
@@ -253,6 +266,13 @@ export function CanvasStage({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [confirmDeleteBatch, setConfirmDeleteBatch] = useState(false);
   const [infoPopoverOpen, setInfoPopoverOpen] = useState(false);
+  const previewVideoRef = useRef<HTMLVideoElement | null>(null);
+
+  useEffect(() => {
+    if (hideImage) {
+      previewVideoRef.current?.pause();
+    }
+  }, [hideImage]);
   const galleryPresence = useAnimatedPresence(galleryExpanded, 240);
 
   useEffect(() => {
@@ -393,9 +413,18 @@ export function CanvasStage({
 
   const batchIndexLabel = useMemo(() => {
     if (!selectedGroup?.isBatch || !selected) return null;
+    const sb = selected.meta?.storyboard;
+    if (sb?.role === "final") {
+      return `${messages.stage.storyboardFinalBadge}${
+        sb.shot_count ? ` · ${sb.shot_count}S` : ""
+      }`;
+    }
+    if (sb?.role === "shot" && sb.shot_index && sb.shot_count) {
+      return `S${sb.shot_index}/${sb.shot_count}`;
+    }
     const idx = selectedGroup.items.findIndex((it) => it.filename === selected.filename);
     return idx >= 0 ? `${idx + 1}/${selectedGroup.items.length}` : null;
-  }, [selected, selectedGroup]);
+  }, [messages.stage.storyboardFinalBadge, selected, selectedGroup]);
 
   const handleGridOpenLightbox = useCallback(
     (item: OutputItem) => {
@@ -569,17 +598,44 @@ export function CanvasStage({
 
         {selected && selectedUrl ? (
           <div className={styles.frame}>
-            <img
-              ref={imageRef}
-              key={selected.filename}
-              src={selectedUrl}
-              alt={selected.filename}
-              width={selected.width || undefined}
-              height={selected.height || undefined}
-              onClick={onZoom}
-              className={`${styles.image} ${hideImage ? styles.imageHidden : ""}`}
-              draggable={false}
-            />
+            {isVideoOutput(selected) ? (
+              <video
+                ref={(el) => {
+                  previewVideoRef.current = el;
+                  if (imageRef) {
+                    (imageRef as MutableRefObject<HTMLImageElement | HTMLVideoElement | null>).current = el;
+                  }
+                }}
+                key={selected.filename}
+                src={selectedUrl}
+                poster={resolveApiUrl(baseUrl, videoPosterUrl(selected)!)}
+                width={selected.width || undefined}
+                height={selected.height || undefined}
+                controls
+                loop
+                playsInline
+                preload="metadata"
+                className={`${styles.image} ${styles.video} ${
+                  hideImage ? styles.imageHidden : ""
+                }`}
+              />
+            ) : (
+              <img
+                ref={(el) => {
+                  if (imageRef) {
+                    (imageRef as MutableRefObject<HTMLImageElement | HTMLVideoElement | null>).current = el;
+                  }
+                }}
+                key={selected.filename}
+                src={selectedUrl}
+                alt={selected.filename}
+                width={selected.width || undefined}
+                height={selected.height || undefined}
+                onClick={onZoom}
+                className={`${styles.image} ${hideImage ? styles.imageHidden : ""}`}
+                draggable={false}
+              />
+            )}
           </div>
         ) : (
           <div className={styles.emptyState}>

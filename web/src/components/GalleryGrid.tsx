@@ -10,7 +10,7 @@ import {
   type MutableRefObject,
 } from "react";
 import type { OutputItem, OutputMetaPatch } from "../client";
-import { resolveApiUrl } from "../client";
+import { isVideoOutput, resolveApiUrl } from "../client";
 import {
   buildGalleryDisplayEntries,
   buildGallerySections,
@@ -49,6 +49,20 @@ const DENSITY_MIN_PX: Record<CardDensity, number> = {
   medium: 196,
   large: 264,
 };
+
+function describeGroupMedia(items: OutputItem[]) {
+  const isStoryboard = items.some((x) => Boolean(x.meta?.storyboard));
+  const finalItem = items.find((x) => x.meta?.storyboard?.role === "final");
+  const hasFinal = Boolean(finalItem);
+  const declaredShots = items.find((x) => x.meta?.storyboard?.shot_count)?.meta
+    ?.storyboard?.shot_count;
+  const countedShots = items.filter((x) => x.meta?.storyboard?.role === "shot").length;
+  const shotCount = Math.max(1, declaredShots ?? (countedShots || items.length));
+  const totalDurationSec =
+    finalItem?.duration_sec ??
+    items.reduce((acc, it) => acc + (it.duration_sec ?? 0), 0);
+  return { isStoryboard, hasFinal, shotCount, totalDurationSec };
+}
 
 function cardThumbUrl(baseUrl: string, item: OutputItem): string {
   const encoded = encodeURIComponent(item.filename);
@@ -667,13 +681,24 @@ export const GalleryGrid = memo(function GalleryGrid({
                 {entries.map((entry) => {
                   if (entry.kind === "batch_collapse") {
                     const cover = entry.cover;
+                    const gm = describeGroupMedia(entry.items);
+                    const collapseTitle = gm.isStoryboard
+                      ? messages.gallery.collapseStoryboard
+                      : messages.gallery.collapseBatch;
+                    const groupCountLabel = gm.isStoryboard
+                      ? fmt(messages.gallery.storyboardExpandHint, {
+                          shots: gm.shotCount,
+                        })
+                      : fmt(messages.gallery.batchExpandHint, {
+                          count: entry.items.length,
+                        });
                     return (
                       <button
                         key={`batch-collapse:${entry.batchId}`}
                         type="button"
                         data-testid={`gallery-batch-collapse-${entry.batchId}`}
                         className={`${styles.card} ${styles.cardBatchCollapse}`}
-                        aria-label={messages.gallery.collapseBatch}
+                        aria-label={collapseTitle}
                         onClick={() => toggleExpandBatch(entry.batchId)}
                       >
                         <div className={styles.mediaWrap}>
@@ -691,12 +716,10 @@ export const GalleryGrid = memo(function GalleryGrid({
                               <IconLayers size={18} />
                             </span>
                             <span className={styles.collapseTitle}>
-                              {messages.gallery.collapseBatch}
+                              {collapseTitle}
                             </span>
                             <span className={styles.collapseCount}>
-                              {fmt(messages.gallery.batchExpandHint, {
-                                count: entry.items.length,
-                              })}
+                              {groupCountLabel}
                             </span>
                           </div>
                         </div>
@@ -707,7 +730,9 @@ export const GalleryGrid = memo(function GalleryGrid({
                               {cover.filename}
                             </span>
                             <span className={styles.cardDims}>
-                              {entry.items.length}
+                              {gm.isStoryboard
+                                ? `${messages.stage.storyboardFinalBadge} + ${gm.shotCount}`
+                                : entry.items.length}
                             </span>
                           </div>
 
@@ -729,6 +754,7 @@ export const GalleryGrid = memo(function GalleryGrid({
 
                   if (entry.kind === "batch") {
                     const cover = entry.cover;
+                    const gm = describeGroupMedia(entry.items);
                     const allChecked = entry.items.every((x) =>
                       selectedNames.has(x.filename),
                     );
@@ -748,9 +774,25 @@ export const GalleryGrid = memo(function GalleryGrid({
                       cover.width && cover.height
                         ? `${cover.width}×${cover.height}`
                         : "";
-                    const expandTip = fmt(messages.gallery.expandBatch, {
-                      count: entry.items.length,
-                    });
+                    const expandTip = gm.isStoryboard
+                      ? fmt(messages.gallery.expandStoryboard, {
+                          shots: gm.shotCount,
+                        })
+                      : fmt(messages.gallery.expandBatch, {
+                          count: entry.items.length,
+                        });
+                    const expandHint = gm.isStoryboard
+                      ? fmt(messages.gallery.storyboardExpandHint, {
+                          shots: gm.shotCount,
+                        })
+                      : fmt(messages.gallery.batchExpandHint, {
+                          count: entry.items.length,
+                        });
+                    const stackBadgeText = gm.isStoryboard
+                      ? gm.totalDurationSec > 0
+                        ? `${gm.totalDurationSec.toFixed(1)}s`
+                        : ""
+                      : `${entry.items.length}`;
 
                     const isHiddenAnchor = hiddenFilename === cover.filename;
 
@@ -826,12 +868,14 @@ export const GalleryGrid = memo(function GalleryGrid({
                             className={isHiddenAnchor ? styles.thumbHidden : undefined}
                           />
 
-                          <Tooltip content={expandTip}>
-                            <span className={styles.batchStackBadge}>
-                              <IconLayers size={11} />
-                              <span>{entry.items.length}</span>
-                            </span>
-                          </Tooltip>
+                          {stackBadgeText && (
+                            <Tooltip content={expandTip}>
+                              <span className={styles.batchStackBadge}>
+                                {!gm.isStoryboard && <IconLayers size={11} />}
+                                <span>{stackBadgeText}</span>
+                              </span>
+                            </Tooltip>
+                          )}
                         </div>
 
                         <div className={styles.cardMeta}>
@@ -846,11 +890,7 @@ export const GalleryGrid = memo(function GalleryGrid({
                             <div className={styles.batchFootLeft}>
                               <span className={styles.batchExpandChip}>
                                 <IconLayers size={10} />
-                                <span>
-                                  {fmt(messages.gallery.batchExpandHint, {
-                                    count: entry.items.length,
-                                  })}
-                                </span>
+                                <span>{expandHint}</span>
                               </span>
                               {maxRating > 0 && (
                                 <span className={styles.batchMaxRating}>
@@ -871,12 +911,16 @@ export const GalleryGrid = memo(function GalleryGrid({
                   }
 
                   const { item, expandedFromBatchId, batchIndex, batchSize } = entry;
+                  const sb = item.meta?.storyboard;
                   const isChecked = selectedNames.has(item.filename);
                   const isCurrent = selected?.filename === item.filename;
                   const fav = itemFavorite(item);
                   const rating = itemRating(item);
                   const dims =
                     item.width && item.height ? `${item.width}×${item.height}` : "";
+                  const durTag = item.duration_sec
+                    ? `${item.duration_sec.toFixed(1)}s`
+                    : null;
 
                   const isHiddenAnchor = hiddenFilename === item.filename;
 
@@ -946,13 +990,30 @@ export const GalleryGrid = memo(function GalleryGrid({
                           className={isHiddenAnchor ? styles.thumbHidden : undefined}
                         />
 
-                        {expandedFromBatchId &&
+                        {sb?.role === "final" ? (
+                          <span
+                            className={`${styles.batchMemberBadge} ${styles.storyboardFinalBadge}`}
+                            aria-hidden="true"
+                          >
+                            {durTag
+                              ? `${messages.stage.storyboardFinalBadge} · ${durTag}`
+                              : messages.stage.storyboardFinalBadge}
+                          </span>
+                        ) : sb?.role === "shot" && sb.shot_index ? (
+                          <span className={styles.batchMemberBadge} aria-hidden="true">
+                            {durTag ? `S${sb.shot_index} · ${durTag}` : `S${sb.shot_index}`}
+                          </span>
+                        ) : expandedFromBatchId &&
                           batchIndex !== undefined &&
-                          batchSize !== undefined && (
-                            <span className={styles.batchMemberBadge} aria-hidden="true">
-                              {batchIndex + 1}/{batchSize}
-                            </span>
-                          )}
+                          batchSize !== undefined ? (
+                          <span className={styles.batchMemberBadge} aria-hidden="true">
+                            {batchIndex + 1}/{batchSize}
+                          </span>
+                        ) : isVideoOutput(item) && durTag ? (
+                          <span className={styles.batchMemberBadge} aria-hidden="true">
+                            {durTag}
+                          </span>
+                        ) : null}
                       </div>
 
                       <div className={styles.cardMeta}>

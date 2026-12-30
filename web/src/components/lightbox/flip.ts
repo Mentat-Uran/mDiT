@@ -90,7 +90,7 @@ export function computeFlipStateFromRects(
  * with a deterministic stage-fit fallback before image decode completes.
  */
 export function measureUntransformedImageRect(
-  img: HTMLImageElement,
+  img: HTMLImageElement | HTMLVideoElement,
   container: HTMLElement,
   naturalSize: { width?: number | null; height?: number | null },
   inFitMode: boolean,
@@ -108,8 +108,10 @@ export function measureUntransformedImageRect(
 
   const stageRect = container.getBoundingClientRect();
   if (stageRect.width <= 0 || stageRect.height <= 0) return null;
-  const natW = naturalSize.width || img.naturalWidth || 0;
-  const natH = naturalSize.height || img.naturalHeight || 0;
+  const elNatW = img instanceof HTMLImageElement ? img.naturalWidth : img.videoWidth;
+  const elNatH = img instanceof HTMLImageElement ? img.naturalHeight : img.videoHeight;
+  const natW = naturalSize.width || elNatW || 0;
+  const natH = naturalSize.height || elNatH || 0;
   if (natW <= 0 || natH <= 0) return null;
   const k = inFitMode ? Math.min(1, stageRect.width / natW, stageRect.height / natH) : 1;
   const w = natW * k;
