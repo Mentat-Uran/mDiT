@@ -6,8 +6,10 @@
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime_api.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -200,6 +202,96 @@ private:
   VaeLinear proj_out_;
 
   TileScratch scratch_;
+};
+
+// Lightweight MiniMax H3 Video VAE 3D Causal CNN Encoder (~140 MB FP16 VRAM).
+// Loads ONLY `encoder.*`, `quant_conv.*`, `latents_mean`, `latents_std` from
+// either `minimax_h3_sol_vae_int8_convrot.safetensors` or
+// `minimax_h3_video_vae_fp16.safetensors` so encoding never loads the decoder.
+class MiniMaxH3VideoVAEEncoder {
+public:
+  MiniMaxH3VideoVAEEncoder(DeviceId dev, cudaStream_t stream,
+                           const std::string &safetensors_path);
+
+  std::size_t allocated_bytes() const noexcept { return weight_bytes_; }
+
+  // Encode RGB8 frames [frames, height, width, 3] (frames == 1 for single image,
+  // or frames >= 5 for multi-frame video clips; height & width divisible by 16)
+  // into normalized FP32 latent [24, out_lat_t, height/16, width/16] on host.
+  std::vector<float> encode_rgb8(cublasHandle_t blas, cudaStream_t stream,
+                                 const std::uint8_t *rgb8, int frames,
+                                 int height, int width, int &out_lat_t);
+
+private:
+  struct Conv3dF16 {
+    gpu::DeviceBuffer<__half> weight;
+    gpu::DeviceBuffer<__half> bias;
+    int c_in = 0;
+    int c_out = 0;
+    int kt = 1;
+    int kh = 1;
+    int kw = 1;
+    std::size_t bytes() const noexcept { return weight.bytes() + bias.bytes(); }
+  };
+
+  struct GroupNormF16 {
+    gpu::DeviceBuffer<__half> weight;
+    gpu::DeviceBuffer<__half> bias;
+    int channels = 0;
+    std::size_t bytes() const noexcept { return weight.bytes() + bias.bytes(); }
+  };
+
+  struct ResBlock3D {
+    bool shortcut_only = false;
+    bool has_shortcut = false;
+    GroupNormF16 norm1;
+    GroupNormF16 norm2;
+    Conv3dF16 conv1;
+    Conv3dF16 conv2;
+    Conv3dF16 nin_shortcut;
+  };
+
+  struct DownLevel {
+    std::array<ResBlock3D, 2> blocks;
+    bool has_downsample = false;
+    int time_stride = 1;
+    int space_stride = 1;
+    Conv3dF16 downsample;
+  };
+
+  Conv3dF16 load_conv3d(cudaStream_t stream, const SafeTensorsFile &st,
+                        const std::string &prefix);
+  GroupNormF16 load_gn(cudaStream_t stream, const SafeTensorsFile &st,
+                       const std::string &prefix);
+
+  // Encode a single normalized FP16 spatial tile [3, clip_t, tile_h, tile_w]
+  // -> moments [48, lat_t, tile_h/16, tile_w/16] FP32 on host.
+  std::vector<float> encode_moments_tile(cublasHandle_t blas,
+                                         cudaStream_t stream,
+                                         const std::vector<__half> &tile_f16,
+                                         int clip_t, int tile_h, int tile_w,
+                                         gpu::DeviceBuffer<__half> &col_scratch,
+                                         int &out_lat_t);
+
+  // Spatially tiled moments encode of [3, clip_t, H, W] FP16 -> [48, lat_t, H/16, W/16] FP32.
+  std::vector<float> encode_moments_tiled(cublasHandle_t blas,
+                                          cudaStream_t stream,
+                                          const std::vector<__half> &clip_f16,
+                                          int clip_t, int height, int width,
+                                          gpu::DeviceBuffer<__half> &col_scratch,
+                                          int &out_lat_t);
+
+  DeviceId dev_;
+  std::size_t weight_bytes_ = 0;
+
+  std::array<float, 24> latents_mean_host_{};
+  std::array<float, 24> latents_std_host_{};
+
+  Conv3dF16 conv_in_;
+  std::array<DownLevel, 6> levels_;
+  GroupNormF16 norm_out_;
+  Conv3dF16 conv_out_;
+  Conv3dF16 quant_conv_;
 };
 
 } // namespace mdit::models

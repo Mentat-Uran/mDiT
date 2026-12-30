@@ -1681,6 +1681,7 @@ impl ServerState {
         let mut first_seed = 0u64;
         let mut first_poster_bytes: Option<Vec<u8>> = None;
         let mut first_thumb_bytes: Option<Bytes> = None;
+        let mut prev_last_frame_url: Option<String> = None;
 
         for (i, shot) in plan.shots.iter().enumerate() {
             if cancel.load(Ordering::SeqCst) || self.shutting_down.load(Ordering::SeqCst) {
@@ -1708,7 +1709,21 @@ impl ServerState {
             );
 
             let req_id_c = request_id.clone();
-            let shot_params_c = shot.params.clone();
+            let mut shot_params_c = shot.params.clone();
+            if plan.continue_shots {
+                if let Some(ref prev_url) = prev_last_frame_url {
+                    if let Some(obj) = shot_params_c.as_object_mut() {
+                        let has_explicit = obj
+                            .get("first_frame")
+                            .and_then(|v| v.as_str())
+                            .map(|s| !s.trim().is_empty())
+                            .unwrap_or(false);
+                        if !has_explicit {
+                            obj.insert("first_frame".into(), json!(prev_url));
+                        }
+                    }
+                }
+            }
             let gen_ctx = GenerateContext {
                 output_dir: self.output_dir.clone(),
                 allow_local_image_paths: false,
@@ -1765,6 +1780,17 @@ impl ServerState {
             let width_u32 = gen_out.width as u32;
             let height_u32 = gen_out.height as u32;
             let shot_frames = vid.frames;
+            if plan.continue_shots && shot_frames > 0 {
+                let frame_bytes = (width_u32 as usize) * (height_u32 as usize) * 3;
+                let last_off = ((shot_frames - 1) as usize) * frame_bytes;
+                if last_off + frame_bytes <= vid.rgb_u8.len() {
+                    prev_last_frame_url = Some(crate::image_input::encode_rgb8_to_data_url(
+                        &vid.rgb_u8[last_off..last_off + frame_bytes],
+                        width_u32,
+                        height_u32,
+                    )?);
+                }
+            }
             let shot_fps = out_fps;
             let shot_dur = (shot_frames as f64) / (src_fps as f64);
             let has_audio = !vid.audio_pcm_f32.is_empty();

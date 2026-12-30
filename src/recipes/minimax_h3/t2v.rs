@@ -1,6 +1,7 @@
 use crate::ffi::minimax_h3::{
     ffi as h3_ffi, ProgressEvent, ProgressSink, SendMiniMaxH3Handle,
 };
+use crate::image_input::{decode_image_spec, resize_cover_to_rgb8, resize_to_rgb8};
 use crate::recipes::{
     arch_precision_labels, FieldSpec, GenerateContext, GeneratedOutput, GeneratedVideo,
     LoadedRecipe, ModelFieldSpec, RecipeDescriptorJson, RegisteredRecipe, ResolutionPreset,
@@ -54,6 +55,10 @@ struct StoryboardShotParam {
     frames: Option<i32>,
     #[serde(default)]
     seed: Option<u64>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    first_frame: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    last_frame: String,
 }
 
 fn deserialize_fps<'de, D>(deserializer: D) -> std::result::Result<i32, D::Error>
@@ -86,8 +91,14 @@ where
 struct MiniMaxH3T2VParams {
     #[serde(default)]
     prompt: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    first_frame: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    last_frame: String,
     #[serde(default)]
     shots: Vec<StoryboardShotParam>,
+    #[serde(default)]
+    continue_shots: bool,
     #[serde(default = "default_width")]
     width: i32,
     #[serde(default = "default_height")]
@@ -182,7 +193,10 @@ impl Default for MiniMaxH3T2VParams {
     fn default() -> Self {
         Self {
             prompt: String::new(),
+            first_frame: String::new(),
+            last_frame: String::new(),
             shots: Vec::new(),
+            continue_shots: false,
             width: default_width(),
             height: default_height(),
             duration_sec: Some(default_duration_sec()),
@@ -482,8 +496,50 @@ impl MiniMaxH3T2VRegistered {
                 placeholder: Some(
                     "Describe scene, motion, camera movement, lighting, and sound/dialogue...",
                 ),
-                description: Some("Generates synchronized 24 fps video + 32 kHz stereo audio"),
+                description: Some(
+                    "Generates synchronized 24 fps video + 32 kHz stereo audio (supports optional First/Last Frame I2V)",
+                ),
                 rows: Some(5),
+                min: None,
+                max: None,
+                step: None,
+                options: None,
+                width_key: None,
+                height_key: None,
+                presets: None,
+            },
+            FieldSpec {
+                key: "first_frame",
+                label: "First Frame",
+                group: "primary",
+                widget: "image",
+                default: json!(""),
+                required: false,
+                placeholder: Some("Optional start keyframe (Image-to-Video)"),
+                description: Some(
+                    "Anchor the opening frame (stretched to canvas as geometry anchor; leave empty for T2V)",
+                ),
+                rows: None,
+                min: None,
+                max: None,
+                step: None,
+                options: None,
+                width_key: None,
+                height_key: None,
+                presets: None,
+            },
+            FieldSpec {
+                key: "last_frame",
+                label: "Last Frame",
+                group: "primary",
+                widget: "image",
+                default: json!(""),
+                required: false,
+                placeholder: Some("Optional end keyframe (First-Last Frame)"),
+                description: Some(
+                    "Anchor the closing frame (cover-cropped to canvas; works alone or paired with First Frame)",
+                ),
+                rows: None,
                 min: None,
                 max: None,
                 step: None,
@@ -792,6 +848,26 @@ impl MiniMaxH3T2VRegistered {
                         label: "Hard Cut",
                     },
                 ]),
+                width_key: None,
+                height_key: None,
+                presets: None,
+            },
+            FieldSpec {
+                key: "continue_shots",
+                label: "Continue Shots",
+                group: "advanced",
+                widget: "boolean",
+                default: json!(false),
+                required: false,
+                placeholder: None,
+                description: Some(
+                    "In Storyboard mode, chain each shot's final frame as the next shot's First Frame (I2V continuation)",
+                ),
+                rows: None,
+                min: None,
+                max: None,
+                step: None,
+                options: None,
                 width_key: None,
                 height_key: None,
                 presets: None,
@@ -1161,9 +1237,26 @@ impl LoadedRecipe for MiniMaxH3T2VLoaded {
             let seed = s
                 .seed
                 .or_else(|| p.seed.map(|base| base.wrapping_add(idx as u64)));
+            let shot_first = if !s.first_frame.trim().is_empty() {
+                s.first_frame.clone()
+            } else if idx == 0 {
+                p.first_frame.clone()
+            } else {
+                String::new()
+            };
+            let shot_last = if !s.last_frame.trim().is_empty() {
+                s.last_frame.clone()
+            } else if idx + 1 == p.shots.len() {
+                p.last_frame.clone()
+            } else {
+                String::new()
+            };
             let single = MiniMaxH3T2VParams {
                 prompt: s.prompt.clone(),
+                first_frame: shot_first,
+                last_frame: shot_last,
                 shots: Vec::new(),
+                continue_shots: false,
                 width: p.width,
                 height: p.height,
                 duration_sec: Some(dur),
@@ -1191,14 +1284,30 @@ impl LoadedRecipe for MiniMaxH3T2VLoaded {
                 frames,
             });
         }
+        let mut sanitized = p.clone();
+        if sanitized.first_frame.trim().starts_with("data:") {
+            sanitized.first_frame = "[uploaded image]".to_string();
+        }
+        if sanitized.last_frame.trim().starts_with("data:") {
+            sanitized.last_frame = "[uploaded image]".to_string();
+        }
+        for s in &mut sanitized.shots {
+            if s.first_frame.trim().starts_with("data:") {
+                s.first_frame = "[uploaded image]".to_string();
+            }
+            if s.last_frame.trim().starts_with("data:") {
+                s.last_frame = "[uploaded image]".to_string();
+            }
+        }
         Ok(Some(StoryboardPlan {
             shots: shot_plans,
             fps: p.fps,
             transition: p.transition.clone(),
             transition_sec: p.transition_sec as f64,
             audio_loudnorm: p.audio_loudnorm,
+            continue_shots: p.continue_shots,
             video_encode: p.video_encode_options(),
-            resolved_params: serde_json::to_value(&p)?,
+            resolved_params: serde_json::to_value(&sanitized)?,
         }))
     }
 
@@ -1376,6 +1485,12 @@ impl LoadedRecipe for MiniMaxH3T2VLoaded {
             if only.seed.is_some() {
                 p.seed = only.seed;
             }
+            if !only.first_frame.trim().is_empty() {
+                p.first_frame = only.first_frame;
+            }
+            if !only.last_frame.trim().is_empty() {
+                p.last_frame = only.last_frame;
+            }
         }
         let native_frames = p.resolved_native_frames();
         let output_fps = p.fps;
@@ -1394,7 +1509,55 @@ impl LoadedRecipe for MiniMaxH3T2VLoaded {
         let gen_base_h = ceil_multiple_of_32(p.height);
         let (target_w, target_h) = compute_final_target_dims(p.width, p.height, p.upscale_factor);
 
-        let token_ids = self.tokenizer.encode_t2va(&p.prompt);
+        // Compute exact Pass-2 internal grid dims matching C++ T2VRecipe::generate.
+        let uf = p.upscale_factor.clamp(1.0, 2.0);
+        let (gen_p2_w, gen_p2_h, need_p2_kf) = if uf > 1.01 {
+            let fw = (((gen_base_w as f32) * uf / 32.0).ceil() as i32 * 32).max(32);
+            let fh = (((gen_base_h as f32) * uf / 32.0).ceil() as i32 * 32).max(32);
+            let do_p2 = (fw != gen_base_w || fh != gen_base_h) && p.upscale_refine && p.steps >= 2;
+            (fw, fh, do_p2)
+        } else {
+            (gen_base_w, gen_base_h, false)
+        };
+
+        let mut num_kf_images = 0usize;
+        let mut first_frame_rgb8 = Vec::new();
+        let mut first_frame_p2_rgb8 = Vec::new();
+        let mut last_frame_rgb8 = Vec::new();
+        let mut last_frame_p2_rgb8 = Vec::new();
+        let mut resolved_meta_params = p.clone();
+
+        if !p.first_frame.trim().is_empty() {
+            let loaded = decode_image_spec(
+                &p.first_frame,
+                ctx.output_dir.as_deref(),
+                ctx.allow_local_image_paths,
+            )?;
+            // ComfyUI MiniMaxH3ImageToVideo: first_frame is stretched ("disabled" crop)
+            // to canvas as geometry anchor.
+            first_frame_rgb8 = resize_to_rgb8(&loaded.img, gen_base_w, gen_base_h);
+            if need_p2_kf {
+                first_frame_p2_rgb8 = resize_to_rgb8(&loaded.img, gen_p2_w, gen_p2_h);
+            }
+            resolved_meta_params.first_frame = loaded.summary;
+            num_kf_images += 1;
+        }
+        if !p.last_frame.trim().is_empty() {
+            let loaded = decode_image_spec(
+                &p.last_frame,
+                ctx.output_dir.as_deref(),
+                ctx.allow_local_image_paths,
+            )?;
+            // ComfyUI MiniMaxH3ImageToVideo: last_frame uses aspect-preserving cover crop ("center").
+            last_frame_rgb8 = resize_cover_to_rgb8(&loaded.img, gen_base_w, gen_base_h);
+            if need_p2_kf {
+                last_frame_p2_rgb8 = resize_cover_to_rgb8(&loaded.img, gen_p2_w, gen_p2_h);
+            }
+            resolved_meta_params.last_frame = loaded.summary;
+            num_kf_images += 1;
+        }
+
+        let token_ids = self.tokenizer.encode_fl2va(&p.prompt, num_kf_images);
         let req = h3_ffi::T2VRequestFfi {
             token_ids,
             width: gen_base_w,
@@ -1409,6 +1572,10 @@ impl LoadedRecipe for MiniMaxH3T2VLoaded {
             upscale_refine_ratio: p.upscale_refine_ratio,
             seed,
             seeds,
+            first_frame_rgb8,
+            first_frame_p2_rgb8,
+            last_frame_rgb8,
+            last_frame_p2_rgb8,
         };
 
         let mut guard = self
@@ -1496,6 +1663,7 @@ impl LoadedRecipe for MiniMaxH3T2VLoaded {
         let timings = json!({
             "load_text_ms": out.timings.load_text_ms,
             "encode_text_ms": out.timings.encode_text_ms,
+            "encode_keyframe_ms": out.timings.encode_keyframe_ms,
             "load_dit_ms": out.timings.load_dit_ms,
             "prepare_cond_ms": out.timings.prepare_cond_ms,
             "denoise_ms": out.timings.denoise_ms,
@@ -1519,7 +1687,7 @@ impl LoadedRecipe for MiniMaxH3T2VLoaded {
             images: Vec::new(),
             videos,
             timings,
-            resolved_params: serde_json::to_value(&p)?,
+            resolved_params: serde_json::to_value(&resolved_meta_params)?,
         })
     }
 }

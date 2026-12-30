@@ -127,12 +127,17 @@ pub mod ffi {
         pub upscale_refine_ratio: f32,
         pub seed: u64,
         pub seeds: Vec<u64>,
+        pub first_frame_rgb8: Vec<u8>,
+        pub first_frame_p2_rgb8: Vec<u8>,
+        pub last_frame_rgb8: Vec<u8>,
+        pub last_frame_p2_rgb8: Vec<u8>,
     }
 
     #[derive(Clone, Debug, Default)]
     pub struct T2VTimingsFfi {
         pub load_text_ms: f64,
         pub encode_text_ms: f64,
+        pub encode_keyframe_ms: f64,
         pub load_dit_ms: f64,
         pub prepare_cond_ms: f64,
         pub denoise_ms: f64,

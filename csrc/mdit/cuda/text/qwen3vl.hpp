@@ -38,4 +38,37 @@ void qwen3vl_decode_attn_d128(cudaStream_t stream, const __nv_bfloat16 *q,
                               const __nv_bfloat16 *v_cache, __nv_bfloat16 *out,
                               int kv_len, int num_heads, int num_kv_heads);
 
+// ============================================================================
+// Qwen3-VL Vision Encoder (Qwen3VLVisionModel: hidden=1152, 16 heads x 72)
+// ============================================================================
+
+// LayerNorm (weight + bias, FP32 accumulation) on [rows, cols] BF16.
+void qwen3vl_layer_norm(cudaStream_t stream, const __nv_bfloat16 *x,
+                        const __nv_bfloat16 *weight, const __nv_bfloat16 *bias,
+                        __nv_bfloat16 *out, int rows, int cols, float eps);
+
+// Split [seq_len, 3, num_heads, 72] BF16 into contiguous Q, K, V
+// [seq_len, num_heads, 72] BF16, applying split-half 2D RoPE to Q and K
+// using cos/sin [seq_len, 36] FP32.
+void qwen3vl_vision_qkv_rope(cudaStream_t stream, const __nv_bfloat16 *qkv_bf16,
+                             const float *rope_cos, const float *rope_sin,
+                             __nv_bfloat16 *q_out, __nv_bfloat16 *k_out,
+                             __nv_bfloat16 *v_out, int seq_len, int num_heads);
+
+// Non-causal exact FP32 online-softmax self-attention for head_dim = 72:
+//   q, k, v, out: [seq_len, num_heads, 72] BF16.
+void qwen3vl_vision_attn_d72(cudaStream_t stream, const __nv_bfloat16 *q,
+                             const __nv_bfloat16 *k, const __nv_bfloat16 *v,
+                             __nv_bfloat16 *out, int seq_len, int num_heads);
+
+// Exact GELU in-place on BF16: x = 0.5 * x * (1 + erf(x / sqrt(2))).
+void qwen3vl_gelu_exact_inplace(cudaStream_t stream, __nv_bfloat16 *x,
+                                std::size_t count);
+
+// DeepStack injection: dst[indices[i], c] += src[i, c] for i in [0, num_rows).
+void qwen3vl_add_indexed_rows_bf16(cudaStream_t stream, __nv_bfloat16 *dst,
+                                   const __nv_bfloat16 *src,
+                                   const int *indices, int num_rows,
+                                   int hidden);
+
 } // namespace mdit::gpu

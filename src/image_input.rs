@@ -137,6 +137,48 @@ pub fn resize_to_rgb8(img: &DynamicImage, target_w: i32, target_h: i32) -> Vec<u
     rgb.into_raw()
 }
 
+/// Aspect-preserving cover resize + center crop to exact `(target_w, target_h)`
+/// using Lanczos3 (matches ComfyUI `common_upscale(..., "lanczos", "center")`).
+pub fn resize_cover_to_rgb8(img: &DynamicImage, target_w: i32, target_h: i32) -> Vec<u8> {
+    let tw = target_w.max(1) as u32;
+    let th = target_h.max(1) as u32;
+    if img.width() == tw && img.height() == th {
+        return img.to_rgb8().into_raw();
+    }
+    img.resize_to_fill(tw, th, FilterType::Lanczos3)
+        .to_rgb8()
+        .into_raw()
+}
+
+/// Encode raw RGB8 pixels `[height, width, 3]` into a `data:image/png;base64,...` URL
+/// (used for storyboard frame-to-frame continuation).
+pub fn encode_rgb8_to_data_url(rgb8: &[u8], width: u32, height: u32) -> Result<String> {
+    use image::ImageEncoder as _;
+    let expected = (width as usize) * (height as usize) * 3;
+    if rgb8.len() < expected {
+        bail!(
+            "encode_rgb8_to_data_url: buffer too small ({} < {})",
+            rgb8.len(),
+            expected
+        );
+    }
+    let mut png_bytes = Vec::new();
+    let enc = image::codecs::png::PngEncoder::new_with_quality(
+        &mut png_bytes,
+        image::codecs::png::CompressionType::Fast,
+        image::codecs::png::FilterType::Adaptive,
+    );
+    enc.write_image(
+        &rgb8[..expected],
+        width,
+        height,
+        image::ExtendedColorType::Rgb8,
+    )
+    .context("encode RGB8 frame to PNG")?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+    Ok(format!("data:image/png;base64,{b64}"))
+}
+
 /// Resize preserving aspect ratio to match ComfyUI `ReferenceMultiLatent` target megapixels
 /// (`scale = sqrt(mp * 1024 * 1024 / (w * h))`), rounded to `align` (16), returning `(w, h, rgb8)`.
 /// When `target_megapixels <= 0.0`, keeps original dimensions rounded to `align`.

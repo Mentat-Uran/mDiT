@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <random>
 #include <stdexcept>
@@ -16,6 +17,135 @@
 #include <vector>
 
 namespace mdit::models {
+namespace {
+
+constexpr std::int32_t QWEN3VL_IMAGE_PAD_ID = 151655;
+
+void smart_resize_qwen3vl(int height, int width, int factor, int min_pixels,
+                          int max_pixels, int &h_bar, int &w_bar) {
+  h_bar = static_cast<int>(std::llround(static_cast<double>(height) / factor)) *
+          factor;
+  w_bar = static_cast<int>(std::llround(static_cast<double>(width) / factor)) *
+          factor;
+  const double area = static_cast<double>(h_bar) * static_cast<double>(w_bar);
+  if (area > static_cast<double>(max_pixels)) {
+    const double beta =
+        std::sqrt(static_cast<double>(height) * static_cast<double>(width) /
+                  static_cast<double>(max_pixels));
+    h_bar = std::max(factor, static_cast<int>(std::floor(
+                                 static_cast<double>(height) / beta / factor)) *
+                                 factor);
+    w_bar = std::max(factor, static_cast<int>(std::floor(
+                                 static_cast<double>(width) / beta / factor)) *
+                                 factor);
+  } else if (area < static_cast<double>(min_pixels)) {
+    const double beta =
+        std::sqrt(static_cast<double>(min_pixels) /
+                  (static_cast<double>(height) * static_cast<double>(width)));
+    h_bar = static_cast<int>(std::ceil(static_cast<double>(height) * beta /
+                                       factor)) *
+            factor;
+    w_bar = static_cast<int>(std::ceil(static_cast<double>(width) * beta /
+                                       factor)) *
+            factor;
+  }
+  h_bar = std::max(factor, h_bar);
+  w_bar = std::max(factor, w_bar);
+}
+
+// Bilinear resize (align_corners=False) of 1 RGB8 frame -> float [3, out_h, out_w]
+// normalized to [-1, 1] (mean=0.5, std=0.5).
+void resize_and_norm_qwen3vl_frame(const std::uint8_t *src_rgb8, int in_h,
+                                   int in_w, int out_h, int out_w,
+                                   float *dst_chw) {
+  const double scale_y =
+      static_cast<double>(in_h) / static_cast<double>(out_h);
+  const double scale_x =
+      static_cast<double>(in_w) / static_cast<double>(out_w);
+  const std::size_t hw =
+      static_cast<std::size_t>(out_h) * static_cast<std::size_t>(out_w);
+  for (int y = 0; y < out_h; ++y) {
+    const double fy =
+        std::clamp((static_cast<double>(y) + 0.5) * scale_y - 0.5, 0.0,
+                   static_cast<double>(in_h - 1));
+    const int y0 = static_cast<int>(std::floor(fy));
+    const int y1 = std::min(y0 + 1, in_h - 1);
+    const float wy = static_cast<float>(fy - y0);
+    const float wy0 = 1.0F - wy;
+    for (int x = 0; x < out_w; ++x) {
+      const double fx =
+          std::clamp((static_cast<double>(x) + 0.5) * scale_x - 0.5, 0.0,
+                     static_cast<double>(in_w - 1));
+      const int x0 = static_cast<int>(std::floor(fx));
+      const int x1 = std::min(x0 + 1, in_w - 1);
+      const float wx = static_cast<float>(fx - x0);
+      const float wx0 = 1.0F - wx;
+
+      const std::uint8_t *p00 =
+          src_rgb8 + (static_cast<std::size_t>(y0) * in_w + x0) * 3U;
+      const std::uint8_t *p01 =
+          src_rgb8 + (static_cast<std::size_t>(y0) * in_w + x1) * 3U;
+      const std::uint8_t *p10 =
+          src_rgb8 + (static_cast<std::size_t>(y1) * in_w + x0) * 3U;
+      const std::uint8_t *p11 =
+          src_rgb8 + (static_cast<std::size_t>(y1) * in_w + x1) * 3U;
+      const std::size_t out_idx = static_cast<std::size_t>(y) * out_w + x;
+      for (int c = 0; c < 3; ++c) {
+        const float top = wx0 * p00[c] + wx * p01[c];
+        const float bot = wx0 * p10[c] + wx * p11[c];
+        const float val = (wy0 * top + wy * bot) * (1.0F / 255.0F);
+        dst_chw[static_cast<std::size_t>(c) * hw + out_idx] =
+            (val - 0.5F) * 2.0F;
+      }
+    }
+  }
+}
+
+void lookup_embed_tokens_rows(const SafeTensorsFile &st,
+                              const Qwen3VLConfig &cfg,
+                              std::span<const std::int32_t> token_ids,
+                              __nv_bfloat16 *dst_bf16) {
+  const int hidden = cfg.hidden_size;
+  const int seq_len = static_cast<int>(token_ids.size());
+  const TensorMeta &emb_meta = st.meta("model.embed_tokens.weight");
+  if (emb_meta.dtype == TensorDType::I8) {
+    std::vector<std::int8_t> row_i8(static_cast<std::size_t>(hidden));
+    for (int t = 0; t < seq_len; ++t) {
+      const int id = token_ids[static_cast<std::size_t>(t)];
+      if (id < 0 || id >= cfg.vocab_size) {
+        throw std::out_of_range("Qwen3VLEncoder token_id out of vocab range");
+      }
+      float s = 1.0F;
+      st.read_slice_into("model.embed_tokens.weight_scale",
+                         static_cast<std::size_t>(id) * sizeof(float), &s,
+                         sizeof(float));
+      st.read_slice_into("model.embed_tokens.weight",
+                         static_cast<std::size_t>(id) * hidden, row_i8.data(),
+                         static_cast<std::size_t>(hidden));
+      __nv_bfloat16 *dst_row = dst_bf16 + static_cast<std::size_t>(t) * hidden;
+      for (int c = 0; c < hidden; ++c) {
+        dst_row[c] = __float2bfloat16(static_cast<float>(row_i8[c]) * s);
+      }
+    }
+  } else if (emb_meta.dtype == TensorDType::BF16) {
+    const std::size_t row_bytes =
+        static_cast<std::size_t>(hidden) * sizeof(__nv_bfloat16);
+    for (int t = 0; t < seq_len; ++t) {
+      const int id = token_ids[static_cast<std::size_t>(t)];
+      if (id < 0 || id >= cfg.vocab_size) {
+        throw std::out_of_range("Qwen3VLEncoder token_id out of vocab range");
+      }
+      st.read_slice_into("model.embed_tokens.weight",
+                         static_cast<std::size_t>(id) * row_bytes,
+                         dst_bf16 + static_cast<std::size_t>(t) * hidden,
+                         row_bytes);
+    }
+  } else {
+    throw std::runtime_error("Unsupported embed_tokens dtype in Qwen3-VL");
+  }
+}
+
+} // namespace
 
 Qwen3VLEncoder::LayerWeights
 Qwen3VLEncoder::load_layer(cudaStream_t stream, int layer_idx,
@@ -98,6 +228,31 @@ Qwen3VLEncoder::encode_nvfp4_streaming(cudaStream_t stream,
   if (seq_len <= 0) {
     throw std::invalid_argument("Qwen3VLEncoder::encode: empty token_ids");
   }
+  const int hidden = cfg_.hidden_size;
+  std::vector<__nv_bfloat16> host_x(static_cast<std::size_t>(seq_len) * hidden);
+  lookup_embed_tokens_rows(st_, cfg_, token_ids, host_x.data());
+  gpu::DeviceBuffer<__nv_bfloat16> x(
+      dev_, static_cast<std::size_t>(seq_len) * hidden);
+  gpu::check_cuda(cudaMemcpyAsync(x.data(), host_x.data(),
+                                  host_x.size() * sizeof(__nv_bfloat16),
+                                  cudaMemcpyHostToDevice, stream),
+                  "Upload Qwen3-VL-32B embeddings");
+  const std::array<const __nv_bfloat16 *, 3> no_ds{nullptr, nullptr, nullptr};
+  return encode_nvfp4_streaming_embeds(stream, std::move(x), seq_len,
+                                       strip_prefix, valid_len, nullptr,
+                                       nullptr, nullptr, 0, no_ds);
+}
+
+gpu::DeviceBuffer<__nv_bfloat16> Qwen3VLEncoder::encode_nvfp4_streaming_embeds(
+    cudaStream_t stream, gpu::DeviceBuffer<__nv_bfloat16> x, int seq_len,
+    int strip_prefix, int valid_len, const float *custom_rope_cos,
+    const float *custom_rope_sin, const int *d_visual_indices,
+    int num_visual_tokens,
+    const std::array<const __nv_bfloat16 *, 3> &deepstack_ptrs) {
+  gpu::DeviceGuard guard(dev_);
+  if (seq_len <= 0) {
+    throw std::invalid_argument("Qwen3VLEncoder::encode: empty sequence");
+  }
   if (strip_prefix < 0 || strip_prefix >= seq_len) {
     throw std::invalid_argument("Qwen3VLEncoder::encode: invalid strip_prefix");
   }
@@ -110,65 +265,27 @@ Qwen3VLEncoder::encode_nvfp4_streaming(cudaStream_t stream,
   const int kv_dim = cfg_.num_kv_heads * cfg_.head_dim;
   const gpu::GpuArch arch = gpu::query_device_arch(dev_);
 
-  // 1. Streaming embed_tokens row lookup (INT8 rowwise or BF16) -> BF16 [seq_len, hidden].
-  const TensorMeta &emb_meta = st_.meta("model.embed_tokens.weight");
-  std::vector<__nv_bfloat16> host_x(static_cast<std::size_t>(seq_len) * hidden);
-  if (emb_meta.dtype == TensorDType::I8) {
-    std::vector<std::int8_t> row_i8(static_cast<std::size_t>(hidden));
-    for (int t = 0; t < seq_len; ++t) {
-      const int id = token_ids[static_cast<std::size_t>(t)];
-      if (id < 0 || id >= cfg_.vocab_size) {
-        throw std::out_of_range("Qwen3VLEncoder token_id out of vocab range");
-      }
-      float s = 1.0F;
-      st_.read_slice_into("model.embed_tokens.weight_scale",
-                          static_cast<std::size_t>(id) * sizeof(float), &s,
-                          sizeof(float));
-      st_.read_slice_into("model.embed_tokens.weight",
-                          static_cast<std::size_t>(id) * hidden, row_i8.data(),
-                          static_cast<std::size_t>(hidden));
-      __nv_bfloat16 *dst_row =
-          host_x.data() + static_cast<std::size_t>(t) * hidden;
-      for (int c = 0; c < hidden; ++c) {
-        dst_row[c] = __float2bfloat16(static_cast<float>(row_i8[c]) * s);
-      }
+  // 2. Build 1D RoPE tables [seq_len, head_dim / 2] unless custom M-RoPE provided.
+  gpu::DeviceBuffer<float> own_rope_cos;
+  gpu::DeviceBuffer<float> own_rope_sin;
+  const float *rope_cos_ptr = custom_rope_cos;
+  const float *rope_sin_ptr = custom_rope_sin;
+  if (rope_cos_ptr == nullptr || rope_sin_ptr == nullptr) {
+    own_rope_cos = gpu::DeviceBuffer<float>(
+        dev_, static_cast<std::size_t>(seq_len) * (cfg_.head_dim / 2));
+    own_rope_sin = gpu::DeviceBuffer<float>(
+        dev_, static_cast<std::size_t>(seq_len) * (cfg_.head_dim / 2));
+    if (kv_len < seq_len) {
+      gpu::build_1d_rope_tables_padded(stream, own_rope_cos.data(),
+                                       own_rope_sin.data(), seq_len, kv_len,
+                                       cfg_.head_dim, cfg_.rope_theta);
+    } else {
+      gpu::build_1d_rope_tables(stream, own_rope_cos.data(),
+                                own_rope_sin.data(), seq_len, cfg_.head_dim,
+                                cfg_.rope_theta);
     }
-  } else if (emb_meta.dtype == TensorDType::BF16) {
-    const std::size_t row_bytes =
-        static_cast<std::size_t>(hidden) * sizeof(__nv_bfloat16);
-    for (int t = 0; t < seq_len; ++t) {
-      const int id = token_ids[static_cast<std::size_t>(t)];
-      if (id < 0 || id >= cfg_.vocab_size) {
-        throw std::out_of_range("Qwen3VLEncoder token_id out of vocab range");
-      }
-      st_.read_slice_into("model.embed_tokens.weight",
-                          static_cast<std::size_t>(id) * row_bytes,
-                          host_x.data() + static_cast<std::size_t>(t) * hidden,
-                          row_bytes);
-    }
-  } else {
-    throw std::runtime_error("Unsupported embed_tokens dtype in Qwen3-VL");
-  }
-
-  gpu::DeviceBuffer<__nv_bfloat16> x(
-      dev_, static_cast<std::size_t>(seq_len) * hidden);
-  gpu::check_cuda(cudaMemcpyAsync(x.data(), host_x.data(),
-                                  host_x.size() * sizeof(__nv_bfloat16),
-                                  cudaMemcpyHostToDevice, stream),
-                  "Upload Qwen3-VL-32B embeddings");
-
-  // 2. Build 1D RoPE tables [seq_len, head_dim / 2].
-  gpu::DeviceBuffer<float> rope_cos(
-      dev_, static_cast<std::size_t>(seq_len) * (cfg_.head_dim / 2));
-  gpu::DeviceBuffer<float> rope_sin(
-      dev_, static_cast<std::size_t>(seq_len) * (cfg_.head_dim / 2));
-  if (kv_len < seq_len) {
-    gpu::build_1d_rope_tables_padded(stream, rope_cos.data(), rope_sin.data(),
-                                     seq_len, kv_len, cfg_.head_dim,
-                                     cfg_.rope_theta);
-  } else {
-    gpu::build_1d_rope_tables(stream, rope_cos.data(), rope_sin.data(), seq_len,
-                              cfg_.head_dim, cfg_.rope_theta);
+    rope_cos_ptr = own_rope_cos.data();
+    rope_sin_ptr = own_rope_sin.data();
   }
 
   // 3. Activation scratch + single reusable BF16 weight dequant buffer (~250 MB)
@@ -407,13 +524,12 @@ Qwen3VLEncoder::encode_nvfp4_streaming(cudaStream_t stream,
     linear_nvfp4_bf16(cur_s, 1, norm_buf.data(), k_buf.data());
     linear_nvfp4_bf16(cur_s, 2, norm_buf.data(), v_buf.data());
 
-    // Per-head QK-norm + Split-Half 1D RoPE + Causal 8:1 GQA Attention
+    // Per-head QK-norm + Split-Half RoPE (1D or interleaved 3D M-RoPE) + Causal GQA
     gpu::flash_attention_d128_qk_rope(
-        q_buf.data(), k_buf.data(), v_buf.data(), q_norm, k_norm,
-        rope_cos.data(), rope_sin.data(), cfg_.rms_norm_eps,
-        gpu::RopeLayout::SPLIT_HALF, nullptr, attn_out_buf.data(), attn_ws, 1,
-        seq_len, kv_len, cfg_.num_heads, cfg_.num_kv_heads,
-        gpu::GateMode::NONE, /*causal=*/true, stream);
+        q_buf.data(), k_buf.data(), v_buf.data(), q_norm, k_norm, rope_cos_ptr,
+        rope_sin_ptr, cfg_.rms_norm_eps, gpu::RopeLayout::SPLIT_HALF, nullptr,
+        attn_out_buf.data(), attn_ws, 1, seq_len, kv_len, cfg_.num_heads,
+        cfg_.num_kv_heads, gpu::GateMode::NONE, /*causal=*/true, stream);
 
     // Output projection + residual
     linear_nvfp4_bf16(cur_s, 3, attn_out_buf.data(), o_buf.data());
@@ -431,6 +547,14 @@ Qwen3VLEncoder::encode_nvfp4_streaming(cudaStream_t stream,
     gpu::residual_add(stream, x.data(), o_buf.data(),
                       static_cast<std::size_t>(seq_len) * hidden);
 
+    // DeepStack injection after LM layers 0, 1, 2 at visual token positions
+    if (d_visual_indices != nullptr && num_visual_tokens > 0 && i < 3 &&
+        deepstack_ptrs[static_cast<std::size_t>(i)] != nullptr) {
+      gpu::qwen3vl_add_indexed_rows_bf16(
+          stream, x.data(), deepstack_ptrs[static_cast<std::size_t>(i)],
+          d_visual_indices, num_visual_tokens, hidden);
+    }
+
     compute_done[cur_s].record(stream);
   }
 
@@ -445,6 +569,650 @@ Qwen3VLEncoder::encode_nvfp4_streaming(cudaStream_t stream,
   copy_stream.synchronize();
   gpu::check_cuda(cudaStreamSynchronize(stream), "Sync Qwen3-VL-32B encode");
   return taps_out;
+}
+
+Qwen3VLMultimodalOutput Qwen3VLEncoder::encode_multimodal(
+    cudaStream_t stream, std::span<const std::int32_t> token_ids,
+    const std::vector<Qwen3VLVisualItem> &visuals) {
+  if (!is_nvfp4_streaming_) {
+    throw std::runtime_error(
+        "Qwen3VLEncoder::encode_multimodal is only supported for Qwen3-VL-32B "
+        "NVFP4-AWQ checkpoints");
+  }
+  gpu::DeviceGuard guard(dev_);
+
+  if (visuals.empty()) {
+    Qwen3VLMultimodalOutput out;
+    out.hidden = encode_nvfp4_streaming(stream, token_ids, 0, -1);
+    out.seq_len = static_cast<int>(token_ids.size());
+    out.token_tags.assign(static_cast<std::size_t>(out.seq_len), 1U);
+    return out;
+  }
+
+  int pad_count = 0;
+  for (std::int32_t id : token_ids) {
+    if (id == QWEN3VL_IMAGE_PAD_ID) {
+      ++pad_count;
+    }
+  }
+  if (pad_count != static_cast<int>(visuals.size())) {
+    throw std::invalid_argument(
+        "Qwen3VLEncoder::encode_multimodal: <|image_pad|> count (" +
+        std::to_string(pad_count) + ") != visuals.size() (" +
+        std::to_string(visuals.size()) + ")");
+  }
+
+  // -------------------------------------------------------------------------
+  // Step 1: Run Qwen3-VL Vision Encoder (27 BF16 ViT blocks + 3 DeepStack
+  //         mergers at layers 8, 16, 24 + main PatchMerger) on each visual item.
+  //         Weights (~540 MB BF16) live in this scope and are freed before the
+  //         50-layer 32B LM runs.
+  // -------------------------------------------------------------------------
+  struct VisualEncoded {
+    int grid_h = 0;
+    int grid_w = 0;
+    int num_merged = 0;
+    std::vector<__nv_bfloat16> merged_host;
+    std::array<std::vector<__nv_bfloat16>, 3> deepstack_host;
+  };
+  std::vector<VisualEncoded> encoded_vis(visuals.size());
+
+  {
+    constexpr int V_HIDDEN = 1152;
+    constexpr int V_HEADS = 16;
+    constexpr int V_FFN = 4304;
+    constexpr int V_DEPTH = 27;
+    constexpr int V_MERGE = 2;
+    constexpr int V_PATCH = 16;
+    constexpr int V_TEMP = 2;
+    constexpr int V_MERGE_DIM = V_HIDDEN * V_MERGE * V_MERGE; // 4608
+    constexpr int V_POS_SIDE = 48;                            // 48*48 = 2304
+    constexpr int V_DEEPSTACK_LAYERS[3] = {8, 16, 24};
+    constexpr float V_LN_EPS = 1.0e-6F;
+    const int out_hidden = cfg_.hidden_size; // 5120
+
+    gpu::CublasHandle blas(dev_);
+    gpu::check_cublas(cublasSetStream(blas.get(), stream),
+                      "Bind cuBLAS stream for Qwen3-VL ViT");
+
+    // Load small shared ViT weights (patch_embed, pos_embed on host, mergers).
+    gpu::DeviceBuffer<__nv_bfloat16> patch_w =
+        load_bf16_tensor(dev_, stream, st_, "visual.patch_embed.proj.weight");
+    gpu::DeviceBuffer<__nv_bfloat16> patch_b =
+        load_bf16_tensor(dev_, stream, st_, "visual.patch_embed.proj.bias");
+
+    std::vector<std::uint16_t> pos_embed_u16 =
+        read_tensor_as_half_u16(st_, "visual.pos_embed.weight",
+                                gpu::HalfDType::BF16);
+    std::vector<float> pos_embed_f32(pos_embed_u16.size());
+    for (std::size_t i = 0; i < pos_embed_u16.size(); ++i) {
+      const std::uint32_t bits = static_cast<std::uint32_t>(pos_embed_u16[i])
+                                 << 16;
+      std::memcpy(&pos_embed_f32[i], &bits, sizeof(float));
+    }
+
+    struct ViTMerger {
+      gpu::DeviceBuffer<__nv_bfloat16> norm_w;
+      gpu::DeviceBuffer<__nv_bfloat16> norm_b;
+      gpu::DeviceBuffer<__nv_bfloat16> fc1_w;
+      gpu::DeviceBuffer<__nv_bfloat16> fc1_b;
+      gpu::DeviceBuffer<__nv_bfloat16> fc2_w;
+      gpu::DeviceBuffer<__nv_bfloat16> fc2_b;
+    };
+    auto load_merger = [&](const std::string &pfx) -> ViTMerger {
+      ViTMerger m;
+      m.norm_w = load_bf16_tensor(dev_, stream, st_, pfx + ".norm.weight");
+      m.norm_b = load_bf16_tensor(dev_, stream, st_, pfx + ".norm.bias");
+      m.fc1_w = load_bf16_tensor(dev_, stream, st_, pfx + ".linear_fc1.weight");
+      m.fc1_b = load_bf16_tensor(dev_, stream, st_, pfx + ".linear_fc1.bias");
+      m.fc2_w = load_bf16_tensor(dev_, stream, st_, pfx + ".linear_fc2.weight");
+      m.fc2_b = load_bf16_tensor(dev_, stream, st_, pfx + ".linear_fc2.bias");
+      return m;
+    };
+    ViTMerger main_merger = load_merger("visual.merger");
+    std::array<ViTMerger, 3> ds_mergers;
+    for (int d = 0; d < 3; ++d) {
+      ds_mergers[static_cast<std::size_t>(d)] =
+          load_merger("visual.deepstack_merger_list." + std::to_string(d));
+    }
+
+    struct ViTBlockWeights {
+      gpu::DeviceBuffer<__nv_bfloat16> norm1_w;
+      gpu::DeviceBuffer<__nv_bfloat16> norm1_b;
+      gpu::DeviceBuffer<__nv_bfloat16> qkv_w;
+      gpu::DeviceBuffer<__nv_bfloat16> qkv_b;
+      gpu::DeviceBuffer<__nv_bfloat16> proj_w;
+      gpu::DeviceBuffer<__nv_bfloat16> proj_b;
+      gpu::DeviceBuffer<__nv_bfloat16> norm2_w;
+      gpu::DeviceBuffer<__nv_bfloat16> norm2_b;
+      gpu::DeviceBuffer<__nv_bfloat16> fc1_w;
+      gpu::DeviceBuffer<__nv_bfloat16> fc1_b;
+      gpu::DeviceBuffer<__nv_bfloat16> fc2_w;
+      gpu::DeviceBuffer<__nv_bfloat16> fc2_b;
+    };
+    std::vector<ViTBlockWeights> vit_blocks(V_DEPTH);
+    for (int bi = 0; bi < V_DEPTH; ++bi) {
+      const std::string p = "visual.blocks." + std::to_string(bi);
+      auto &b = vit_blocks[static_cast<std::size_t>(bi)];
+      b.norm1_w = load_bf16_tensor(dev_, stream, st_, p + ".norm1.weight");
+      b.norm1_b = load_bf16_tensor(dev_, stream, st_, p + ".norm1.bias");
+      b.qkv_w = load_bf16_tensor(dev_, stream, st_, p + ".attn.qkv.weight");
+      b.qkv_b = load_bf16_tensor(dev_, stream, st_, p + ".attn.qkv.bias");
+      b.proj_w = load_bf16_tensor(dev_, stream, st_, p + ".attn.proj.weight");
+      b.proj_b = load_bf16_tensor(dev_, stream, st_, p + ".attn.proj.bias");
+      b.norm2_w = load_bf16_tensor(dev_, stream, st_, p + ".norm2.weight");
+      b.norm2_b = load_bf16_tensor(dev_, stream, st_, p + ".norm2.bias");
+      b.fc1_w = load_bf16_tensor(dev_, stream, st_, p + ".mlp.linear_fc1.weight");
+      b.fc1_b = load_bf16_tensor(dev_, stream, st_, p + ".mlp.linear_fc1.bias");
+      b.fc2_w = load_bf16_tensor(dev_, stream, st_, p + ".mlp.linear_fc2.weight");
+      b.fc2_b = load_bf16_tensor(dev_, stream, st_, p + ".mlp.linear_fc2.bias");
+    }
+
+    for (std::size_t vi = 0; vi < visuals.size(); ++vi) {
+      const auto &item = visuals[vi];
+      if (item.width <= 0 || item.height <= 0 ||
+          (item.frames != 1 && item.frames != 2)) {
+        throw std::invalid_argument(
+            "Qwen3VLVisualItem requires positive width/height and frames in {1, 2}");
+      }
+      const std::size_t expected_bytes =
+          static_cast<std::size_t>(item.frames) * item.height * item.width * 3U;
+      if (item.rgb8.size() != expected_bytes) {
+        throw std::invalid_argument("Qwen3VLVisualItem rgb8 size mismatch");
+      }
+
+      int h_bar = 0;
+      int w_bar = 0;
+      smart_resize_qwen3vl(item.height, item.width, V_PATCH * V_MERGE, 3136,
+                           12845056, h_bar, w_bar);
+      const int grid_h = h_bar / V_PATCH;
+      const int grid_w = w_bar / V_PATCH;
+      const int mh = grid_h / V_MERGE;
+      const int mw = grid_w / V_MERGE;
+      const int num_patches = grid_h * grid_w;
+      const int num_merged = mh * mw;
+
+      const std::size_t frame_f32_elems =
+          static_cast<std::size_t>(3) * h_bar * w_bar;
+      std::vector<float> frame0(frame_f32_elems);
+      resize_and_norm_qwen3vl_frame(item.rgb8.data(), item.height, item.width,
+                                    h_bar, w_bar, frame0.data());
+      std::vector<float> frame1_storage;
+      const float *f1_ptr = frame0.data();
+      if (item.frames == 2) {
+        frame1_storage.resize(frame_f32_elems);
+        const std::size_t frame_u8 =
+            static_cast<std::size_t>(item.height) * item.width * 3U;
+        resize_and_norm_qwen3vl_frame(item.rgb8.data() + frame_u8, item.height,
+                                      item.width, h_bar, w_bar,
+                                      frame1_storage.data());
+        f1_ptr = frame1_storage.data();
+      }
+
+      // Pack [num_patches, 3 * 2 * 16 * 16 = 1536] in exact merge-block order
+      // (by, bx, iy, ix, c, tp, py, px).
+      constexpr int PATCH_DIM = 3 * V_TEMP * V_PATCH * V_PATCH; // 1536
+      std::vector<__nv_bfloat16> h_patches(
+          static_cast<std::size_t>(num_patches) * PATCH_DIM);
+      const std::size_t hw_bar =
+          static_cast<std::size_t>(h_bar) * static_cast<std::size_t>(w_bar);
+      for (int by = 0; by < mh; ++by) {
+        for (int bx = 0; bx < mw; ++bx) {
+          for (int iy = 0; iy < V_MERGE; ++iy) {
+            for (int ix = 0; ix < V_MERGE; ++ix) {
+              const int p_idx =
+                  ((by * mw + bx) * V_MERGE + iy) * V_MERGE + ix;
+              __nv_bfloat16 *dst =
+                  h_patches.data() + static_cast<std::size_t>(p_idx) * PATCH_DIM;
+              const int y0 = (by * V_MERGE + iy) * V_PATCH;
+              const int x0 = (bx * V_MERGE + ix) * V_PATCH;
+              int off_p = 0;
+              for (int c = 0; c < 3; ++c) {
+                for (int tp = 0; tp < 2; ++tp) {
+                  const float *src_c =
+                      (tp == 0 ? frame0.data() : f1_ptr) +
+                      static_cast<std::size_t>(c) * hw_bar;
+                  for (int py = 0; py < V_PATCH; ++py) {
+                    const float *src_row =
+                        src_c + static_cast<std::size_t>(y0 + py) * w_bar + x0;
+                    for (int px = 0; px < V_PATCH; ++px) {
+                      dst[off_p++] = __float2bfloat16(src_row[px]);
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      // Bilinearly interpolate 48x48 pos_embed -> [num_patches, 1152] in merge order.
+      std::vector<__nv_bfloat16> h_pos_emb(
+          static_cast<std::size_t>(num_patches) * V_HIDDEN);
+      for (int by = 0; by < mh; ++by) {
+        for (int bx = 0; bx < mw; ++bx) {
+          for (int iy = 0; iy < V_MERGE; ++iy) {
+            for (int ix = 0; ix < V_MERGE; ++ix) {
+              const int r = by * V_MERGE + iy;
+              const int c = bx * V_MERGE + ix;
+              const double hy =
+                  (grid_h > 1)
+                      ? (static_cast<double>(r) * (V_POS_SIDE - 1) /
+                         static_cast<double>(grid_h - 1))
+                      : 0.0;
+              const double wx =
+                  (grid_w > 1)
+                      ? (static_cast<double>(c) * (V_POS_SIDE - 1) /
+                         static_cast<double>(grid_w - 1))
+                      : 0.0;
+              const int y0 = static_cast<int>(std::floor(hy));
+              const int x0 = static_cast<int>(std::floor(wx));
+              const int y1 = std::min(y0 + 1, V_POS_SIDE - 1);
+              const int x1 = std::min(x0 + 1, V_POS_SIDE - 1);
+              const float dh = static_cast<float>(hy - y0);
+              const float dw = static_cast<float>(wx - x0);
+              const float w00 = (1.0F - dh) * (1.0F - dw);
+              const float w01 = (1.0F - dh) * dw;
+              const float w10 = dh * (1.0F - dw);
+              const float w11 = dh * dw;
+
+              const float *e00 =
+                  pos_embed_f32.data() +
+                  static_cast<std::size_t>(y0 * V_POS_SIDE + x0) * V_HIDDEN;
+              const float *e01 =
+                  pos_embed_f32.data() +
+                  static_cast<std::size_t>(y0 * V_POS_SIDE + x1) * V_HIDDEN;
+              const float *e10 =
+                  pos_embed_f32.data() +
+                  static_cast<std::size_t>(y1 * V_POS_SIDE + x0) * V_HIDDEN;
+              const float *e11 =
+                  pos_embed_f32.data() +
+                  static_cast<std::size_t>(y1 * V_POS_SIDE + x1) * V_HIDDEN;
+
+              const int p_idx =
+                  ((by * mw + bx) * V_MERGE + iy) * V_MERGE + ix;
+              __nv_bfloat16 *dst =
+                  h_pos_emb.data() + static_cast<std::size_t>(p_idx) * V_HIDDEN;
+              for (int d = 0; d < V_HIDDEN; ++d) {
+                dst[d] = __float2bfloat16(w00 * e00[d] + w01 * e01[d] +
+                                          w10 * e10[d] + w11 * e11[d]);
+              }
+            }
+          }
+        }
+      }
+
+      // 2D Vision RoPE tables [num_patches, 36] (18 row freqs + 18 col freqs).
+      constexpr int V_HALF = 36;
+      double v_inv_freq[18];
+      for (int k = 0; k < 18; ++k) {
+        v_inv_freq[k] = 1.0 / std::pow(10000.0, static_cast<double>(2 * k) / 36.0);
+      }
+      std::vector<float> h_v_cos(static_cast<std::size_t>(num_patches) * V_HALF);
+      std::vector<float> h_v_sin(static_cast<std::size_t>(num_patches) * V_HALF);
+      for (int by = 0; by < mh; ++by) {
+        for (int bx = 0; bx < mw; ++bx) {
+          for (int iy = 0; iy < V_MERGE; ++iy) {
+            for (int ix = 0; ix < V_MERGE; ++ix) {
+              const int r = by * V_MERGE + iy;
+              const int c = bx * V_MERGE + ix;
+              const int p_idx =
+                  ((by * mw + bx) * V_MERGE + iy) * V_MERGE + ix;
+              float *rc = h_v_cos.data() + static_cast<std::size_t>(p_idx) * V_HALF;
+              float *rs = h_v_sin.data() + static_cast<std::size_t>(p_idx) * V_HALF;
+              for (int k = 0; k < 18; ++k) {
+                const double ar = static_cast<double>(r) * v_inv_freq[k];
+                const double ac = static_cast<double>(c) * v_inv_freq[k];
+                rc[k] = static_cast<float>(std::cos(ar));
+                rs[k] = static_cast<float>(std::sin(ar));
+                rc[18 + k] = static_cast<float>(std::cos(ac));
+                rs[18 + k] = static_cast<float>(std::sin(ac));
+              }
+            }
+          }
+        }
+      }
+
+      // Upload patches, pos_embed, and RoPE tables.
+      gpu::DeviceBuffer<__nv_bfloat16> d_patches(dev_, h_patches.size());
+      gpu::DeviceBuffer<__nv_bfloat16> d_pos(dev_, h_pos_emb.size());
+      gpu::DeviceBuffer<float> d_v_cos(dev_, h_v_cos.size());
+      gpu::DeviceBuffer<float> d_v_sin(dev_, h_v_sin.size());
+      gpu::check_cuda(cudaMemcpyAsync(d_patches.data(), h_patches.data(),
+                                      h_patches.size() * sizeof(__nv_bfloat16),
+                                      cudaMemcpyHostToDevice, stream),
+                      "Upload ViT patches");
+      gpu::check_cuda(cudaMemcpyAsync(d_pos.data(), h_pos_emb.data(),
+                                      h_pos_emb.size() * sizeof(__nv_bfloat16),
+                                      cudaMemcpyHostToDevice, stream),
+                      "Upload ViT pos_embed");
+      gpu::check_cuda(cudaMemcpyAsync(d_v_cos.data(), h_v_cos.data(),
+                                      h_v_cos.size() * sizeof(float),
+                                      cudaMemcpyHostToDevice, stream),
+                      "Upload ViT RoPE cos");
+      gpu::check_cuda(cudaMemcpyAsync(d_v_sin.data(), h_v_sin.data(),
+                                      h_v_sin.size() * sizeof(float),
+                                      cudaMemcpyHostToDevice, stream),
+                      "Upload ViT RoPE sin");
+
+      gpu::DeviceBuffer<__nv_bfloat16> vx(
+          dev_, static_cast<std::size_t>(num_patches) * V_HIDDEN);
+      gpu::DeviceBuffer<__nv_bfloat16> v_norm(
+          dev_, static_cast<std::size_t>(num_patches) * V_HIDDEN);
+      gpu::DeviceBuffer<__nv_bfloat16> v_qkv(
+          dev_, static_cast<std::size_t>(num_patches) * (3 * V_HIDDEN));
+      gpu::DeviceBuffer<__nv_bfloat16> v_q(
+          dev_, static_cast<std::size_t>(num_patches) * V_HIDDEN);
+      gpu::DeviceBuffer<__nv_bfloat16> v_k(
+          dev_, static_cast<std::size_t>(num_patches) * V_HIDDEN);
+      gpu::DeviceBuffer<__nv_bfloat16> v_v(
+          dev_, static_cast<std::size_t>(num_patches) * V_HIDDEN);
+      gpu::DeviceBuffer<__nv_bfloat16> v_attn(
+          dev_, static_cast<std::size_t>(num_patches) * V_HIDDEN);
+      gpu::DeviceBuffer<__nv_bfloat16> v_mlp(
+          dev_, static_cast<std::size_t>(num_patches) * V_FFN);
+      gpu::DeviceBuffer<__nv_bfloat16> m_norm(
+          dev_, static_cast<std::size_t>(num_merged) * V_MERGE_DIM);
+      gpu::DeviceBuffer<__nv_bfloat16> m_fc1(
+          dev_, static_cast<std::size_t>(num_merged) * V_MERGE_DIM);
+      gpu::DeviceBuffer<__nv_bfloat16> m_out(
+          dev_, static_cast<std::size_t>(num_merged) * out_hidden);
+
+      // Patch embed + pos_embed
+      gpu::bf16_linear(blas.get(), stream, d_patches.data(), patch_w.data(),
+                       patch_b.data(), vx.data(), num_patches, PATCH_DIM,
+                       V_HIDDEN);
+      gpu::residual_add(stream, vx.data(), d_pos.data(),
+                        static_cast<std::size_t>(num_patches) * V_HIDDEN);
+
+      auto &ve = encoded_vis[vi];
+      ve.grid_h = grid_h;
+      ve.grid_w = grid_w;
+      ve.num_merged = num_merged;
+
+      int next_ds = 0;
+      for (int bi = 0; bi < V_DEPTH; ++bi) {
+        const auto &b = vit_blocks[static_cast<std::size_t>(bi)];
+        gpu::qwen3vl_layer_norm(stream, vx.data(), b.norm1_w.data(),
+                                b.norm1_b.data(), v_norm.data(), num_patches,
+                                V_HIDDEN, V_LN_EPS);
+        gpu::bf16_linear(blas.get(), stream, v_norm.data(), b.qkv_w.data(),
+                         b.qkv_b.data(), v_qkv.data(), num_patches, V_HIDDEN,
+                         3 * V_HIDDEN);
+        gpu::qwen3vl_vision_qkv_rope(stream, v_qkv.data(), d_v_cos.data(),
+                                     d_v_sin.data(), v_q.data(), v_k.data(),
+                                     v_v.data(), num_patches, V_HEADS);
+        gpu::qwen3vl_vision_attn_d72(stream, v_q.data(), v_k.data(), v_v.data(),
+                                     v_attn.data(), num_patches, V_HEADS);
+        gpu::bf16_linear(blas.get(), stream, v_attn.data(), b.proj_w.data(),
+                         b.proj_b.data(), v_norm.data(), num_patches, V_HIDDEN,
+                         V_HIDDEN);
+        gpu::residual_add(stream, vx.data(), v_norm.data(),
+                          static_cast<std::size_t>(num_patches) * V_HIDDEN);
+
+        gpu::qwen3vl_layer_norm(stream, vx.data(), b.norm2_w.data(),
+                                b.norm2_b.data(), v_norm.data(), num_patches,
+                                V_HIDDEN, V_LN_EPS);
+        gpu::bf16_linear(blas.get(), stream, v_norm.data(), b.fc1_w.data(),
+                         b.fc1_b.data(), v_mlp.data(), num_patches, V_HIDDEN,
+                         V_FFN);
+        gpu::gelu_tanh_inplace(stream, v_mlp.data(),
+                               static_cast<std::size_t>(num_patches) * V_FFN);
+        gpu::bf16_linear(blas.get(), stream, v_mlp.data(), b.fc2_w.data(),
+                         b.fc2_b.data(), v_norm.data(), num_patches, V_FFN,
+                         V_HIDDEN);
+        gpu::residual_add(stream, vx.data(), v_norm.data(),
+                          static_cast<std::size_t>(num_patches) * V_HIDDEN);
+
+        if (next_ds < 3 && bi == V_DEEPSTACK_LAYERS[next_ds]) {
+          const auto &dm = ds_mergers[static_cast<std::size_t>(next_ds)];
+          gpu::qwen3vl_layer_norm(stream, vx.data(), dm.norm_w.data(),
+                                  dm.norm_b.data(), m_norm.data(), num_merged,
+                                  V_MERGE_DIM, V_LN_EPS);
+          gpu::bf16_linear(blas.get(), stream, m_norm.data(), dm.fc1_w.data(),
+                           dm.fc1_b.data(), m_fc1.data(), num_merged,
+                           V_MERGE_DIM, V_MERGE_DIM);
+          gpu::qwen3vl_gelu_exact_inplace(
+              stream, m_fc1.data(),
+              static_cast<std::size_t>(num_merged) * V_MERGE_DIM);
+          gpu::bf16_linear(blas.get(), stream, m_fc1.data(), dm.fc2_w.data(),
+                           dm.fc2_b.data(), m_out.data(), num_merged,
+                           V_MERGE_DIM, out_hidden);
+          auto &dst_host = ve.deepstack_host[static_cast<std::size_t>(next_ds)];
+          dst_host.resize(static_cast<std::size_t>(num_merged) * out_hidden);
+          gpu::check_cuda(
+              cudaMemcpyAsync(dst_host.data(), m_out.data(),
+                              dst_host.size() * sizeof(__nv_bfloat16),
+                              cudaMemcpyDeviceToHost, stream),
+              "Download Qwen3-VL DeepStack features");
+          ++next_ds;
+        }
+      }
+
+      // Main merger: pre-shuffle LayerNorm over V_HIDDEN=1152, then view [M, 4608]
+      gpu::qwen3vl_layer_norm(stream, vx.data(), main_merger.norm_w.data(),
+                              main_merger.norm_b.data(), v_norm.data(),
+                              num_patches, V_HIDDEN, V_LN_EPS);
+      gpu::bf16_linear(blas.get(), stream, v_norm.data(),
+                       main_merger.fc1_w.data(), main_merger.fc1_b.data(),
+                       m_fc1.data(), num_merged, V_MERGE_DIM, V_MERGE_DIM);
+      gpu::qwen3vl_gelu_exact_inplace(
+          stream, m_fc1.data(),
+          static_cast<std::size_t>(num_merged) * V_MERGE_DIM);
+      gpu::bf16_linear(blas.get(), stream, m_fc1.data(),
+                       main_merger.fc2_w.data(), main_merger.fc2_b.data(),
+                       m_out.data(), num_merged, V_MERGE_DIM, out_hidden);
+      ve.merged_host.resize(static_cast<std::size_t>(num_merged) * out_hidden);
+      gpu::check_cuda(
+          cudaMemcpyAsync(ve.merged_host.data(), m_out.data(),
+                          ve.merged_host.size() * sizeof(__nv_bfloat16),
+                          cudaMemcpyDeviceToHost, stream),
+          "Download Qwen3-VL merged vision embeddings");
+      gpu::check_cuda(cudaStreamSynchronize(stream), "Sync Qwen3-VL ViT item");
+    }
+  } // All ViT weights & scratch freed here!
+
+  // -------------------------------------------------------------------------
+  // Step 2: Assemble expanded sequence embeddings, token_tags, DeepStack
+  //         buffers, and interleaved 3D M-RoPE tables [3, seq_len].
+  // -------------------------------------------------------------------------
+  const int hidden = cfg_.hidden_size;
+  int total_seq = 0;
+  int total_vis = 0;
+  {
+    std::size_t vi = 0;
+    for (std::int32_t id : token_ids) {
+      if (id == QWEN3VL_IMAGE_PAD_ID) {
+        total_seq += encoded_vis[vi].num_merged;
+        total_vis += encoded_vis[vi].num_merged;
+        ++vi;
+      } else {
+        ++total_seq;
+      }
+    }
+  }
+
+  std::vector<__nv_bfloat16> host_x(static_cast<std::size_t>(total_seq) *
+                                    hidden);
+  std::vector<std::uint8_t> token_tags(static_cast<std::size_t>(total_seq), 1U);
+  std::vector<int> h_vis_indices;
+  h_vis_indices.reserve(static_cast<std::size_t>(total_vis));
+  std::array<std::vector<__nv_bfloat16>, 3> h_deepstack;
+  for (int d = 0; d < 3; ++d) {
+    h_deepstack[static_cast<std::size_t>(d)].reserve(
+        static_cast<std::size_t>(total_vis) * hidden);
+  }
+
+  struct VisSpan {
+    int start = 0;
+    int size = 0;
+    int grid_h = 0;
+    int grid_w = 0;
+  };
+  std::vector<VisSpan> vis_spans;
+  vis_spans.reserve(visuals.size());
+
+  // Collect text tokens + positions for batched embed_tokens lookup.
+  std::vector<std::int32_t> text_toks;
+  std::vector<int> text_pos;
+  text_toks.reserve(token_ids.size());
+  text_pos.reserve(token_ids.size());
+
+  int cur_pos = 0;
+  std::size_t vi = 0;
+  for (std::int32_t id : token_ids) {
+    if (id == QWEN3VL_IMAGE_PAD_ID) {
+      const auto &ve = encoded_vis[vi];
+      const int start = cur_pos;
+      const int sz = ve.num_merged;
+      std::memcpy(host_x.data() + static_cast<std::size_t>(start) * hidden,
+                  ve.merged_host.data(),
+                  ve.merged_host.size() * sizeof(__nv_bfloat16));
+      for (int k = 0; k < sz; ++k) {
+        h_vis_indices.push_back(start + k);
+      }
+      for (int d = 0; d < 3; ++d) {
+        const auto &ds = ve.deepstack_host[static_cast<std::size_t>(d)];
+        h_deepstack[static_cast<std::size_t>(d)].insert(
+            h_deepstack[static_cast<std::size_t>(d)].end(), ds.begin(),
+            ds.end());
+      }
+      // Match ComfyUI token_tags_from_embeds_info: whole vision block including
+      // flanking <|vision_start|> and <|vision_end|> gets VIDEO tag (0).
+      const int tag_lo = std::max(0, start - 1);
+      const int tag_hi = std::min(total_seq, start + sz + 1);
+      for (int p = tag_lo; p < tag_hi; ++p) {
+        token_tags[static_cast<std::size_t>(p)] = 0U;
+      }
+      vis_spans.push_back(VisSpan{start, sz, ve.grid_h, ve.grid_w});
+      cur_pos += sz;
+      ++vi;
+    } else {
+      text_toks.push_back(id);
+      text_pos.push_back(cur_pos);
+      ++cur_pos;
+    }
+  }
+
+  if (!text_toks.empty()) {
+    std::vector<__nv_bfloat16> text_embeds(text_toks.size() * hidden);
+    lookup_embed_tokens_rows(st_, cfg_, text_toks, text_embeds.data());
+    for (std::size_t k = 0; k < text_toks.size(); ++k) {
+      std::memcpy(
+          host_x.data() + static_cast<std::size_t>(text_pos[k]) * hidden,
+          text_embeds.data() + k * hidden,
+          static_cast<std::size_t>(hidden) * sizeof(__nv_bfloat16));
+    }
+  }
+
+  // Build qwen2vl_mrope_position_ids [3, total_seq] (exact ComfyUI match).
+  std::vector<int> pos_t(static_cast<std::size_t>(total_seq), 0);
+  std::vector<int> pos_h(static_cast<std::size_t>(total_seq), 0);
+  std::vector<int> pos_w(static_cast<std::size_t>(total_seq), 0);
+  for (int p = 0; p < total_seq; ++p) {
+    pos_t[static_cast<std::size_t>(p)] = p;
+    pos_h[static_cast<std::size_t>(p)] = p;
+    pos_w[static_cast<std::size_t>(p)] = p;
+  }
+  int mrope_offset = 0;
+  for (const auto &sp : vis_spans) {
+    const int start = sp.start;
+    const int end = sp.start + sp.size;
+    const int mh = sp.grid_h / 2;
+    const int mw = sp.grid_w / 2;
+    const int len_max = std::max(mh, mw);
+    const int start_next = len_max + start;
+    for (int p = end; p < total_seq; ++p) {
+      const int v = start_next + (p - end) + mrope_offset;
+      pos_t[static_cast<std::size_t>(p)] = v;
+      pos_h[static_cast<std::size_t>(p)] = v;
+      pos_w[static_cast<std::size_t>(p)] = v;
+    }
+    for (int r = 0; r < mh; ++r) {
+      for (int c = 0; c < mw; ++c) {
+        const int p = start + r * mw + c;
+        pos_t[static_cast<std::size_t>(p)] = start + mrope_offset;
+        pos_h[static_cast<std::size_t>(p)] = start + mrope_offset + r;
+        pos_w[static_cast<std::size_t>(p)] = start + mrope_offset + c;
+      }
+    }
+    mrope_offset += len_max - sp.size;
+  }
+
+  // Interleaved M-RoPE [total_seq, 64] with rope_dims = [24, 20, 20].
+  const int half_d = cfg_.head_dim / 2; // 64
+  std::vector<double> inv_freq(static_cast<std::size_t>(half_d));
+  for (int k = 0; k < half_d; ++k) {
+    inv_freq[static_cast<std::size_t>(k)] =
+        1.0 / std::pow(static_cast<double>(cfg_.rope_theta),
+                       static_cast<double>(2 * k) /
+                           static_cast<double>(cfg_.head_dim));
+  }
+  std::vector<float> h_rope_cos(static_cast<std::size_t>(total_seq) * half_d);
+  std::vector<float> h_rope_sin(static_cast<std::size_t>(total_seq) * half_d);
+  for (int p = 0; p < total_seq; ++p) {
+    const double pt = static_cast<double>(pos_t[static_cast<std::size_t>(p)]);
+    const double ph = static_cast<double>(pos_h[static_cast<std::size_t>(p)]);
+    const double pw = static_cast<double>(pos_w[static_cast<std::size_t>(p)]);
+    float *rc = h_rope_cos.data() + static_cast<std::size_t>(p) * half_d;
+    float *rs = h_rope_sin.data() + static_cast<std::size_t>(p) * half_d;
+    for (int k = 0; k < half_d; ++k) {
+      double coord = pt;
+      if (k < 60 && (k % 3) == 1) {
+        coord = ph;
+      } else if (k < 60 && (k % 3) == 2) {
+        coord = pw;
+      }
+      const double ang = coord * inv_freq[static_cast<std::size_t>(k)];
+      rc[k] = static_cast<float>(std::cos(ang));
+      rs[k] = static_cast<float>(std::sin(ang));
+    }
+  }
+
+  // Upload x, M-RoPE, visual indices, and DeepStack features to GPU.
+  gpu::DeviceBuffer<__nv_bfloat16> d_x(dev_, host_x.size());
+  gpu::DeviceBuffer<float> d_cos(dev_, h_rope_cos.size());
+  gpu::DeviceBuffer<float> d_sin(dev_, h_rope_sin.size());
+  gpu::DeviceBuffer<int> d_vis_idx(dev_, h_vis_indices.size());
+  std::array<gpu::DeviceBuffer<__nv_bfloat16>, 3> d_ds;
+  std::array<const __nv_bfloat16 *, 3> ds_ptrs{nullptr, nullptr, nullptr};
+
+  gpu::check_cuda(cudaMemcpyAsync(d_x.data(), host_x.data(),
+                                  host_x.size() * sizeof(__nv_bfloat16),
+                                  cudaMemcpyHostToDevice, stream),
+                  "Upload Qwen3-VL multimodal embeds");
+  gpu::check_cuda(cudaMemcpyAsync(d_cos.data(), h_rope_cos.data(),
+                                  h_rope_cos.size() * sizeof(float),
+                                  cudaMemcpyHostToDevice, stream),
+                  "Upload Qwen3-VL M-RoPE cos");
+  gpu::check_cuda(cudaMemcpyAsync(d_sin.data(), h_rope_sin.data(),
+                                  h_rope_sin.size() * sizeof(float),
+                                  cudaMemcpyHostToDevice, stream),
+                  "Upload Qwen3-VL M-RoPE sin");
+  gpu::check_cuda(cudaMemcpyAsync(d_vis_idx.data(), h_vis_indices.data(),
+                                  h_vis_indices.size() * sizeof(int),
+                                  cudaMemcpyHostToDevice, stream),
+                  "Upload Qwen3-VL visual indices");
+  for (int d = 0; d < 3; ++d) {
+    const auto &hbuf = h_deepstack[static_cast<std::size_t>(d)];
+    d_ds[static_cast<std::size_t>(d)] =
+        gpu::DeviceBuffer<__nv_bfloat16>(dev_, hbuf.size());
+    gpu::check_cuda(
+        cudaMemcpyAsync(d_ds[static_cast<std::size_t>(d)].data(), hbuf.data(),
+                        hbuf.size() * sizeof(__nv_bfloat16),
+                        cudaMemcpyHostToDevice, stream),
+        "Upload Qwen3-VL DeepStack layer");
+    ds_ptrs[static_cast<std::size_t>(d)] =
+        d_ds[static_cast<std::size_t>(d)].data();
+  }
+
+  Qwen3VLMultimodalOutput out;
+  out.hidden = encode_nvfp4_streaming_embeds(
+      stream, std::move(d_x), total_seq, 0, -1, d_cos.data(), d_sin.data(),
+      d_vis_idx.data(), total_vis, ds_ptrs);
+  out.token_tags = std::move(token_tags);
+  out.seq_len = total_seq;
+  return out;
 }
 
 gpu::DeviceBuffer<__nv_bfloat16>

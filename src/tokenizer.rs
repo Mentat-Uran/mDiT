@@ -505,6 +505,33 @@ impl MiniMaxH3Tokenizer {
         }
         ids
     }
+
+    /// MiniMax H3 FL2VA conditioning (T2V / I2V / FLF2V):
+    ///   `"<Picture 1>: " <|vision_start|> <|image_pad|> <|vision_end|> ... <prompt>`
+    /// Matches ComfyUI `MiniMaxH3Tokenizer.tokenize_with_weights(prompt, images=...)`.
+    pub fn encode_fl2va(&self, prompt: &str, num_images: usize) -> Vec<i32> {
+        if num_images == 0 {
+            return self.encode_t2va(prompt);
+        }
+        const VISION_START_ID: i32 = 151652;
+        const IMAGE_PAD_ID: i32 = 151655;
+        const VISION_END_ID: i32 = 151653;
+        let mut ids = Vec::with_capacity(prompt.len() + num_images * 12);
+        for i in 1..=num_images {
+            let label = format!("<Picture {i}>: ");
+            ids.extend(self.inner.encode(&label));
+            ids.push(VISION_START_ID);
+            ids.push(IMAGE_PAD_ID);
+            ids.push(VISION_END_ID);
+        }
+        if !prompt.is_empty() {
+            ids.extend(self.inner.encode(prompt));
+        }
+        if ids.is_empty() {
+            ids.push(QWEN_PAD_ID);
+        }
+        ids
+    }
 }
 
 pub struct Qwen35Tokenizer {

@@ -77,24 +77,26 @@ void unpack_w4a8_asym_to_i8(cudaStream_t stream, const std::int8_t *qdata,
                             const float *codebook16, std::int8_t *out_i8, int n,
                             int k);
 
-// Fused 3-segment weighted RMSNorm + AdaLN + ConvRot256 + row-wise INT8 quant
+// Fused multi-segment weighted RMSNorm + AdaLN + ConvRot256 + row-wise INT8 quant
 // (MiniMax H3 DiT, `cols == 5376`). Segment index per global row `g = row_offset + r`:
-//   seg = (g < seg1) ? 0 : ((g < seg2) ? 1 : 2)
-//   shift = mod_3seg + seg * (6 * cols) + sub_offset; scale = shift + cols.
+//   if `row_mod_ids != nullptr`, `seg = row_mod_ids[g]` (0..4);
+//   else `seg = (g < seg1) ? 0 : ((g < seg2) ? 1 : 2)`.
 void fused_rmsnorm_adaln_3seg_convrot256_quant(
     cudaStream_t stream, const __nv_bfloat16 *x_bf16,
-    const __nv_bfloat16 *norm_w, const __nv_bfloat16 *mod_3seg,
+    const __nv_bfloat16 *norm_w, const __nv_bfloat16 *mod_5seg,
     std::int8_t *out_i8, float *out_row_scales, int rows, int cols, float eps,
-    int seg1, int seg2, int sub_offset, int row_offset, int padded_rows);
+    int seg1, int seg2, int sub_offset, int row_offset, int padded_rows,
+    const std::uint8_t *row_mod_ids = nullptr);
 
-// W8A8-INT8 Tensor Core GEMM with fused 3-segment gated residual add
+// W8A8-INT8 Tensor Core GEMM with fused multi-segment gated residual add
 // (MiniMax H3 DiT out_proj / fc2, `residual_io` updated in-place):
-//   residual_io[r, c] += gemm_val * mod_3seg[seg * 6 * n + gate_offset + c]
+//   residual_io[r, c] += gemm_val * mod_5seg[seg * 6 * n + gate_offset + c]
 void int8_gemm_3seg_gated_residual(
     cudaStream_t stream, const std::int8_t *a_i8, const float *a_scales,
     const std::int8_t *w_i8, const float *w_scales, __nv_bfloat16 *residual_io,
-    const __nv_bfloat16 *mod_3seg, int seg1, int seg2, int gate_offset,
-    int row_offset, int m, int n, int k);
+    const __nv_bfloat16 *mod_5seg, int seg1, int seg2, int gate_offset,
+    int row_offset, int m, int n, int k,
+    const std::uint8_t *row_mod_ids = nullptr);
 
 // W8A8-INT8 Tensor Core GEMM (m16n8k32.s8.s8.s32, SM80+):
 //   out_bf16[m, n] = (A_i8[m,:] . W_i8[n,:]) * (a_scales[m] * w_scales[n])

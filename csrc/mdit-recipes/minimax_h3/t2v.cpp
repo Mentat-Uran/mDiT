@@ -189,7 +189,28 @@ T2VResult T2VRecipe::generate(const T2VRequest &req,
   const int final_lat_h = final_h / 16;
   const int final_lat_w = final_w / 16;
   const int audio_t = audio_latent_t_for_frames(aligned_frames);
-  const int txt_len = static_cast<int>(req.token_ids.size());
+
+  const bool has_first_frame = !req.first_frame_rgb8.empty();
+  const bool has_last_frame = !req.last_frame_rgb8.empty();
+  const bool has_keyframes = has_first_frame || has_last_frame;
+  const std::size_t expected_base_rgb =
+      static_cast<std::size_t>(req.height) * req.width * 3U;
+  if (has_first_frame && req.first_frame_rgb8.size() != expected_base_rgb) {
+    throw std::invalid_argument("first_frame_rgb8 size mismatch");
+  }
+  if (has_last_frame && req.last_frame_rgb8.size() != expected_base_rgb) {
+    throw std::invalid_argument("last_frame_rgb8 size mismatch");
+  }
+  const std::size_t expected_p2_rgb =
+      static_cast<std::size_t>(final_h) * final_w * 3U;
+  if (do_pass2 && has_first_frame && !req.first_frame_p2_rgb8.empty() &&
+      req.first_frame_p2_rgb8.size() != expected_p2_rgb) {
+    throw std::invalid_argument("first_frame_p2_rgb8 size mismatch");
+  }
+  if (do_pass2 && has_last_frame && !req.last_frame_p2_rgb8.empty() &&
+      req.last_frame_p2_rgb8.size() != expected_p2_rgb) {
+    throw std::invalid_argument("last_frame_p2_rgb8 size mismatch");
+  }
 
   const std::size_t video_elems =
       static_cast<std::size_t>(24) * lat_t * lat_h * lat_w;
@@ -214,30 +235,114 @@ T2VResult T2VRecipe::generate(const T2VRequest &req,
   result.audio_channels = 2;
 
   // ---------------------------------------------------------------------------
-  // Stage 1: Qwen3-VL-32B NVFP4-AWQ streaming text encoder (~1.2 GB peak VRAM)
+  // Stage 1: Qwen3-VL-32B NVFP4-AWQ streaming encoder (text-only or multimodal)
   // ---------------------------------------------------------------------------
   const models::PromptCacheKey prompt_key{req.token_ids, 0, 0};
   emit_progress(on_progress, "text_encode", 0, req.steps, 0.0, t_total0, 0.02,
                 0, batch_size);
   gpu::DeviceBuffer<__nv_bfloat16> qwen_hidden;
+  std::vector<__nv_bfloat16> qwen_hidden_p2_host;
+  std::vector<std::uint8_t> token_tags;
+  int eff_txt_len = static_cast<int>(req.token_ids.size());
   {
-    if (!prompt_cache_.try_fetch(prompt_key, dev_, stream_.get(), qwen_hidden)) {
-      check_cancel(stream_, is_cancelled, "before text encoder load");
+    if (!has_keyframes) {
+      if (!prompt_cache_.try_fetch(prompt_key, dev_, stream_.get(),
+                                   qwen_hidden)) {
+        check_cancel(stream_, is_cancelled, "before text encoder load");
+        const auto t_load0 = Clock::now();
+        models::Qwen3VLEncoder qwen(
+            dev_, stream_.get(), cfg_.qwen3vl_path,
+            models::Qwen3VLConfig::qwen3vl_32b_minimax_h3());
+        result.timings.load_text_ms = elapsed_ms(t_load0, Clock::now());
+
+        check_cancel(stream_, is_cancelled, "before text encode");
+        const auto t_enc0 = Clock::now();
+        qwen_hidden = qwen.encode(stream_.get(), req.token_ids, 0);
+        stream_.synchronize();
+        result.timings.encode_text_ms = elapsed_ms(t_enc0, Clock::now());
+        prompt_cache_.store(prompt_key, stream_.get(), qwen_hidden);
+      }
+    } else {
+      check_cancel(stream_, is_cancelled, "before multimodal encoder load");
       const auto t_load0 = Clock::now();
       models::Qwen3VLEncoder qwen(
           dev_, stream_.get(), cfg_.qwen3vl_path,
           models::Qwen3VLConfig::qwen3vl_32b_minimax_h3());
       result.timings.load_text_ms = elapsed_ms(t_load0, Clock::now());
 
-      check_cancel(stream_, is_cancelled, "before text encode");
+      std::vector<models::Qwen3VLVisualItem> visuals;
+      if (has_first_frame) {
+        visuals.push_back(
+            models::Qwen3VLVisualItem{req.first_frame_rgb8, 1, req.width, req.height});
+      }
+      if (has_last_frame) {
+        visuals.push_back(
+            models::Qwen3VLVisualItem{req.last_frame_rgb8, 1, req.width, req.height});
+      }
+
+      check_cancel(stream_, is_cancelled, "before multimodal encode");
       const auto t_enc0 = Clock::now();
-      qwen_hidden = qwen.encode(stream_.get(), req.token_ids, 0);
+      models::Qwen3VLMultimodalOutput mm =
+          qwen.encode_multimodal(stream_.get(), req.token_ids, visuals);
       stream_.synchronize();
       result.timings.encode_text_ms = elapsed_ms(t_enc0, Clock::now());
-      prompt_cache_.store(prompt_key, stream_.get(), qwen_hidden);
+
+      qwen_hidden = std::move(mm.hidden);
+      token_tags = std::move(mm.token_tags);
+      eff_txt_len = mm.seq_len;
+
+      if (do_pass2) {
+        qwen_hidden_p2_host.resize(qwen_hidden.size());
+        gpu::check_cuda(
+            cudaMemcpyAsync(qwen_hidden_p2_host.data(), qwen_hidden.data(),
+                            qwen_hidden.bytes(), cudaMemcpyDeviceToHost,
+                            stream_.get()),
+            "Backup multimodal Qwen3-VL hidden states for Pass-2 refine");
+        stream_.synchronize();
+      }
     }
   }
   check_cancel(stream_, is_cancelled, "after text encode");
+
+  // ---------------------------------------------------------------------------
+  // Stage 1.5 (Optional FL2VA): Encode start/end keyframe images via 3D Causal
+  //            CNN Video VAE Encoder (~140 MB VRAM, freed before DiT)
+  // ---------------------------------------------------------------------------
+  std::vector<models::MiniMaxH3KeyframeInput> p1_keyframes;
+  std::vector<models::MiniMaxH3KeyframeInput> p2_keyframes;
+  if (has_keyframes) {
+    NvtxScope s15_nvtx("Stage1_5::MiniMaxH3VideoVAEEncoder");
+    check_cancel(stream_, is_cancelled, "before keyframe vae encode");
+    const auto t_kf0 = Clock::now();
+    models::MiniMaxH3VideoVAEEncoder vae_enc(dev_, stream_.get(),
+                                             cfg_.video_vae_path);
+    auto encode_kf = [&](const std::vector<std::uint8_t> &rgb, int w, int h,
+                         int frame_idx) -> models::MiniMaxH3KeyframeInput {
+      models::MiniMaxH3KeyframeInput kf;
+      kf.resolved_frame_index = frame_idx;
+      kf.video_latent = vae_enc.encode_rgb8(blas_.get(), stream_.get(),
+                                            rgb.data(), 1, h, w, kf.latent_t);
+      return kf;
+    };
+    if (has_first_frame) {
+      p1_keyframes.push_back(
+          encode_kf(req.first_frame_rgb8, req.width, req.height, 0));
+      if (do_pass2 && !req.first_frame_p2_rgb8.empty()) {
+        p2_keyframes.push_back(
+            encode_kf(req.first_frame_p2_rgb8, final_w, final_h, 0));
+      }
+    }
+    if (has_last_frame) {
+      p1_keyframes.push_back(encode_kf(req.last_frame_rgb8, req.width,
+                                       req.height, aligned_frames - 1));
+      if (do_pass2 && !req.last_frame_p2_rgb8.empty()) {
+        p2_keyframes.push_back(encode_kf(req.last_frame_p2_rgb8, final_w,
+                                         final_h, aligned_frames - 1));
+      }
+    }
+    result.timings.encode_keyframe_ms = elapsed_ms(t_kf0, Clock::now());
+  }
+  check_cancel(stream_, is_cancelled, "after keyframe vae encode");
 
   // ---------------------------------------------------------------------------
   // Stage 2: Pass-1 MiniMax H3 50-layer INT8 ConvRot DiT joint video+audio denoise
@@ -267,11 +372,12 @@ T2VResult T2VRecipe::generate(const T2VRequest &req,
                   0.06, 0, batch_size);
     const auto t_cond0 = Clock::now();
     models::MiniMaxH3Conditioning cond = dit_ptr->prepare_conditioning(
-        blas_.get(), stream_.get(), qwen_hidden.data(), txt_len, lat_t, lat_h,
-        lat_w, audio_t);
+        blas_.get(), stream_.get(), qwen_hidden.data(), eff_txt_len, lat_t,
+        lat_h, lat_w, audio_t, token_tags, p1_keyframes, {}, active_seeds[0]);
     qwen_hidden.reset();
     models::MiniMaxH3DiTWorkspace ws = dit_ptr->allocate_workspace(
-        blas_.get(), stream_.get(), txt_len, lat_t, lat_h, lat_w, audio_t);
+        blas_.get(), stream_.get(), eff_txt_len, lat_t, lat_h, lat_w, audio_t,
+        cond.cond_tokens);
     stream_.synchronize();
     result.timings.prepare_cond_ms = elapsed_ms(t_cond0, Clock::now());
     result.timings.dit_resident_blocks = dit_ptr->resident_blocks();
@@ -416,17 +522,30 @@ T2VResult T2VRecipe::generate(const T2VRequest &req,
     }
 
     gpu::DeviceBuffer<__nv_bfloat16> qwen_p2;
-    if (!prompt_cache_.try_fetch(prompt_key, dev_, stream_.get(), qwen_p2)) {
-      throw std::runtime_error(
-          "MiniMax H3 Pass-2 refine missing cached prompt hidden states");
+    if (!has_keyframes) {
+      if (!prompt_cache_.try_fetch(prompt_key, dev_, stream_.get(), qwen_p2)) {
+        throw std::runtime_error(
+            "MiniMax H3 Pass-2 refine missing cached prompt hidden states");
+      }
+    } else {
+      qwen_p2 =
+          gpu::DeviceBuffer<__nv_bfloat16>(dev_, qwen_hidden_p2_host.size());
+      gpu::check_cuda(
+          cudaMemcpyAsync(qwen_p2.data(), qwen_hidden_p2_host.data(),
+                          qwen_hidden_p2_host.size() * sizeof(__nv_bfloat16),
+                          cudaMemcpyHostToDevice, stream_.get()),
+          "Re-upload multimodal Qwen3-VL hidden states for Pass-2 refine");
+      qwen_hidden_p2_host.clear();
+      qwen_hidden_p2_host.shrink_to_fit();
     }
     models::MiniMaxH3Conditioning cond = dit_ptr->prepare_conditioning(
-        blas_.get(), stream_.get(), qwen_p2.data(), txt_len, lat_t, final_lat_h,
-        final_lat_w, audio_t);
+        blas_.get(), stream_.get(), qwen_p2.data(), eff_txt_len, lat_t,
+        final_lat_h, final_lat_w, audio_t, token_tags, p2_keyframes, {},
+        active_seeds[0]);
     qwen_p2.reset();
     models::MiniMaxH3DiTWorkspace ws = dit_ptr->allocate_workspace(
-        blas_.get(), stream_.get(), txt_len, lat_t, final_lat_h, final_lat_w,
-        audio_t);
+        blas_.get(), stream_.get(), eff_txt_len, lat_t, final_lat_h,
+        final_lat_w, audio_t, cond.cond_tokens);
     stream_.synchronize();
     result.timings.dit_resident_blocks = dit_ptr->resident_blocks();
 

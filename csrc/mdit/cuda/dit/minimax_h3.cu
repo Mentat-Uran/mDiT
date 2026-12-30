@@ -23,23 +23,26 @@ __global__ void add_bias_f32_kernel(float *__restrict__ out,
   }
 }
 
-__global__ void adaln_proj_3seg_kernel(const __half *__restrict__ w_f16,
+__global__ void adaln_proj_5seg_kernel(const __half *__restrict__ w_f16,
                                        const __half *__restrict__ b_f16,
-                                       const float *__restrict__ t_v_8,
-                                       const float *__restrict__ t_a_8,
+                                       const float *__restrict__ t_4x8,
                                        __nv_bfloat16 *__restrict__ out_bf16,
                                        int hidden) {
-  // 3 active segments: seg 0 = text (mod 1, t_v), seg 1 = audio (mod 2, t_a),
-  // seg 2 = video (mod 0, t_v). Each segment has 6 * hidden entries.
+  // 5 active segments:
+  //   seg 0 = text (mod 1, t_v), seg 1 = audio (mod 2, t_a),
+  //   seg 2 = video/vision (mod 0, t_v), seg 3 = cond/ref video (mod 0, t_cv),
+  //   seg 4 = cond/ref audio (mod 2, t_ca).
   const int stride = 6 * hidden;
   const int idx = static_cast<int>(blockIdx.x) * THREADS + threadIdx.x;
-  if (idx >= 3 * stride) {
+  if (idx >= 5 * stride) {
     return;
   }
   const int seg = idx / stride;
   const int off = idx - seg * stride;
-  const int mod_tag = (seg == 0) ? 1 : (seg == 1 ? 2 : 0);
-  const float *t_vec = (seg == 1) ? t_a_8 : t_v_8;
+  constexpr int MOD_TAG[5] = {1, 2, 0, 0, 2};
+  constexpr int T_SLOT[5] = {0, 1, 0, 2, 3};
+  const int mod_tag = MOD_TAG[seg];
+  const float *t_vec = t_4x8 + T_SLOT[seg] * 8;
   const int w_row = mod_tag * stride + off;
   const __half *w_ptr = w_f16 + static_cast<std::size_t>(w_row) * 8U;
 
@@ -77,17 +80,20 @@ __global__ void final_adaln_proj_kernel(const __half *__restrict__ w_f16,
 __global__ void rmsnorm_adaln_3seg_kernel(
     const __nv_bfloat16 *__restrict__ x,
     const __nv_bfloat16 *__restrict__ norm_w,
-    const __nv_bfloat16 *__restrict__ mod_3seg,
+    const __nv_bfloat16 *__restrict__ mod_5seg,
     __nv_bfloat16 *__restrict__ out, int rows, int hidden, float eps, int seg1,
-    int seg2, int sub_offset, int row_offset) {
+    int seg2, int sub_offset, int row_offset,
+    const std::uint8_t *__restrict__ row_mod_ids) {
   const int r = static_cast<int>(blockIdx.x);
   if (r >= rows) {
     return;
   }
   const int g = row_offset + r;
-  const int seg = (g < seg1) ? 0 : (g < seg2 ? 1 : 2);
+  const int seg = (row_mod_ids != nullptr)
+                      ? static_cast<int>(row_mod_ids[g])
+                      : ((g < seg1) ? 0 : (g < seg2 ? 1 : 2));
   const int mod_stride = 6 * hidden;
-  const __nv_bfloat16 *shift = mod_3seg + seg * mod_stride + sub_offset;
+  const __nv_bfloat16 *shift = mod_5seg + seg * mod_stride + sub_offset;
   const __nv_bfloat16 *scale = shift + hidden;
 
   const __nv_bfloat16 *x_row = x + static_cast<std::size_t>(r) * hidden;
@@ -119,8 +125,9 @@ __global__ void rmsnorm_adaln_3seg_kernel(
 
 __global__ void gated_residual_3seg_kernel(
     __nv_bfloat16 *__restrict__ x, const __nv_bfloat16 *__restrict__ res,
-    const __nv_bfloat16 *__restrict__ mod_3seg, int rows, int hidden, int seg1,
-    int seg2, int gate_offset, int row_offset) {
+    const __nv_bfloat16 *__restrict__ mod_5seg, int rows, int hidden, int seg1,
+    int seg2, int gate_offset, int row_offset,
+    const std::uint8_t *__restrict__ row_mod_ids) {
   const std::size_t total =
       static_cast<std::size_t>(rows) * static_cast<std::size_t>(hidden);
   const std::size_t idx =
@@ -131,8 +138,10 @@ __global__ void gated_residual_3seg_kernel(
   const int r = static_cast<int>(idx / static_cast<std::size_t>(hidden));
   const int c = static_cast<int>(idx % static_cast<std::size_t>(hidden));
   const int g = row_offset + r;
-  const int seg = (g < seg1) ? 0 : (g < seg2 ? 1 : 2);
-  const __nv_bfloat16 *gate = mod_3seg + seg * (6 * hidden) + gate_offset;
+  const int seg = (row_mod_ids != nullptr)
+                      ? static_cast<int>(row_mod_ids[g])
+                      : ((g < seg1) ? 0 : (g < seg2 ? 1 : 2));
+  const __nv_bfloat16 *gate = mod_5seg + seg * (6 * hidden) + gate_offset;
   const float xv = __bfloat162float(x[idx]);
   const float rv = __bfloat162float(res[idx]);
   const float gv = __bfloat162float(gate[c]);
@@ -459,15 +468,14 @@ void minimax_h3_f32_linear(cublasHandle_t blas, cudaStream_t stream,
   }
 }
 
-void minimax_h3_adaln_proj_3seg(cudaStream_t stream, const __half *w_f16,
-                                const __half *b_f16, const float *t_v_8,
-                                const float *t_a_8, __nv_bfloat16 *out_bf16,
-                                int hidden) {
-  const int total = 3 * 6 * hidden;
+void minimax_h3_adaln_proj_5seg(cudaStream_t stream, const __half *w_f16,
+                                const __half *b_f16, const float *t_4x8,
+                                __nv_bfloat16 *out_bf16, int hidden) {
+  const int total = 5 * 6 * hidden;
   const int grid = (total + THREADS - 1) / THREADS;
-  adaln_proj_3seg_kernel<<<grid, THREADS, 0, stream>>>(
-      w_f16, b_f16, t_v_8, t_a_8, out_bf16, hidden);
-  check_cuda(cudaGetLastError(), "Launch adaln_proj_3seg_kernel");
+  adaln_proj_5seg_kernel<<<grid, THREADS, 0, stream>>>(w_f16, b_f16, t_4x8,
+                                                       out_bf16, hidden);
+  check_cuda(cudaGetLastError(), "Launch adaln_proj_5seg_kernel");
 }
 
 void minimax_h3_final_adaln_proj(cudaStream_t stream, const __half *w_f16,
@@ -483,22 +491,24 @@ void minimax_h3_final_adaln_proj(cudaStream_t stream, const __half *w_f16,
 
 void minimax_h3_3seg_rmsnorm_adaln(
     cudaStream_t stream, const __nv_bfloat16 *x_bf16,
-    const __nv_bfloat16 *norm_w, const __nv_bfloat16 *mod_3seg,
+    const __nv_bfloat16 *norm_w, const __nv_bfloat16 *mod_5seg,
     __nv_bfloat16 *out_bf16, int rows, int hidden, float eps, int seg1,
-    int seg2, int sub_offset, int row_offset) {
+    int seg2, int sub_offset, int row_offset,
+    const std::uint8_t *row_mod_ids) {
   if (rows <= 0) {
     return;
   }
   rmsnorm_adaln_3seg_kernel<<<rows, THREADS, 0, stream>>>(
-      x_bf16, norm_w, mod_3seg, out_bf16, rows, hidden, eps, seg1, seg2,
-      sub_offset, row_offset);
+      x_bf16, norm_w, mod_5seg, out_bf16, rows, hidden, eps, seg1, seg2,
+      sub_offset, row_offset, row_mod_ids);
   check_cuda(cudaGetLastError(), "Launch rmsnorm_adaln_3seg_kernel");
 }
 
 void minimax_h3_3seg_gated_residual_add(
     cudaStream_t stream, __nv_bfloat16 *x_bf16,
-    const __nv_bfloat16 *residual_bf16, const __nv_bfloat16 *mod_3seg,
-    int rows, int hidden, int seg1, int seg2, int gate_offset, int row_offset) {
+    const __nv_bfloat16 *residual_bf16, const __nv_bfloat16 *mod_5seg,
+    int rows, int hidden, int seg1, int seg2, int gate_offset, int row_offset,
+    const std::uint8_t *row_mod_ids) {
   if (rows <= 0) {
     return;
   }
@@ -506,8 +516,8 @@ void minimax_h3_3seg_gated_residual_add(
       static_cast<std::size_t>(rows) * static_cast<std::size_t>(hidden);
   const int grid = static_cast<int>((total + THREADS - 1) / THREADS);
   gated_residual_3seg_kernel<<<grid, THREADS, 0, stream>>>(
-      x_bf16, residual_bf16, mod_3seg, rows, hidden, seg1, seg2, gate_offset,
-      row_offset);
+      x_bf16, residual_bf16, mod_5seg, rows, hidden, seg1, seg2, gate_offset,
+      row_offset, row_mod_ids);
   check_cuda(cudaGetLastError(), "Launch gated_residual_3seg_kernel");
 }
 

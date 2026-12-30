@@ -45,20 +45,45 @@ struct MiniMaxH3DiTConfig {
   int mlp_chunk_tokens = 8192;
 };
 
-// Precomputed per-prompt T2VA conditioning (refined text embeddings + 3D MM-RoPE tables).
+struct MiniMaxH3KeyframeInput {
+  int resolved_frame_index = 0; // 0 for first_frame, aligned_frames-1 for last_frame
+  int latent_t = 0;             // 1 for single image, >= 2 for guide clip
+  std::vector<float> video_latent; // [24, latent_t, lat_h, lat_w] normalized FP32
+  int audio_t = 0;
+  std::vector<float> audio_latent; // [32, 2, audio_t] normalized FP32
+};
+
+struct MiniMaxH3RefBlockInput {
+  enum class Kind : std::uint8_t { IMAGE, AUDIO, VIDEO, VIDEO_AUDIO };
+  Kind kind = Kind::IMAGE;
+  int latent_t = 1;
+  int latent_h = 0;
+  int latent_w = 0;
+  std::vector<float> video_latent; // [24, latent_t, latent_h, latent_w]
+  int ref_audio_t = 0;
+  std::vector<float> audio_latent; // [32, 2, ref_audio_t]
+};
+
+// Precomputed per-prompt conditioning (refined text embeddings, pre-embedded
+// keyframe/reference condition rows, per-token AdaLN slot IDs, and 3D MM-RoPE).
 struct MiniMaxH3Conditioning {
   int txt_len = 0;
+  int cond_tokens = 0; // keyframe + reference condition rows
   int latent_t = 0;
   int lat_h = 0;
   int lat_w = 0;
   int audio_t = 0;
   int audio_tokens = 0; // 2 * audio_t
   int video_tokens = 0; // latent_t * (lat_h / 2) * (lat_w / 2)
-  int total_tokens = 0; // txt_len + audio_tokens + video_tokens
+  int audio_offset = 0; // txt_len + cond_tokens
+  int video_offset = 0; // audio_offset + audio_tokens
+  int total_tokens = 0; // video_offset + video_tokens
 
-  gpu::DeviceBuffer<__nv_bfloat16> txt_cond; // [txt_len, 5376] refined BF16
-  gpu::DeviceBuffer<float> rope_cos;         // [total_tokens, 64] FP32 (cols 48..63 = 1)
-  gpu::DeviceBuffer<float> rope_sin;         // [total_tokens, 64] FP32 (cols 48..63 = 0)
+  gpu::DeviceBuffer<__nv_bfloat16> txt_cond;    // [txt_len, 5376] refined BF16
+  gpu::DeviceBuffer<__nv_bfloat16> cond_embeds; // [cond_tokens, 5376] BF16
+  gpu::DeviceBuffer<std::uint8_t> row_mod_ids;  // [total_tokens] (empty for pure T2V)
+  gpu::DeviceBuffer<float> rope_cos;            // [total_tokens, 64] FP32
+  gpu::DeviceBuffer<float> rope_sin;            // [total_tokens, 64] FP32
 };
 
 // Reusable workspace for MiniMax H3 DiT denoising loop.
@@ -92,9 +117,8 @@ struct MiniMaxH3DiTWorkspace {
   int lora_fc2_subchunk = 0;
 
   // Per-step AdaLN buffers & FP32 I/O patch buffers
-  gpu::DeviceBuffer<float> d_t_v8;           // [8]
-  gpu::DeviceBuffer<float> d_t_a8;           // [8]
-  gpu::DeviceBuffer<__nv_bfloat16> mod_3seg; // [3 * 6 * 5376]
+  gpu::DeviceBuffer<float> d_t_4x8;          // [4 * 8]: t_v, t_a, t_cond_v, t_cond_a
+  gpu::DeviceBuffer<__nv_bfloat16> mod_5seg; // [5 * 6 * 5376]
   gpu::DeviceBuffer<float> final_shift;      // [5376]
   gpu::DeviceBuffer<float> final_scale;      // [5376]
   gpu::DeviceBuffer<float> patch_in_f32;     // max(video_tokens*96, audio_tokens*32)
@@ -121,18 +145,24 @@ public:
 
   // Preprocess raw Qwen3-VL-32B [txt_len, 5120] hidden states through
   // condition_proj + 2-layer BF16 token_refiner (temporarily loaded & freed so
-  // ~1.1 GB VRAM is reclaimed before denoising!) and build 3D MM-RoPE tables.
+  // ~1.1 GB VRAM is reclaimed before denoising!), embed optional keyframes/refs
+  // with condition noise augmentation, and build 3D MM-RoPE tables.
   MiniMaxH3Conditioning
   prepare_conditioning(cublasHandle_t blas, cudaStream_t stream,
                        const __nv_bfloat16 *qwen_hidden_bf16, int txt_len,
-                       int latent_t, int lat_h, int lat_w, int audio_t);
+                       int latent_t, int lat_h, int lat_w, int audio_t,
+                       std::span<const std::uint8_t> text_token_tags = {},
+                       const std::vector<MiniMaxH3KeyframeInput> &keyframes = {},
+                       const std::vector<MiniMaxH3RefBlockInput> &refs = {},
+                       std::uint64_t cond_seed = 0ULL);
 
   // Allocate denoising workspace and configure hybrid partial residency
   // (keeps as many of the 50 DiT blocks resident on GPU as fit in VRAM).
   MiniMaxH3DiTWorkspace allocate_workspace(cublasHandle_t blas,
                                            cudaStream_t stream, int txt_len,
                                            int latent_t, int lat_h, int lat_w,
-                                           int audio_t);
+                                           int audio_t,
+                                           int extra_cond_tokens = 0);
 
   // Single DiT denoising forward pass.
   // `video_latent`: [24, latent_t, lat_h, lat_w] FP32

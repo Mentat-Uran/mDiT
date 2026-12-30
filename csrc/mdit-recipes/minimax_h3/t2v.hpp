@@ -47,6 +47,12 @@ struct T2VRequest {
   float upscale_refine_ratio = 0.5F;     // Fraction of tail sigmas denoised in Pass 2
   std::uint64_t seed = 42ULL;
   std::vector<std::uint64_t> seeds;
+  // Optional FL2VA start/end keyframes (packed RGB8 at base [height, width, 3],
+  // and optionally at Pass-2 upscaled [final_h, final_w, 3] when upscaling).
+  std::vector<std::uint8_t> first_frame_rgb8;
+  std::vector<std::uint8_t> first_frame_p2_rgb8;
+  std::vector<std::uint8_t> last_frame_rgb8;
+  std::vector<std::uint8_t> last_frame_p2_rgb8;
 };
 
 struct ProgressEvent {
@@ -70,6 +76,7 @@ using VideoCallback = std::function<void(
 struct T2VTimings {
   double load_text_ms = 0.0;
   double encode_text_ms = 0.0;
+  double encode_keyframe_ms = 0.0;
   double load_dit_ms = 0.0;
   double prepare_cond_ms = 0.0;
   double denoise_ms = 0.0;

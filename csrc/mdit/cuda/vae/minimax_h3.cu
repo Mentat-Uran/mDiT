@@ -1035,4 +1035,252 @@ void minimax_h3_f32_clamp_inplace(cudaStream_t stream, float *dst, float lo,
   check_cuda(cudaGetLastError(), "Launch f32_clamp_inplace_kernel");
 }
 
+// ============================================================================
+// MiniMax H3 Video VAE Encoder kernels (TemporalIsolatedGroupNorm + CausalConv3d)
+// ============================================================================
+namespace {
+
+__global__ void enc_groupnorm_silu_f16_kernel(
+    const __half *__restrict__ x, const __half *__restrict__ weight,
+    const __half *__restrict__ bias, __half *__restrict__ out, int c, int t,
+    int hw, int num_groups, float eps, bool apply_silu) {
+  using BlockReduce = cub::BlockReduce<float, THREADS>;
+  __shared__ typename BlockReduce::TempStorage red_storage;
+  __shared__ float s_mean;
+  __shared__ float s_inv;
+
+  const int g = static_cast<int>(blockIdx.x);
+  const int ti = static_cast<int>(blockIdx.y);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int c_per_g = c / num_groups;
+  const int c0 = g * c_per_g;
+  const std::size_t thw = static_cast<std::size_t>(t) * hw;
+  const int group_elems = c_per_g * hw;
+
+  float sum = 0.0F;
+  float sq = 0.0F;
+  for (int idx = tid; idx < group_elems; idx += THREADS) {
+    const int lc = idx / hw;
+    const int p = idx - lc * hw;
+    const std::size_t off =
+        static_cast<std::size_t>(c0 + lc) * thw +
+        static_cast<std::size_t>(ti) * hw + p;
+    const float v = __half2float(x[off]);
+    sum += v;
+    sq += v * v;
+  }
+  const float total_sum = BlockReduce(red_storage).Sum(sum);
+  __syncthreads();
+  const float total_sq = BlockReduce(red_storage).Sum(sq);
+  if (tid == 0) {
+    const float mean = total_sum / static_cast<float>(group_elems);
+    const float var =
+        fmaxf(total_sq / static_cast<float>(group_elems) - mean * mean, 0.0F);
+    s_mean = mean;
+    s_inv = rsqrtf(var + eps);
+  }
+  __syncthreads();
+
+  const float mean = s_mean;
+  const float inv = s_inv;
+  for (int idx = tid; idx < group_elems; idx += THREADS) {
+    const int lc = idx / hw;
+    const int p = idx - lc * hw;
+    const int ci = c0 + lc;
+    const std::size_t off =
+        static_cast<std::size_t>(ci) * thw +
+        static_cast<std::size_t>(ti) * hw + p;
+    float y = (__half2float(x[off]) - mean) * inv * __half2float(weight[ci]) +
+              __half2float(bias[ci]);
+    if (apply_silu) {
+      y = y / (1.0F + expf(-y));
+    }
+    out[off] = __float2half(y);
+  }
+}
+
+__device__ __forceinline__ int reflect_coord(int x, int n) {
+  if (n <= 1) {
+    return 0;
+  }
+  if (x < 0) {
+    x = -x;
+  }
+  if (x >= n) {
+    x = 2 * (n - 1) - x;
+  }
+  if (x < 0) {
+    x = 0;
+  } else if (x >= n) {
+    x = n - 1;
+  }
+  return x;
+}
+
+__global__ void im2col_causal_3d_f16_kernel(
+    const __half *__restrict__ in_cthw, __half *__restrict__ col_kn, int c_in,
+    int t_in, int h_in, int w_in, int kt, int kh, int kw, int stride_t,
+    int stride_s, int front_pad_t, int pad_top, int pad_left, int h_out,
+    int w_out, int n_start, int n_cnt) {
+  const int k_dim = c_in * kt * kh * kw;
+  const std::size_t total = static_cast<std::size_t>(k_dim) * n_cnt;
+  const std::size_t idx =
+      static_cast<std::size_t>(blockIdx.x) * THREADS + threadIdx.x;
+  if (idx >= total) {
+    return;
+  }
+  const int k = static_cast<int>(idx / static_cast<std::size_t>(n_cnt));
+  const int r = static_cast<int>(idx - static_cast<std::size_t>(k) * n_cnt);
+  const int n_idx = n_start + r;
+
+  const int hw_out = h_out * w_out;
+  const int to = n_idx / hw_out;
+  const int rem_hw = n_idx - to * hw_out;
+  const int ho = rem_hw / w_out;
+  const int wo = rem_hw - ho * w_out;
+
+  const int kw_i = k % kw;
+  int tmp = k / kw;
+  const int kh_i = tmp % kh;
+  tmp /= kh;
+  const int kt_i = tmp % kt;
+  const int ci = tmp / kt;
+
+  const int ti = to * stride_t + kt_i - front_pad_t;
+  if (ti < 0 || ti >= t_in) {
+    col_kn[idx] = __float2half(0.0F);
+    return;
+  }
+  const int hi = reflect_coord(ho * stride_s + kh_i - pad_top, h_in);
+  const int wi = reflect_coord(wo * stride_s + kw_i - pad_left, w_in);
+  const std::size_t src_off =
+      (((static_cast<std::size_t>(ci) * t_in + ti) * h_in + hi) * w_in) + wi;
+  col_kn[idx] = in_cthw[src_off];
+}
+
+__global__ void add_bias_residual_f16_kernel(__half *__restrict__ out_cn,
+                                             const __half *__restrict__ bias_c,
+                                             const __half *__restrict__ res_cn,
+                                             int c_out, int n_out) {
+  const std::size_t total = static_cast<std::size_t>(c_out) * n_out;
+  const std::size_t idx =
+      static_cast<std::size_t>(blockIdx.x) * THREADS + threadIdx.x;
+  if (idx >= total) {
+    return;
+  }
+  const int co = static_cast<int>(idx / static_cast<std::size_t>(n_out));
+  float v = __half2float(out_cn[idx]);
+  if (bias_c != nullptr) {
+    v += __half2float(bias_c[co]);
+  }
+  if (res_cn != nullptr) {
+    v += __half2float(res_cn[idx]);
+  }
+  out_cn[idx] = __float2half(v);
+}
+
+__global__ void enc_norm_mean_f16_to_f32_kernel(
+    const __half *__restrict__ moments, const float *__restrict__ mean_c,
+    const float *__restrict__ std_c, float *__restrict__ out_z, int z_ch,
+    std::size_t thw) {
+  const std::size_t total = static_cast<std::size_t>(z_ch) * thw;
+  const std::size_t idx =
+      static_cast<std::size_t>(blockIdx.x) * THREADS + threadIdx.x;
+  if (idx >= total) {
+    return;
+  }
+  const int c = static_cast<int>(idx / thw);
+  out_z[idx] = (__half2float(moments[idx]) - mean_c[c]) / std_c[c];
+}
+
+} // namespace
+
+void minimax_h3_enc_groupnorm_silu_f16(cudaStream_t stream,
+                                       const __half *x_cthw,
+                                       const __half *weight_c,
+                                       const __half *bias_c, __half *out_cthw,
+                                       int c, int t, int h, int w,
+                                       int num_groups, float eps,
+                                       bool apply_silu) {
+  const dim3 grid(static_cast<unsigned>(num_groups), static_cast<unsigned>(t));
+  enc_groupnorm_silu_f16_kernel<<<grid, THREADS, 0, stream>>>(
+      x_cthw, weight_c, bias_c, out_cthw, c, t, h * w, num_groups, eps,
+      apply_silu);
+  check_cuda(cudaPeekAtLastError(), "Launch enc_groupnorm_silu_f16_kernel");
+}
+
+void minimax_h3_enc_causal_conv3d_f16(
+    cublasHandle_t blas, cudaStream_t stream, const __half *in_cthw,
+    const __half *weight_oik, const __half *bias_o,
+    const __half *residual_cthw, __half *out_cthw, __half *col_scratch,
+    std::size_t col_scratch_elems, int c_in, int c_out, int t_in, int h_in,
+    int w_in, int kt, int kh, int kw, int stride_t, int stride_s, int pad_t,
+    int pad_top, int pad_bottom, int pad_left, int pad_right) {
+  check_cublas(cublasSetStream(blas, stream),
+               "Bind cuBLAS stream for MiniMaxH3 encoder Conv3d");
+  const int front_pad_t = (pad_t > 0) ? (pad_t * 2) : 0;
+  const int t_out = (t_in + front_pad_t - kt) / stride_t + 1;
+  const int h_out = (h_in + pad_top + pad_bottom - kh) / stride_s + 1;
+  const int w_out = (w_in + pad_left + pad_right - kw) / stride_s + 1;
+  const int n_out = t_out * h_out * w_out;
+  const int k_dim = c_in * kt * kh * kw;
+
+  const float alpha = 1.0F;
+  const float beta = 0.0F;
+
+  if (kt == 1 && kh == 1 && kw == 1 && stride_t == 1 && stride_s == 1 &&
+      pad_t == 0 && pad_top == 0 && pad_bottom == 0 && pad_left == 0 &&
+      pad_right == 0) {
+    // 1x1x1 pointwise conv: direct GEMM without im2col.
+    check_cublas(
+        cublasGemmEx(blas, CUBLAS_OP_N, CUBLAS_OP_N, n_out, c_out, c_in, &alpha,
+                     in_cthw, CUDA_R_16F, n_out, weight_oik, CUDA_R_16F, c_in,
+                     &beta, out_cthw, CUDA_R_16F, n_out, CUBLAS_COMPUTE_32F,
+                     CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+        "MiniMaxH3 encoder 1x1x1 conv GEMM");
+  } else {
+    const int max_chunk = static_cast<int>(
+        std::max<std::size_t>(1, col_scratch_elems / static_cast<std::size_t>(k_dim)));
+    for (int n0 = 0; n0 < n_out; n0 += max_chunk) {
+      const int n_cnt = std::min(max_chunk, n_out - n0);
+      const std::size_t col_elems = static_cast<std::size_t>(k_dim) * n_cnt;
+      const int grid = static_cast<int>((col_elems + THREADS - 1) / THREADS);
+      im2col_causal_3d_f16_kernel<<<grid, THREADS, 0, stream>>>(
+          in_cthw, col_scratch, c_in, t_in, h_in, w_in, kt, kh, kw, stride_t,
+          stride_s, front_pad_t, pad_top, pad_left, h_out, w_out, n0, n_cnt);
+      check_cuda(cudaPeekAtLastError(), "Launch im2col_causal_3d_f16_kernel");
+
+      check_cublas(
+          cublasGemmEx(blas, CUBLAS_OP_N, CUBLAS_OP_N, n_cnt, c_out, k_dim,
+                       &alpha, col_scratch, CUDA_R_16F, n_cnt, weight_oik,
+                       CUDA_R_16F, k_dim, &beta, out_cthw + n0, CUDA_R_16F,
+                       n_out, CUBLAS_COMPUTE_32F,
+                       CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+          "MiniMaxH3 encoder CausalConv3d GEMM");
+    }
+  }
+
+  if (bias_o != nullptr || residual_cthw != nullptr) {
+    const std::size_t out_elems = static_cast<std::size_t>(c_out) * n_out;
+    const int grid = static_cast<int>((out_elems + THREADS - 1) / THREADS);
+    add_bias_residual_f16_kernel<<<grid, THREADS, 0, stream>>>(
+        out_cthw, bias_o, residual_cthw, c_out, n_out);
+    check_cuda(cudaPeekAtLastError(), "Launch add_bias_residual_f16_kernel");
+  }
+}
+
+void minimax_h3_enc_norm_mean_f16_to_f32(cudaStream_t stream,
+                                         const __half *moments_f16,
+                                         const float *mean_c,
+                                         const float *std_c, float *out_z_f32,
+                                         int z_ch, int t, int h, int w) {
+  const std::size_t thw =
+      static_cast<std::size_t>(t) * static_cast<std::size_t>(h) * w;
+  const std::size_t total = static_cast<std::size_t>(z_ch) * thw;
+  const int grid = static_cast<int>((total + THREADS - 1) / THREADS);
+  enc_norm_mean_f16_to_f32_kernel<<<grid, THREADS, 0, stream>>>(
+      moments_f16, mean_c, std_c, out_z_f32, z_ch, thw);
+  check_cuda(cudaPeekAtLastError(), "Launch enc_norm_mean_f16_to_f32_kernel");
+}
+
 } // namespace mdit::gpu

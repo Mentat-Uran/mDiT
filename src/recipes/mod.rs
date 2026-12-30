@@ -131,6 +131,7 @@ pub struct StoryboardPlan {
     pub transition: String, // "fade" | "cut"
     pub transition_sec: f64,
     pub audio_loudnorm: bool,
+    pub continue_shots: bool,
     pub video_encode: crate::video_encode::VideoEncodeOptions,
     pub resolved_params: Value,
 }

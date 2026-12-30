@@ -49,6 +49,14 @@ T2VResultFfi MiniMaxH3T2VHandle::generate(const T2VRequestFfi &req_ffi,
   req.upscale_refine_ratio = req_ffi.upscale_refine_ratio;
   req.seed = req_ffi.seed;
   req.seeds.assign(req_ffi.seeds.begin(), req_ffi.seeds.end());
+  req.first_frame_rgb8.assign(req_ffi.first_frame_rgb8.begin(),
+                              req_ffi.first_frame_rgb8.end());
+  req.first_frame_p2_rgb8.assign(req_ffi.first_frame_p2_rgb8.begin(),
+                                 req_ffi.first_frame_p2_rgb8.end());
+  req.last_frame_rgb8.assign(req_ffi.last_frame_rgb8.begin(),
+                             req_ffi.last_frame_rgb8.end());
+  req.last_frame_p2_rgb8.assign(req_ffi.last_frame_p2_rgb8.begin(),
+                                req_ffi.last_frame_p2_rgb8.end());
 
   auto on_progress =
       [&sink](const mdit::recipes::minimax_h3::ProgressEvent &ev) {
@@ -80,6 +88,7 @@ T2VResultFfi MiniMaxH3T2VHandle::generate(const T2VRequestFfi &req_ffi,
   out.audio_channels = res.audio_channels;
   out.timings.load_text_ms = res.timings.load_text_ms;
   out.timings.encode_text_ms = res.timings.encode_text_ms;
+  out.timings.encode_keyframe_ms = res.timings.encode_keyframe_ms;
   out.timings.load_dit_ms = res.timings.load_dit_ms;
   out.timings.prepare_cond_ms = res.timings.prepare_cond_ms;
   out.timings.denoise_ms = res.timings.denoise_ms;

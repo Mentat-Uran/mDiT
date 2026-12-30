@@ -406,6 +406,7 @@ async fn cmd_generate(
             let mut fps_common = 24i32;
             let mut first_poster_bytes: Option<Vec<u8>> = None;
             let mut first_thumb_bytes: Option<Vec<u8>> = None;
+            let mut prev_last_frame_url: Option<String> = None;
 
             for (i, shot) in plan.shots.iter().enumerate() {
                 if cancel.load(Ordering::SeqCst) {
@@ -419,9 +420,24 @@ async fn cmd_generate(
                     shot.prompt.chars().take(80).collect::<String>()
                 );
                 let emit = make_cli_progress_printer(1);
+                let mut shot_params = shot.params.clone();
+                if plan.continue_shots {
+                    if let Some(ref prev_url) = prev_last_frame_url {
+                        if let Some(obj) = shot_params.as_object_mut() {
+                            let has_explicit = obj
+                                .get("first_frame")
+                                .and_then(|v| v.as_str())
+                                .map(|s| !s.trim().is_empty())
+                                .unwrap_or(false);
+                            if !has_explicit {
+                                obj.insert("first_frame".into(), json!(prev_url));
+                            }
+                        }
+                    }
+                }
                 let out = loaded.generate(
                     &format!("cli_s{}", shot.shot_index),
-                    &shot.params,
+                    &shot_params,
                     &GenerateContext {
                         output_dir: None,
                         allow_local_image_paths: true,
@@ -433,6 +449,17 @@ async fn cmd_generate(
                 let Some(vid) = out.videos.into_iter().next() else {
                     bail!("Shot #{} produced no video output", shot.shot_index);
                 };
+                if plan.continue_shots && vid.frames > 0 {
+                    let frame_bytes = (out.width as usize) * (out.height as usize) * 3;
+                    let last_off = ((vid.frames - 1) as usize) * frame_bytes;
+                    if last_off + frame_bytes <= vid.rgb_u8.len() {
+                        prev_last_frame_url = Some(image_input::encode_rgb8_to_data_url(
+                            &vid.rgb_u8[last_off..last_off + frame_bytes],
+                            out.width as u32,
+                            out.height as u32,
+                        )?);
+                    }
+                }
                 width_common = out.width;
                 height_common = out.height;
                 let source_fps = vid.fps.max(1);

@@ -547,6 +547,20 @@ export const en: Messages = {
       label: "Transition",
       description: "Transition between storyboard shots.",
     },
+    continue_shots: {
+      label: "Continue Shots",
+      description: "Chain each storyboard shot's last frame as the next shot's First Frame.",
+    },
+    first_frame: {
+      label: "First Frame",
+      placeholder: "Optional start keyframe (Image-to-Video)",
+      description: "Anchor the opening frame (leave empty for pure Text-to-Video).",
+    },
+    last_frame: {
+      label: "Last Frame",
+      placeholder: "Optional end keyframe (First-Last Frame)",
+      description: "Anchor the closing frame (works alone or with First Frame).",
+    },
     transition_sec: {
       label: "Transition (s)",
       description: "Crossfade duration in seconds.",

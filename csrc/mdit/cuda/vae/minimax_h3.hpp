@@ -2,6 +2,7 @@
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime_api.h>
 
 #include <cstddef>
@@ -78,6 +79,40 @@ void minimax_h3_vit_unpatchify(cudaStream_t stream,
                                float *out_bcthw, int batch, int lat_t,
                                int lat_h, int lat_w, int patch_t, int patch_s,
                                int token_stride);
+
+// ============================================================================
+// MiniMax H3 Video VAE Encoder (3D Causal CNN EncoderFCN3D, FP16)
+// ============================================================================
+
+// TemporalIsolatedGroupNorm (per-frame GroupNorm over H*W per group, FP32 stats)
+// with optional fused SiLU on [C, T, H, W] FP16.
+void minimax_h3_enc_groupnorm_silu_f16(cudaStream_t stream,
+                                       const __half *x_cthw,
+                                       const __half *weight_c,
+                                       const __half *bias_c, __half *out_cthw,
+                                       int c, int t, int h, int w,
+                                       int num_groups, float eps,
+                                       bool apply_silu);
+
+// Causal 3D convolution [C_in, T, H, W] FP16 -> [C_out, T_out, H_out, W_out] FP16
+// with reflect spatial padding and causal front-only zero temporal padding.
+// Supports optional fused bias + residual add. `col_scratch` holds at most
+// `col_scratch_elems` FP16 elements; large outputs chunk automatically.
+void minimax_h3_enc_causal_conv3d_f16(
+    cublasHandle_t blas, cudaStream_t stream, const __half *in_cthw,
+    const __half *weight_oik, const __half *bias_o,
+    const __half *residual_cthw, __half *out_cthw, __half *col_scratch,
+    std::size_t col_scratch_elems, int c_in, int c_out, int t_in, int h_in,
+    int w_in, int kt, int kh, int kw, int stride_t, int stride_s, int pad_t,
+    int pad_top, int pad_bottom, int pad_left, int pad_right);
+
+// Extract posterior mean channels [0..23] from moments [48, T, H, W] FP16
+// and normalize: z[c, t, h, w] = (moments[c, t, h, w] - mean[c]) / std[c].
+void minimax_h3_enc_norm_mean_f16_to_f32(cudaStream_t stream,
+                                         const __half *moments_f16,
+                                         const float *mean_c,
+                                         const float *std_c, float *out_z_f32,
+                                         int z_ch, int t, int h, int w);
 
 // ============================================================================
 // MiniMax H3 Audio VAE (BigVGAN 32 kHz Stereo Decoder, FP32)

@@ -546,6 +546,20 @@ export const zhCN: Messages = {
       label: "转场",
       description: "多镜头分镜拼接转场方式。",
     },
+    continue_shots: {
+      label: "分镜续接",
+      description: "多镜头模式下自动将上一镜尾帧作为下一镜首帧（I2V 续写）。",
+    },
+    first_frame: {
+      label: "首帧图像",
+      placeholder: "可选起始关键帧（图生视频）",
+      description: "锚定视频起始帧（留空则为纯文生视频）。",
+    },
+    last_frame: {
+      label: "尾帧图像",
+      placeholder: "可选结束关键帧（首尾帧生视频）",
+      description: "锚定视频结束帧（可单独使用或与首帧配合）。",
+    },
     transition_sec: {
       label: "转场时长",
       description: "淡入淡出重叠时长（秒）。",

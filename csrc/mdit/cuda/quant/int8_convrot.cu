@@ -704,9 +704,10 @@ template <int WARPS, int G_PER_WARP>
 __global__ void fast_rmsnorm_adaln_3seg_convrot256_quant_i8_kernel(
     const __nv_bfloat16 *__restrict__ x,
     const __nv_bfloat16 *__restrict__ norm_w,
-    const __nv_bfloat16 *__restrict__ mod_3seg, std::int8_t *__restrict__ out,
+    const __nv_bfloat16 *__restrict__ mod_5seg, std::int8_t *__restrict__ out,
     float *__restrict__ row_scales, int rows, float eps, int seg1, int seg2,
-    int sub_offset, int row_offset) {
+    int sub_offset, int row_offset,
+    const std::uint8_t *__restrict__ row_mod_ids) {
   constexpr int COLS = WARPS * G_PER_WARP * 256;
   constexpr int THREADS = WARPS * 32;
   __shared__ float s_warp_red[WARPS];
@@ -779,9 +780,11 @@ __global__ void fast_rmsnorm_adaln_3seg_convrot256_quant_i8_kernel(
 
   const float inv_rms = s_scalar;
   const int g_row = row_offset + row;
-  const int seg = (g_row < seg1) ? 0 : ((g_row < seg2) ? 1 : 2);
+  const int seg = (row_mod_ids != nullptr)
+                      ? static_cast<int>(row_mod_ids[g_row])
+                      : ((g_row < seg1) ? 0 : ((g_row < seg2) ? 1 : 2));
   const __nv_bfloat16 *mod_shift =
-      mod_3seg + static_cast<std::size_t>(seg) * (6U * COLS) + sub_offset;
+      mod_5seg + static_cast<std::size_t>(seg) * (6U * COLS) + sub_offset;
   const __nv_bfloat16 *mod_scale = mod_shift + COLS;
 
   const auto *nw_v8 = reinterpret_cast<const uint4 *>(norm_w);
@@ -1511,7 +1514,8 @@ __global__ __launch_bounds__(256, 1) void int8_gemm_256x128x64_kernel(
     const __nv_bfloat16 *__restrict__ residual,
     const __nv_bfloat16 *__restrict__ res_gate,
     __nv_bfloat16 *__restrict__ Out, int M, int N, int K, int seg1 = 0,
-    int seg2 = 0, int gate_offset = 0, int row_offset = 0) {
+    int seg2 = 0, int gate_offset = 0, int row_offset = 0,
+    const std::uint8_t *__restrict__ row_mod_ids = nullptr) {
   constexpr int BM = 256;
   constexpr int BN = 128;
   constexpr int BK = 64;
@@ -1817,12 +1821,12 @@ __global__ __launch_bounds__(256, 1) void int8_gemm_256x128x64_kernel(
       }
       if constexpr (HAS_3SEG_GATE) {
         const std::size_t mod_stride = 6U * static_cast<std::size_t>(N);
-        s_gate[0 * BN + tid] =
-            __bfloat162float(res_gate[0U * mod_stride + gate_offset + gn]);
-        s_gate[1 * BN + tid] =
-            __bfloat162float(res_gate[1U * mod_stride + gate_offset + gn]);
-        s_gate[2 * BN + tid] =
-            __bfloat162float(res_gate[2U * mod_stride + gate_offset + gn]);
+        #pragma unroll
+        for (int s = 0; s < 5; ++s) {
+          s_gate[s * BN + tid] = __bfloat162float(
+              res_gate[static_cast<std::size_t>(s) * mod_stride + gate_offset +
+                       gn]);
+        }
       } else if constexpr (HAS_RES_GATE) {
         s_gate[tid] = __bfloat162float(res_gate[gn]);
       }
@@ -1912,7 +1916,10 @@ __global__ __launch_bounds__(256, 1) void int8_gemm_256x128x64_kernel(
           const float *gt = gt_r;
           if constexpr (HAS_3SEG_GATE) {
             const int g_row = row_offset + gm;
-            const int seg = (g_row < seg1) ? 0 : ((g_row < seg2) ? 1 : 2);
+            const int seg =
+                (row_mod_ids != nullptr)
+                    ? static_cast<int>(row_mod_ids[g_row])
+                    : ((g_row < seg1) ? 0 : ((g_row < seg2) ? 1 : 2));
             gt = s_gate + seg * BN + ln_store;
           }
           uint4 out_v;
@@ -1950,7 +1957,7 @@ void dispatch_int8_gemm(cudaStream_t stream, const std::int8_t *a_i8,
     fn<<<num_m * num_n, 256, SMEM_BYTES, stream>>>(a_i8, a_scales, w_i8,
                                                    w_scales, bias, residual,
                                                    res_gate, out_bf16, m, n, k,
-                                                   0, 0, 0, 0);
+                                                   0, 0, 0, 0, nullptr);
     check_cuda(cudaPeekAtLastError(), "Launch int8_gemm_256x128x64_kernel");
   } else if (m >= 96 && (n & 127) == 0) {
     constexpr auto fn =
@@ -2015,9 +2022,10 @@ void convrot256_host_inplace(float *data, int rows, int cols) {
 
 void fused_rmsnorm_adaln_3seg_convrot256_quant(
     cudaStream_t stream, const __nv_bfloat16 *x_bf16,
-    const __nv_bfloat16 *norm_w, const __nv_bfloat16 *mod_3seg,
+    const __nv_bfloat16 *norm_w, const __nv_bfloat16 *mod_5seg,
     std::int8_t *out_i8, float *out_row_scales, int rows, int cols, float eps,
-    int seg1, int seg2, int sub_offset, int row_offset, int padded_rows) {
+    int seg1, int seg2, int sub_offset, int row_offset, int padded_rows,
+    const std::uint8_t *row_mod_ids) {
   const int launch_rows = (padded_rows > rows) ? padded_rows : rows;
   if (launch_rows <= 0) {
     return;
@@ -2027,9 +2035,9 @@ void fused_rmsnorm_adaln_3seg_convrot256_quant(
         "fused_rmsnorm_adaln_3seg_convrot256_quant requires cols == 5376");
   }
   fast_rmsnorm_adaln_3seg_convrot256_quant_i8_kernel<7, 3>
-      <<<launch_rows, 224, 0, stream>>>(x_bf16, norm_w, mod_3seg, out_i8,
+      <<<launch_rows, 224, 0, stream>>>(x_bf16, norm_w, mod_5seg, out_i8,
                                         out_row_scales, rows, eps, seg1, seg2,
-                                        sub_offset, row_offset);
+                                        sub_offset, row_offset, row_mod_ids);
   check_cuda(cudaPeekAtLastError(),
              "Launch fast_rmsnorm_adaln_3seg_convrot256_quant_i8");
 }
@@ -2037,8 +2045,8 @@ void fused_rmsnorm_adaln_3seg_convrot256_quant(
 void int8_gemm_3seg_gated_residual(
     cudaStream_t stream, const std::int8_t *a_i8, const float *a_scales,
     const std::int8_t *w_i8, const float *w_scales, __nv_bfloat16 *residual_io,
-    const __nv_bfloat16 *mod_3seg, int seg1, int seg2, int gate_offset,
-    int row_offset, int m, int n, int k) {
+    const __nv_bfloat16 *mod_5seg, int seg1, int seg2, int gate_offset,
+    int row_offset, int m, int n, int k, const std::uint8_t *row_mod_ids) {
   if (m <= 0 || n <= 0 || k <= 0) {
     return;
   }
@@ -2053,8 +2061,8 @@ void int8_gemm_3seg_gated_residual(
   const int num_m = (m + 255) / 256;
   const int num_n = n / 128;
   fn<<<num_m * num_n, 256, SMEM_BYTES, stream>>>(
-      a_i8, a_scales, w_i8, w_scales, nullptr, residual_io, mod_3seg,
-      residual_io, m, n, k, seg1, seg2, gate_offset, row_offset);
+      a_i8, a_scales, w_i8, w_scales, nullptr, residual_io, mod_5seg,
+      residual_io, m, n, k, seg1, seg2, gate_offset, row_offset, row_mod_ids);
   check_cuda(cudaPeekAtLastError(),
              "Launch int8_gemm_256x128x64_kernel (3seg gated residual)");
 }

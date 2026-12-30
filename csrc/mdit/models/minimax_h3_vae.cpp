@@ -1532,4 +1532,553 @@ MiniMaxH3VideoVAE::decode(cublasHandle_t blas, cudaStream_t stream,
   return result;
 }
 
+// ============================================================================
+// MiniMaxH3VideoVAEEncoder (3D Causal CNN EncoderFCN3D + quant_conv)
+// ============================================================================
+namespace {
+
+gpu::DeviceBuffer<__half> load_f16_buf(DeviceId dev, cudaStream_t stream,
+                                       const SafeTensorsFile &st,
+                                       const std::string &key) {
+  const auto u16 = read_tensor_as_half_u16(st, key, gpu::HalfDType::FP16);
+  gpu::DeviceBuffer<__half> buf(dev, u16.size());
+  gpu::check_cuda(cudaMemcpyAsync(buf.data(), u16.data(),
+                                  u16.size() * sizeof(std::uint16_t),
+                                  cudaMemcpyHostToDevice, stream),
+                  "Upload H3 VAE encoder F16 tensor");
+  gpu::check_cuda(cudaStreamSynchronize(stream),
+                  "Sync H3 VAE encoder F16 tensor upload");
+  return buf;
+}
+
+void blend_moments_2d_inplace(const float *a, float *b, int c, int t, int h_a,
+                              int w_a, int h_b, int w_b, int overlap,
+                              bool along_h) {
+  const int ext =
+      along_h ? std::min({h_a, h_b, overlap}) : std::min({w_a, w_b, overlap});
+  if (ext <= 0) {
+    return;
+  }
+  for (int ci = 0; ci < c; ++ci) {
+    for (int ti = 0; ti < t; ++ti) {
+      const float *pa =
+          a + (static_cast<std::size_t>(ci) * t + ti) * h_a * w_a;
+      float *pb = b + (static_cast<std::size_t>(ci) * t + ti) * h_b * w_b;
+      if (along_h) {
+        for (int y = 0; y < ext; ++y) {
+          const float wb = static_cast<float>(y) / static_cast<float>(ext);
+          const float wa = 1.0F - wb;
+          const float *ra = pa + static_cast<std::size_t>(h_a - ext + y) * w_a;
+          float *rb = pb + static_cast<std::size_t>(y) * w_b;
+          for (int x = 0; x < w_b; ++x) {
+            rb[x] = ra[x] * wa + rb[x] * wb;
+          }
+        }
+      } else {
+        for (int y = 0; y < h_b; ++y) {
+          const float *ra = pa + static_cast<std::size_t>(y) * w_a;
+          float *rb = pb + static_cast<std::size_t>(y) * w_b;
+          for (int x = 0; x < ext; ++x) {
+            const float wb = static_cast<float>(x) / static_cast<float>(ext);
+            const float wa = 1.0F - wb;
+            rb[x] = ra[w_a - ext + x] * wa + rb[x] * wb;
+          }
+        }
+      }
+    }
+  }
+}
+
+} // namespace
+
+MiniMaxH3VideoVAEEncoder::Conv3dF16
+MiniMaxH3VideoVAEEncoder::load_conv3d(cudaStream_t stream,
+                                      const SafeTensorsFile &st,
+                                      const std::string &prefix) {
+  Conv3dF16 c;
+  const std::string wk = prefix + ".weight";
+  const TensorMeta &wm = st.meta(wk);
+  if (wm.shape.size() != 5) {
+    throw std::runtime_error("Expected 5D Conv3d weight for " + wk);
+  }
+  c.c_out = static_cast<int>(wm.shape[0]);
+  c.c_in = static_cast<int>(wm.shape[1]);
+  c.kt = static_cast<int>(wm.shape[2]);
+  c.kh = static_cast<int>(wm.shape[3]);
+  c.kw = static_cast<int>(wm.shape[4]);
+  c.weight = load_f16_buf(dev_, stream, st, wk);
+  const std::string bk = prefix + ".bias";
+  if (st.has(bk)) {
+    c.bias = load_f16_buf(dev_, stream, st, bk);
+  }
+  weight_bytes_ += c.bytes();
+  return c;
+}
+
+MiniMaxH3VideoVAEEncoder::GroupNormF16
+MiniMaxH3VideoVAEEncoder::load_gn(cudaStream_t stream,
+                                  const SafeTensorsFile &st,
+                                  const std::string &prefix) {
+  GroupNormF16 gn;
+  const std::string wk = prefix + ".weight";
+  const TensorMeta &wm = st.meta(wk);
+  gn.channels = static_cast<int>(wm.shape[0]);
+  gn.weight = load_f16_buf(dev_, stream, st, wk);
+  gn.bias = load_f16_buf(dev_, stream, st, prefix + ".bias");
+  weight_bytes_ += gn.bytes();
+  return gn;
+}
+
+MiniMaxH3VideoVAEEncoder::MiniMaxH3VideoVAEEncoder(
+    DeviceId dev, cudaStream_t stream, const std::string &safetensors_path)
+    : dev_(dev) {
+  gpu::DeviceGuard guard(dev_);
+  SafeTensorsFile st(safetensors_path, /*map_file=*/false);
+  if (!st.has("encoder.conv_in.weight") || !st.has("quant_conv.weight")) {
+    throw std::invalid_argument(
+        "MiniMaxH3VideoVAEEncoder requires a checkpoint with encoder.* and "
+        "quant_conv.*: " +
+        safetensors_path);
+  }
+
+  // Load latents_mean / latents_std (24 floats) on host.
+  auto read_24_f32 = [&](const std::string &key, std::array<float, 24> &dst) {
+    const TensorMeta &tm = st.meta(key);
+    std::vector<std::byte> raw(tm.nbytes);
+    st.read_into(key, raw.data(), tm.nbytes);
+    if (tm.dtype == TensorDType::F32) {
+      std::memcpy(dst.data(), raw.data(), 24 * sizeof(float));
+    } else if (tm.dtype == TensorDType::F16) {
+      const auto *src = reinterpret_cast<const __half *>(raw.data());
+      for (int i = 0; i < 24; ++i) {
+        dst[static_cast<std::size_t>(i)] = __half2float(src[i]);
+      }
+    } else if (tm.dtype == TensorDType::BF16) {
+      const auto *src = reinterpret_cast<const std::uint16_t *>(raw.data());
+      for (int i = 0; i < 24; ++i) {
+        const std::uint32_t bits = static_cast<std::uint32_t>(src[i]) << 16;
+        std::memcpy(&dst[static_cast<std::size_t>(i)], &bits, sizeof(float));
+      }
+    } else {
+      throw std::runtime_error("Unsupported dtype for " + key);
+    }
+  };
+  read_24_f32("latents_mean", latents_mean_host_);
+  read_24_f32("latents_std", latents_std_host_);
+
+  conv_in_ = load_conv3d(stream, st, "encoder.conv_in");
+
+  constexpr int SPACE_DOWN[6] = {2, 2, 2, 2, 1, 1};
+  constexpr int TIME_DOWN[6] = {1, 2, 2, 1, 1, 1};
+  for (int lvl = 0; lvl < 6; ++lvl) {
+    auto &dl = levels_[static_cast<std::size_t>(lvl)];
+    const std::string lp = "encoder.down." + std::to_string(lvl);
+    for (int bi = 0; bi < 2; ++bi) {
+      auto &rb = dl.blocks[static_cast<std::size_t>(bi)];
+      const std::string bp = lp + ".block." + std::to_string(bi);
+      const std::string sc_key = bp + ".nin_shortcut.weight";
+      rb.has_shortcut = st.has(sc_key);
+      if (rb.has_shortcut) {
+        rb.nin_shortcut = load_conv3d(stream, st, bp + ".nin_shortcut");
+      }
+      if (!st.has(bp + ".conv1.weight")) {
+        rb.shortcut_only = true;
+      } else {
+        rb.norm1 = load_gn(stream, st, bp + ".norm1");
+        rb.norm2 = load_gn(stream, st, bp + ".norm2");
+        rb.conv1 = load_conv3d(stream, st, bp + ".conv1");
+        rb.conv2 = load_conv3d(stream, st, bp + ".conv2");
+      }
+    }
+    dl.time_stride = TIME_DOWN[lvl];
+    dl.space_stride = SPACE_DOWN[lvl];
+    const std::string ds_key = lp + ".downsample.conv.weight";
+    if (st.has(ds_key)) {
+      dl.has_downsample = true;
+      dl.downsample = load_conv3d(stream, st, lp + ".downsample.conv");
+    }
+  }
+
+  norm_out_ = load_gn(stream, st, "encoder.norm_out");
+  conv_out_ = load_conv3d(stream, st, "encoder.conv_out");
+  quant_conv_ = load_conv3d(stream, st, "quant_conv");
+}
+
+std::vector<float> MiniMaxH3VideoVAEEncoder::encode_moments_tile(
+    cublasHandle_t blas, cudaStream_t stream,
+    const std::vector<__half> &tile_f16, int clip_t, int tile_h, int tile_w,
+    gpu::DeviceBuffer<__half> &col_scratch, int &out_lat_t) {
+  constexpr float GN_EPS = 1.0e-6F;
+  constexpr int GN_GROUPS = 32;
+
+  gpu::DeviceBuffer<__half> x(dev_, tile_f16.size());
+  gpu::check_cuda(cudaMemcpyAsync(x.data(), tile_f16.data(),
+                                  tile_f16.size() * sizeof(__half),
+                                  cudaMemcpyHostToDevice, stream),
+                  "Upload H3 VAE encoder tile");
+
+  int cur_c = conv_in_.c_out;
+  int cur_t = clip_t;
+  int cur_h = tile_h;
+  int cur_w = tile_w;
+
+  gpu::DeviceBuffer<__half> h(
+      dev_, static_cast<std::size_t>(cur_c) * cur_t * cur_h * cur_w);
+  gpu::minimax_h3_enc_causal_conv3d_f16(
+      blas, stream, x.data(), conv_in_.weight.data(), conv_in_.bias.data(),
+      nullptr, h.data(), col_scratch.data(), col_scratch.size(), conv_in_.c_in,
+      conv_in_.c_out, cur_t, cur_h, cur_w, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1);
+  x.reset();
+
+  for (int lvl = 0; lvl < 6; ++lvl) {
+    const auto &dl = levels_[static_cast<std::size_t>(lvl)];
+    for (int bi = 0; bi < 2; ++bi) {
+      const auto &rb = dl.blocks[static_cast<std::size_t>(bi)];
+      if (rb.shortcut_only) {
+        if (rb.has_shortcut) {
+          const int next_c = rb.nin_shortcut.c_out;
+          gpu::DeviceBuffer<__half> sc(
+              dev_, static_cast<std::size_t>(next_c) * cur_t * cur_h * cur_w);
+          gpu::minimax_h3_enc_causal_conv3d_f16(
+              blas, stream, h.data(), rb.nin_shortcut.weight.data(),
+              rb.nin_shortcut.bias.data(), nullptr, sc.data(),
+              col_scratch.data(), col_scratch.size(), rb.nin_shortcut.c_in,
+              next_c, cur_t, cur_h, cur_w, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0);
+          h = std::move(sc);
+          cur_c = next_c;
+        }
+        continue;
+      }
+
+      const int out_c = rb.conv1.c_out;
+      gpu::DeviceBuffer<__half> tmp_in(
+          dev_, static_cast<std::size_t>(cur_c) * cur_t * cur_h * cur_w);
+      gpu::minimax_h3_enc_groupnorm_silu_f16(
+          stream, h.data(), rb.norm1.weight.data(), rb.norm1.bias.data(),
+          tmp_in.data(), cur_c, cur_t, cur_h, cur_w, GN_GROUPS, GN_EPS, true);
+
+      gpu::DeviceBuffer<__half> mid(
+          dev_, static_cast<std::size_t>(out_c) * cur_t * cur_h * cur_w);
+      gpu::minimax_h3_enc_causal_conv3d_f16(
+          blas, stream, tmp_in.data(), rb.conv1.weight.data(),
+          rb.conv1.bias.data(), nullptr, mid.data(), col_scratch.data(),
+          col_scratch.size(), cur_c, out_c, cur_t, cur_h, cur_w, 3, 3, 3, 1, 1,
+          1, 1, 1, 1, 1);
+      tmp_in.reset();
+
+      gpu::DeviceBuffer<__half> residual;
+      const __half *res_ptr = h.data();
+      if (rb.has_shortcut) {
+        residual = gpu::DeviceBuffer<__half>(
+            dev_, static_cast<std::size_t>(out_c) * cur_t * cur_h * cur_w);
+        gpu::minimax_h3_enc_causal_conv3d_f16(
+            blas, stream, h.data(), rb.nin_shortcut.weight.data(),
+            rb.nin_shortcut.bias.data(), nullptr, residual.data(),
+            col_scratch.data(), col_scratch.size(), cur_c, out_c, cur_t, cur_h,
+            cur_w, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0);
+        res_ptr = residual.data();
+        h.reset();
+      }
+
+      gpu::DeviceBuffer<__half> mid_norm(
+          dev_, static_cast<std::size_t>(out_c) * cur_t * cur_h * cur_w);
+      gpu::minimax_h3_enc_groupnorm_silu_f16(
+          stream, mid.data(), rb.norm2.weight.data(), rb.norm2.bias.data(),
+          mid_norm.data(), out_c, cur_t, cur_h, cur_w, GN_GROUPS, GN_EPS, true);
+      mid.reset();
+
+      gpu::DeviceBuffer<__half> out_buf(
+          dev_, static_cast<std::size_t>(out_c) * cur_t * cur_h * cur_w);
+      gpu::minimax_h3_enc_causal_conv3d_f16(
+          blas, stream, mid_norm.data(), rb.conv2.weight.data(),
+          rb.conv2.bias.data(), res_ptr, out_buf.data(), col_scratch.data(),
+          col_scratch.size(), out_c, out_c, cur_t, cur_h, cur_w, 3, 3, 3, 1, 1,
+          1, 1, 1, 1, 1);
+      h = std::move(out_buf);
+      cur_c = out_c;
+    }
+
+    if (dl.has_downsample) {
+      const int st_t = dl.time_stride;
+      const int st_s = dl.space_stride;
+      const int pad_r = (st_s == 2) ? 1 : 0;
+      const int pad_b = (st_s == 2) ? 1 : 0;
+      const int next_t = (cur_t + 2 - 3) / st_t + 1;
+      const int next_h = (cur_h + pad_b - 3) / st_s + 1;
+      const int next_w = (cur_w + pad_r - 3) / st_s + 1;
+      const int out_c = dl.downsample.c_out;
+      gpu::DeviceBuffer<__half> ds(
+          dev_, static_cast<std::size_t>(out_c) * next_t * next_h * next_w);
+      gpu::minimax_h3_enc_causal_conv3d_f16(
+          blas, stream, h.data(), dl.downsample.weight.data(),
+          dl.downsample.bias.data(), nullptr, ds.data(), col_scratch.data(),
+          col_scratch.size(), cur_c, out_c, cur_t, cur_h, cur_w, 3, 3, 3, st_t,
+          st_s, 1, /*pad_top=*/0, pad_b, /*pad_left=*/0, pad_r);
+      h = std::move(ds);
+      cur_c = out_c;
+      cur_t = next_t;
+      cur_h = next_h;
+      cur_w = next_w;
+    }
+  }
+
+  // norm_out + SiLU -> conv_out (48 ch) -> quant_conv (48 ch)
+  gpu::DeviceBuffer<__half> norm_out_buf(
+      dev_, static_cast<std::size_t>(cur_c) * cur_t * cur_h * cur_w);
+  gpu::minimax_h3_enc_groupnorm_silu_f16(
+      stream, h.data(), norm_out_.weight.data(), norm_out_.bias.data(),
+      norm_out_buf.data(), cur_c, cur_t, cur_h, cur_w, GN_GROUPS, GN_EPS, true);
+  h.reset();
+
+  gpu::DeviceBuffer<__half> pre_q(
+      dev_, static_cast<std::size_t>(48) * cur_t * cur_h * cur_w);
+  gpu::minimax_h3_enc_causal_conv3d_f16(
+      blas, stream, norm_out_buf.data(), conv_out_.weight.data(),
+      conv_out_.bias.data(), nullptr, pre_q.data(), col_scratch.data(),
+      col_scratch.size(), cur_c, 48, cur_t, cur_h, cur_w, 3, 3, 3, 1, 1, 1, 1,
+      1, 1, 1);
+  norm_out_buf.reset();
+
+  gpu::DeviceBuffer<__half> moments(
+      dev_, static_cast<std::size_t>(48) * cur_t * cur_h * cur_w);
+  gpu::minimax_h3_enc_causal_conv3d_f16(
+      blas, stream, pre_q.data(), quant_conv_.weight.data(),
+      quant_conv_.bias.data(), nullptr, moments.data(), col_scratch.data(),
+      col_scratch.size(), 48, 48, cur_t, cur_h, cur_w, 1, 1, 1, 1, 1, 0, 0, 0,
+      0, 0);
+  pre_q.reset();
+
+  std::vector<__half> host_f16(moments.size());
+  gpu::check_cuda(cudaMemcpyAsync(host_f16.data(), moments.data(),
+                                  host_f16.size() * sizeof(__half),
+                                  cudaMemcpyDeviceToHost, stream),
+                  "Download H3 VAE encoder moments");
+  gpu::check_cuda(cudaStreamSynchronize(stream), "Sync H3 VAE encoder tile");
+
+  out_lat_t = cur_t;
+  std::vector<float> out_f32(host_f16.size());
+  for (std::size_t i = 0; i < host_f16.size(); ++i) {
+    out_f32[i] = __half2float(host_f16[i]);
+  }
+  return out_f32;
+}
+
+std::vector<float> MiniMaxH3VideoVAEEncoder::encode_moments_tiled(
+    cublasHandle_t blas, cudaStream_t stream,
+    const std::vector<__half> &clip_f16, int clip_t, int height, int width,
+    gpu::DeviceBuffer<__half> &col_scratch, int &out_lat_t) {
+  constexpr int TILE_SIZE = 256;
+  constexpr int TILE_OVERLAP_MIN = 64;
+  constexpr int VAE_RATIO = 16;
+
+  const TileSplit ys = split_tiles_1d(height, TILE_SIZE, TILE_OVERLAP_MIN, VAE_RATIO);
+  const TileSplit xs = split_tiles_1d(width, TILE_SIZE, TILE_OVERLAP_MIN, VAE_RATIO);
+  const int ny = static_cast<int>(ys.starts.size());
+  const int nx = static_cast<int>(xs.starts.size());
+
+  std::vector<std::vector<std::vector<float>>> tiles(
+      static_cast<std::size_t>(ny),
+      std::vector<std::vector<float>>(static_cast<std::size_t>(nx)));
+
+  int lat_t = 0;
+  for (int iy = 0; iy < ny; ++iy) {
+    const int y0 = ys.starts[static_cast<std::size_t>(iy)];
+    const int th = ys.lens[static_cast<std::size_t>(iy)];
+    for (int ix = 0; ix < nx; ++ix) {
+      const int x0 = xs.starts[static_cast<std::size_t>(ix)];
+      const int tw = xs.lens[static_cast<std::size_t>(ix)];
+
+      std::vector<__half> tile_in(static_cast<std::size_t>(3) * clip_t * th * tw);
+      for (int c = 0; c < 3; ++c) {
+        for (int ti = 0; ti < clip_t; ++ti) {
+          for (int y = 0; y < th; ++y) {
+            const __half *src =
+                clip_f16.data() +
+                (((static_cast<std::size_t>(c) * clip_t + ti) * height +
+                  (y0 + y)) *
+                 width) +
+                x0;
+            __half *dst =
+                tile_in.data() +
+                (((static_cast<std::size_t>(c) * clip_t + ti) * th + y) * tw);
+            std::memcpy(dst, src, static_cast<std::size_t>(tw) * sizeof(__half));
+          }
+        }
+      }
+      int tile_lat_t = 0;
+      tiles[static_cast<std::size_t>(iy)][static_cast<std::size_t>(ix)] =
+          encode_moments_tile(blas, stream, tile_in, clip_t, th, tw, col_scratch,
+                              tile_lat_t);
+      lat_t = tile_lat_t;
+    }
+  }
+
+  out_lat_t = lat_t;
+  const int lat_h = height / VAE_RATIO;
+  const int lat_w = width / VAE_RATIO;
+  std::vector<float> out(static_cast<std::size_t>(48) * lat_t * lat_h * lat_w,
+                         0.0F);
+
+  int dst_y = 0;
+  for (int iy = 0; iy < ny; ++iy) {
+    const int th_lat = ys.lens[static_cast<std::size_t>(iy)] / VAE_RATIO;
+    const int trim_b =
+        (iy + 1 < ny) ? (ys.overlaps[static_cast<std::size_t>(iy)] / VAE_RATIO) : 0;
+    const int keep_h = th_lat - trim_b;
+    int dst_x = 0;
+    for (int ix = 0; ix < nx; ++ix) {
+      const int tw_lat = xs.lens[static_cast<std::size_t>(ix)] / VAE_RATIO;
+      const int trim_r =
+          (ix + 1 < nx) ? (xs.overlaps[static_cast<std::size_t>(ix)] / VAE_RATIO)
+                        : 0;
+      const int keep_w = tw_lat - trim_r;
+
+      // Exact ComfyUI tiled_encode blending order: blend against original
+      // unblended top/left neighbor tiles[iy-1][ix] and tiles[iy][ix-1].
+      std::vector<float> cur =
+          tiles[static_cast<std::size_t>(iy)][static_cast<std::size_t>(ix)];
+      if (iy > 0) {
+        const int ov_y =
+            ys.overlaps[static_cast<std::size_t>(iy - 1)] / VAE_RATIO;
+        const int top_h = ys.lens[static_cast<std::size_t>(iy - 1)] / VAE_RATIO;
+        blend_moments_2d_inplace(
+            tiles[static_cast<std::size_t>(iy - 1)][static_cast<std::size_t>(ix)]
+                .data(),
+            cur.data(), 48, lat_t, top_h, tw_lat, th_lat, tw_lat, ov_y, true);
+      }
+      if (ix > 0) {
+        const int ov_x =
+            xs.overlaps[static_cast<std::size_t>(ix - 1)] / VAE_RATIO;
+        const int left_w = xs.lens[static_cast<std::size_t>(ix - 1)] / VAE_RATIO;
+        blend_moments_2d_inplace(
+            tiles[static_cast<std::size_t>(iy)][static_cast<std::size_t>(ix - 1)]
+                .data(),
+            cur.data(), 48, lat_t, th_lat, left_w, th_lat, tw_lat, ov_x, false);
+      }
+
+      for (int c = 0; c < 48; ++c) {
+        for (int ti = 0; ti < lat_t; ++ti) {
+          for (int y = 0; y < keep_h; ++y) {
+            const float *src =
+                cur.data() +
+                (((static_cast<std::size_t>(c) * lat_t + ti) * th_lat + y) *
+                 tw_lat);
+            float *dst =
+                out.data() +
+                (((static_cast<std::size_t>(c) * lat_t + ti) * lat_h +
+                  (dst_y + y)) *
+                 lat_w) +
+                dst_x;
+            std::memcpy(dst, src, static_cast<std::size_t>(keep_w) * sizeof(float));
+          }
+        }
+      }
+      dst_x += keep_w;
+    }
+    dst_y += keep_h;
+  }
+
+  return out;
+}
+
+std::vector<float> MiniMaxH3VideoVAEEncoder::encode_rgb8(
+    cublasHandle_t blas, cudaStream_t stream, const std::uint8_t *rgb8,
+    int frames, int height, int width, int &out_lat_t) {
+  gpu::DeviceGuard guard(dev_);
+  if (frames <= 0 || height <= 0 || width <= 0 || (height % 16) != 0 ||
+      (width % 16) != 0) {
+    throw std::invalid_argument(
+        "MiniMaxH3VideoVAEEncoder::encode_rgb8 requires positive frames and "
+        "height/width divisible by 16");
+  }
+
+  constexpr int CLIP_LENGTH = 17;
+  constexpr int TOKEN_DROP = 3;
+  constexpr std::size_t COL_SCRATCH_ELEMS = 32ULL * 1024ULL * 1024ULL; // 64 MB FP16
+  gpu::DeviceBuffer<__half> col_scratch(dev_, COL_SCRATCH_ELEMS);
+
+  const int lat_h = height / 16;
+  const int lat_w = width / 16;
+  const std::size_t hw =
+      static_cast<std::size_t>(height) * static_cast<std::size_t>(width);
+  const std::size_t lat_hw =
+      static_cast<std::size_t>(lat_h) * static_cast<std::size_t>(lat_w);
+
+  auto pack_norm_clip = [&](int f_start, int clip_t) -> std::vector<__half> {
+    std::vector<__half> clip(static_cast<std::size_t>(3) * clip_t * hw);
+    for (int ti = 0; ti < clip_t; ++ti) {
+      const int fi = std::min(f_start + ti, frames - 1);
+      const std::uint8_t *src =
+          rgb8 + static_cast<std::size_t>(fi) * hw * 3U;
+      for (int c = 0; c < 3; ++c) {
+        const float mean = IMAGENET_MEAN[c];
+        const float inv_std = 1.0F / IMAGENET_STD[c];
+        __half *dst =
+            clip.data() + (static_cast<std::size_t>(c) * clip_t + ti) * hw;
+        for (std::size_t p = 0; p < hw; ++p) {
+          const float v =
+              (static_cast<float>(src[p * 3U + c]) * (1.0F / 255.0F) - mean) *
+              inv_std;
+          dst[p] = __float2half(v);
+        }
+      }
+    }
+    return clip;
+  };
+
+  std::vector<float> moments_all;
+  int total_lat_t = 0;
+
+  if (frames == 1) {
+    const auto clip = pack_norm_clip(0, 1);
+    moments_all = encode_moments_tiled(blas, stream, clip, 1, height, width,
+                                       col_scratch, total_lat_t);
+  } else {
+    const int num_chunks = (frames + CLIP_LENGTH - 1) / CLIP_LENGTH;
+    std::vector<std::vector<float>> chunks;
+    std::vector<int> chunk_ts;
+    chunks.reserve(static_cast<std::size_t>(num_chunks));
+    chunk_ts.reserve(static_cast<std::size_t>(num_chunks));
+    int sum_t = 0;
+    for (int ci = 0; ci < num_chunks; ++ci) {
+      const auto clip = pack_norm_clip(ci * CLIP_LENGTH, CLIP_LENGTH);
+      int ct = 0;
+      chunks.push_back(encode_moments_tiled(blas, stream, clip, CLIP_LENGTH,
+                                            height, width, col_scratch, ct));
+      chunk_ts.push_back(ct);
+      sum_t += ct;
+    }
+    total_lat_t = std::max(1, sum_t - TOKEN_DROP);
+    moments_all.resize(static_cast<std::size_t>(48) * total_lat_t * lat_hw);
+    int dst_t = 0;
+    for (int ci = 0; ci < num_chunks && dst_t < total_lat_t; ++ci) {
+      const int ct = chunk_ts[static_cast<std::size_t>(ci)];
+      const int copy_t = std::min(ct, total_lat_t - dst_t);
+      const auto &ch = chunks[static_cast<std::size_t>(ci)];
+      for (int c = 0; c < 48; ++c) {
+        std::memcpy(
+            moments_all.data() +
+                (static_cast<std::size_t>(c) * total_lat_t + dst_t) * lat_hw,
+            ch.data() + static_cast<std::size_t>(c) * ct * lat_hw,
+            static_cast<std::size_t>(copy_t) * lat_hw * sizeof(float));
+      }
+      dst_t += copy_t;
+    }
+  }
+
+  out_lat_t = total_lat_t;
+  std::vector<float> z_norm(static_cast<std::size_t>(24) * total_lat_t * lat_hw);
+  const std::size_t thw = static_cast<std::size_t>(total_lat_t) * lat_hw;
+  for (int c = 0; c < 24; ++c) {
+    const float mean = latents_mean_host_[static_cast<std::size_t>(c)];
+    const float inv_std = 1.0F / latents_std_host_[static_cast<std::size_t>(c)];
+    const float *src = moments_all.data() + static_cast<std::size_t>(c) * thw;
+    float *dst = z_norm.data() + static_cast<std::size_t>(c) * thw;
+    for (std::size_t i = 0; i < thw; ++i) {
+      dst[i] = (src[i] - mean) * inv_std;
+    }
+  }
+  return z_norm;
+}
+
 } // namespace mdit::models

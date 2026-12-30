@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -623,7 +624,9 @@ void MiniMaxH3DiT::stage_streamed_block(int block_idx, int slot_idx) {
 MiniMaxH3Conditioning MiniMaxH3DiT::prepare_conditioning(
     cublasHandle_t blas, cudaStream_t stream,
     const __nv_bfloat16 *qwen_hidden_bf16, int txt_len, int latent_t, int lat_h,
-    int lat_w, int audio_t) {
+    int lat_w, int audio_t, std::span<const std::uint8_t> text_token_tags,
+    const std::vector<MiniMaxH3KeyframeInput> &keyframes,
+    const std::vector<MiniMaxH3RefBlockInput> &refs, std::uint64_t cond_seed) {
   gpu::DeviceGuard guard(dev_);
   if (txt_len <= 0 || latent_t <= 0 || lat_h <= 0 || lat_w <= 0 ||
       (lat_h % cfg_.patch_h) != 0 || (lat_w % cfg_.patch_w) != 0 ||
@@ -738,27 +741,106 @@ MiniMaxH3Conditioning MiniMaxH3DiT::prepare_conditioning(
     gpu::check_cuda(cudaStreamSynchronize(stream), "Sync TokenRefiner final");
   }
 
-  // 3. Build exact 3D MM-RoPE tables [total_tokens, 48] on host & upload.
+  // 3. Build generalized PackedLayout:
+  //      [text | keyframes (cond / cond_audio) | refs (ref_img / ref_audio) | audio | video]
+  //    plus exact 3D MM-RoPE tables [total_tokens, 64] and per-token AdaLN slot IDs.
   const int hp = lat_h / cfg_.patch_h;
   const int wp = lat_w / cfg_.patch_w;
   const int frame_rows = hp * wp;
   const int audio_tokens = 2 * audio_t;
   const int video_tokens = latent_t * frame_rows;
-  const int total_tokens = txt_len + audio_tokens + video_tokens;
 
-  const double sqrt_area =
-      std::sqrt(static_cast<double>(lat_h) * static_cast<double>(lat_w));
-  const double h_ratio = static_cast<double>(lat_h) / sqrt_area;
-  const double w_ratio = static_cast<double>(lat_w) / sqrt_area;
-  std::vector<double> h_axis(static_cast<std::size_t>(hp));
-  std::vector<double> w_axis(static_cast<std::size_t>(wp));
-  for (int i = 0; i < hp; ++i) {
-    h_axis[i] =
-        (static_cast<double>(i) * (h_ratio / hp) + (1.0 - h_ratio) * 0.5) * 32.0;
+  auto build_axes = [&](int lh, int lw, std::vector<double> &ha,
+                        std::vector<double> &wa) {
+    const int nh = lh / cfg_.patch_h;
+    const int nw = lw / cfg_.patch_w;
+    const double sq =
+        std::sqrt(static_cast<double>(lh) * static_cast<double>(lw));
+    const double hr = static_cast<double>(lh) / sq;
+    const double wr = static_cast<double>(lw) / sq;
+    ha.resize(static_cast<std::size_t>(nh));
+    wa.resize(static_cast<std::size_t>(nw));
+    for (int i = 0; i < nh; ++i) {
+      ha[static_cast<std::size_t>(i)] =
+          (static_cast<double>(i) * (hr / nh) + (1.0 - hr) * 0.5) * 32.0;
+    }
+    for (int j = 0; j < nw; ++j) {
+      wa[static_cast<std::size_t>(j)] =
+          (static_cast<double>(j) * (wr / nw) + (1.0 - wr) * 0.5) * 32.0;
+    }
+  };
+
+  auto sum_video_t_spans = [](int vt) -> double {
+    double s = 0.0;
+    for (int k = 0; k < vt; ++k) {
+      s += FRAME_RESCALE * static_cast<double>(FRAME_PER_TOKEN[k % 5]);
+    }
+    return s;
+  };
+
+  auto ref_t_span = [&](const MiniMaxH3RefBlockInput &blk) -> double {
+    switch (blk.kind) {
+    case MiniMaxH3RefBlockInput::Kind::IMAGE:
+      return 1.0;
+    case MiniMaxH3RefBlockInput::Kind::AUDIO:
+      return static_cast<double>(blk.ref_audio_t);
+    case MiniMaxH3RefBlockInput::Kind::VIDEO:
+    case MiniMaxH3RefBlockInput::Kind::VIDEO_AUDIO:
+      return std::max(static_cast<double>(blk.ref_audio_t),
+                      sum_video_t_spans(blk.latent_t));
+    }
+    return 0.0;
+  };
+
+  std::vector<double> h_axis;
+  std::vector<double> w_axis;
+  build_axes(lat_h, lat_w, h_axis, w_axis);
+
+  // Count condition rows (keyframes + refs).
+  int cond_tokens = 0;
+  for (const auto &kf : keyframes) {
+    if (!kf.video_latent.empty() && kf.latent_t > 0) {
+      cond_tokens += kf.latent_t * frame_rows;
+    }
+    if (!kf.audio_latent.empty() && kf.audio_t > 0) {
+      cond_tokens += 2 * kf.audio_t;
+    }
   }
-  for (int j = 0; j < wp; ++j) {
-    w_axis[j] =
-        (static_cast<double>(j) * (w_ratio / wp) + (1.0 - w_ratio) * 0.5) * 32.0;
+  for (const auto &blk : refs) {
+    if (blk.kind == MiniMaxH3RefBlockInput::Kind::IMAGE) {
+      cond_tokens += (blk.latent_h / cfg_.patch_h) * (blk.latent_w / cfg_.patch_w);
+    } else if (blk.kind == MiniMaxH3RefBlockInput::Kind::AUDIO) {
+      cond_tokens += 2 * blk.ref_audio_t;
+    } else {
+      if (blk.ref_audio_t > 0 && !blk.audio_latent.empty()) {
+        cond_tokens += 2 * blk.ref_audio_t;
+      }
+      cond_tokens += blk.latent_t * (blk.latent_h / cfg_.patch_h) *
+                     (blk.latent_w / cfg_.patch_w);
+    }
+  }
+
+  const int audio_offset = txt_len + cond_tokens;
+  const int video_offset = audio_offset + audio_tokens;
+  const int total_tokens = video_offset + video_tokens;
+
+  bool has_vision_text_tags = false;
+  if (!text_token_tags.empty()) {
+    if (static_cast<int>(text_token_tags.size()) != txt_len) {
+      throw std::invalid_argument(
+          "MiniMaxH3DiT::prepare_conditioning: text_token_tags size mismatch");
+    }
+    for (std::uint8_t tag : text_token_tags) {
+      if (tag == 0U) {
+        has_vision_text_tags = true;
+        break;
+      }
+    }
+  }
+  const bool need_row_mod_ids = (cond_tokens > 0) || has_vision_text_tags;
+  std::vector<std::uint8_t> h_row_mod_ids;
+  if (need_row_mod_ids) {
+    h_row_mod_ids.assign(static_cast<std::size_t>(total_tokens), 0U);
   }
 
   // Pad [total_tokens, 48] -> [total_tokens, 64] with identity (cos=1, sin=0)
@@ -787,40 +869,247 @@ MiniMaxH3Conditioning MiniMaxH3DiT::prepare_conditioning(
     }
   };
 
-  for (int i = 0; i < txt_len; ++i) {
-    fill_pos(i, static_cast<double>(i), 0.0, 0.0);
-  }
-  const double cursor = static_cast<double>(txt_len);
-
-  for (int ch = 0; ch < 2; ++ch) {
-    const double aw = (ch == 0) ? w_axis.front() : w_axis.back();
-    for (int ti = 0; ti < audio_t; ++ti) {
-      fill_pos(txt_len + ch * audio_t + ti, cursor + static_cast<double>(ti),
-               0.0, aw);
+  auto fill_video_grid = [&](int start_row, int vt, const std::vector<double> &ha,
+                             const std::vector<double> &wa, double t0,
+                             std::uint8_t mod_slot) {
+    const int nh = static_cast<int>(ha.size());
+    const int nw = static_cast<int>(wa.size());
+    const int frows = nh * nw;
+    double tc = t0;
+    for (int ti = 0; ti < vt; ++ti) {
+      for (int hi = 0; hi < nh; ++hi) {
+        for (int wi = 0; wi < nw; ++wi) {
+          const int row = start_row + ti * frows + hi * nw + wi;
+          fill_pos(row, tc, ha[static_cast<std::size_t>(hi)],
+                   wa[static_cast<std::size_t>(wi)]);
+          if (need_row_mod_ids) {
+            h_row_mod_ids[static_cast<std::size_t>(row)] = mod_slot;
+          }
+        }
+      }
+      tc += FRAME_RESCALE * static_cast<double>(FRAME_PER_TOKEN[ti % 5]);
     }
-  }
+  };
 
-  double t_cur = cursor;
-  for (int ti = 0; ti < latent_t; ++ti) {
-    for (int hi = 0; hi < hp; ++hi) {
-      for (int wi = 0; wi < wp; ++wi) {
-        const int row = txt_len + audio_tokens + ti * frame_rows + hi * wp + wi;
-        fill_pos(row, t_cur, h_axis[hi], w_axis[wi]);
+  auto fill_audio_grid = [&](int start_row, int rt, double t0, double w_low,
+                             double w_high, std::uint8_t mod_slot) {
+    for (int ch = 0; ch < 2; ++ch) {
+      const double aw = (ch == 0) ? w_low : w_high;
+      for (int ti = 0; ti < rt; ++ti) {
+        const int row = start_row + ch * rt + ti;
+        fill_pos(row, t0 + static_cast<double>(ti), 0.0, aw);
+        if (need_row_mod_ids) {
+          h_row_mod_ids[static_cast<std::size_t>(row)] = mod_slot;
+        }
       }
     }
-    t_cur += FRAME_RESCALE * static_cast<double>(FRAME_PER_TOKEN[ti % 5]);
+  };
+
+  // Segment 0: text (vision-pad spans carry VIDEO modality slot 2; text carries slot 0).
+  for (int i = 0; i < txt_len; ++i) {
+    fill_pos(i, static_cast<double>(i), 0.0, 0.0);
+    if (need_row_mod_ids) {
+      const bool is_vis =
+          !text_token_tags.empty() && text_token_tags[static_cast<std::size_t>(i)] == 0U;
+      h_row_mod_ids[static_cast<std::size_t>(i)] = is_vis ? 2U : 0U;
+    }
   }
+
+  double target_cursor = static_cast<double>(txt_len);
+  for (const auto &blk : refs) {
+    target_cursor += ref_t_span(blk);
+  }
+
+  // Embed condition rows (keyframes then refs) into cond_embeds [cond_tokens, 5376].
+  gpu::DeviceBuffer<__nv_bfloat16> cond_embeds;
+  if (cond_tokens > 0) {
+    cond_embeds = gpu::DeviceBuffer<__nv_bfloat16>(
+        dev_, static_cast<std::size_t>(cond_tokens) * hidden);
+  }
+
+  constexpr float VISUAL_COND_AUG = 0.999F;
+  auto embed_visual_cond = [&](const std::vector<float> &z_cthw, int vt, int lh,
+                               int lw, int cond_row_off) {
+    const int nh = lh / cfg_.patch_h;
+    const int nw = lw / cfg_.patch_w;
+    const int n_rows = vt * nh * nw;
+    const int pdim = cfg_.video_patch_dim; // 96
+    // Patchify [24, vt, lh, lw] -> [n_rows, 96] + condition noise augmentation (0.999).
+    std::vector<float> patch_rows(static_cast<std::size_t>(n_rows) * pdim);
+    std::mt19937_64 rng(cond_seed);
+    std::normal_distribution<float> dist(0.0F, 1.0F);
+    const std::size_t t_stride = static_cast<std::size_t>(lh) * lw;
+    const std::size_t c_stride = static_cast<std::size_t>(vt) * t_stride;
+    for (int ti = 0; ti < vt; ++ti) {
+      for (int hi = 0; hi < nh; ++hi) {
+        for (int wi = 0; wi < nw; ++wi) {
+          const int row = (ti * nh + hi) * nw + wi;
+          float *dst = patch_rows.data() + static_cast<std::size_t>(row) * pdim;
+          int col = 0;
+          for (int c = 0; c < cfg_.video_latent_ch; ++c) {
+            const float *base =
+                z_cthw.data() + static_cast<std::size_t>(c) * c_stride +
+                static_cast<std::size_t>(ti) * t_stride;
+            for (int ph = 0; ph < 2; ++ph) {
+              for (int pw = 0; pw < 2; ++pw) {
+                const float v =
+                    base[static_cast<std::size_t>(hi * 2 + ph) * lw +
+                         (wi * 2 + pw)];
+                dst[col++] =
+                    VISUAL_COND_AUG * v + (1.0F - VISUAL_COND_AUG) * dist(rng);
+              }
+            }
+          }
+        }
+      }
+    }
+    gpu::DeviceBuffer<float> d_in(dev_, patch_rows.size());
+    gpu::DeviceBuffer<float> d_emb(dev_,
+                                   static_cast<std::size_t>(n_rows) * hidden);
+    gpu::check_cuda(cudaMemcpyAsync(d_in.data(), patch_rows.data(),
+                                    patch_rows.size() * sizeof(float),
+                                    cudaMemcpyHostToDevice, stream),
+                    "Upload H3 visual cond patch rows");
+    gpu::minimax_h3_f32_linear(blas, stream, d_in.data(), video_patch_w_.data(),
+                               video_patch_b_.data(), d_emb.data(), n_rows,
+                               pdim, hidden);
+    gpu::cast_f32_to_bf16(
+        stream, d_emb.data(),
+        cond_embeds.data() + static_cast<std::size_t>(cond_row_off) * hidden,
+        static_cast<std::size_t>(n_rows) * hidden);
+    gpu::check_cuda(cudaStreamSynchronize(stream), "Sync H3 cond embed");
+  };
+
+  auto embed_audio_cond = [&](const std::vector<float> &a_c2t, int rt,
+                              int cond_row_off) {
+    const int n_rows = 2 * rt;
+    const int c_dim = cfg_.audio_latent_ch; // 32
+    std::vector<float> pack_rows(static_cast<std::size_t>(n_rows) * c_dim);
+    for (int ch = 0; ch < 2; ++ch) {
+      for (int ti = 0; ti < rt; ++ti) {
+        float *dst =
+            pack_rows.data() + static_cast<std::size_t>(ch * rt + ti) * c_dim;
+        for (int c = 0; c < c_dim; ++c) {
+          dst[c] = a_c2t[(static_cast<std::size_t>(c) * 2 + ch) * rt + ti];
+        }
+      }
+    }
+    gpu::DeviceBuffer<float> d_in(dev_, pack_rows.size());
+    gpu::DeviceBuffer<float> d_emb(dev_,
+                                   static_cast<std::size_t>(n_rows) * hidden);
+    gpu::check_cuda(cudaMemcpyAsync(d_in.data(), pack_rows.data(),
+                                    pack_rows.size() * sizeof(float),
+                                    cudaMemcpyHostToDevice, stream),
+                    "Upload H3 audio cond rows");
+    gpu::minimax_h3_f32_linear(blas, stream, d_in.data(), audio_patch_w_.data(),
+                               audio_patch_b_.data(), d_emb.data(), n_rows,
+                               c_dim, hidden);
+    gpu::cast_f32_to_bf16(
+        stream, d_emb.data(),
+        cond_embeds.data() + static_cast<std::size_t>(cond_row_off) * hidden,
+        static_cast<std::size_t>(n_rows) * hidden);
+    gpu::check_cuda(cudaStreamSynchronize(stream), "Sync H3 cond embed");
+  };
+
+  int row_cursor = txt_len;
+  int cond_off = 0;
+
+  // Segment 1: keyframes (fl2va / AddGuide)
+  for (const auto &kf : keyframes) {
+    const double cond_t =
+        target_cursor + FRAME_RESCALE * static_cast<double>(kf.resolved_frame_index);
+    if (!kf.video_latent.empty() && kf.latent_t > 0) {
+      const int n = kf.latent_t * frame_rows;
+      fill_video_grid(row_cursor, kf.latent_t, h_axis, w_axis, cond_t, 3U);
+      embed_visual_cond(kf.video_latent, kf.latent_t, lat_h, lat_w, cond_off);
+      row_cursor += n;
+      cond_off += n;
+    }
+    if (!kf.audio_latent.empty() && kf.audio_t > 0) {
+      const int n = 2 * kf.audio_t;
+      fill_audio_grid(row_cursor, kf.audio_t, cond_t, w_axis.front(),
+                      w_axis.back(), 4U);
+      embed_audio_cond(kf.audio_latent, kf.audio_t, cond_off);
+      row_cursor += n;
+      cond_off += n;
+    }
+  }
+
+  // Segment 2: reference blocks (ref2va)
+  double ref_cursor = static_cast<double>(txt_len);
+  for (const auto &blk : refs) {
+    if (blk.kind == MiniMaxH3RefBlockInput::Kind::IMAGE) {
+      std::vector<double> rha, rwa;
+      build_axes(blk.latent_h, blk.latent_w, rha, rwa);
+      const int n = static_cast<int>(rha.size() * rwa.size());
+      fill_video_grid(row_cursor, 1, rha, rwa, ref_cursor, 3U);
+      embed_visual_cond(blk.video_latent, 1, blk.latent_h, blk.latent_w,
+                        cond_off);
+      row_cursor += n;
+      cond_off += n;
+      ref_cursor += 1.0;
+    } else if (blk.kind == MiniMaxH3RefBlockInput::Kind::AUDIO) {
+      if (blk.ref_audio_t > 0 && !blk.audio_latent.empty()) {
+        const int n = 2 * blk.ref_audio_t;
+        fill_audio_grid(row_cursor, blk.ref_audio_t, ref_cursor, w_axis.front(),
+                        w_axis.back(), 4U);
+        embed_audio_cond(blk.audio_latent, blk.ref_audio_t, cond_off);
+        row_cursor += n;
+        cond_off += n;
+      }
+      ref_cursor += static_cast<double>(blk.ref_audio_t);
+    } else {
+      std::vector<double> rha, rwa;
+      build_axes(blk.latent_h, blk.latent_w, rha, rwa);
+      if (blk.ref_audio_t > 0 && !blk.audio_latent.empty()) {
+        const int n = 2 * blk.ref_audio_t;
+        fill_audio_grid(row_cursor, blk.ref_audio_t, ref_cursor, rwa.front(),
+                        rwa.back(), 4U);
+        embed_audio_cond(blk.audio_latent, blk.ref_audio_t, cond_off);
+        row_cursor += n;
+        cond_off += n;
+      }
+      const int n = blk.latent_t * static_cast<int>(rha.size() * rwa.size());
+      fill_video_grid(row_cursor, blk.latent_t, rha, rwa, ref_cursor, 3U);
+      embed_visual_cond(blk.video_latent, blk.latent_t, blk.latent_h,
+                        blk.latent_w, cond_off);
+      row_cursor += n;
+      cond_off += n;
+      ref_cursor += std::max(static_cast<double>(blk.ref_audio_t),
+                             sum_video_t_spans(blk.latent_t));
+    }
+  }
+
+  // Segment 3: target audio (slot 1)
+  if (audio_tokens > 0) {
+    fill_audio_grid(audio_offset, audio_t, target_cursor, w_axis.front(),
+                    w_axis.back(), 1U);
+  }
+
+  // Segment 4: target video (slot 2)
+  fill_video_grid(video_offset, latent_t, h_axis, w_axis, target_cursor, 2U);
 
   MiniMaxH3Conditioning cond;
   cond.txt_len = txt_len;
+  cond.cond_tokens = cond_tokens;
   cond.latent_t = latent_t;
   cond.lat_h = lat_h;
   cond.lat_w = lat_w;
   cond.audio_t = audio_t;
   cond.audio_tokens = audio_tokens;
   cond.video_tokens = video_tokens;
+  cond.audio_offset = audio_offset;
+  cond.video_offset = video_offset;
   cond.total_tokens = total_tokens;
   cond.txt_cond = std::move(x);
+  cond.cond_embeds = std::move(cond_embeds);
+  if (need_row_mod_ids) {
+    cond.row_mod_ids = gpu::DeviceBuffer<std::uint8_t>(dev_, h_row_mod_ids.size());
+    gpu::check_cuda(cudaMemcpyAsync(cond.row_mod_ids.data(), h_row_mod_ids.data(),
+                                    h_row_mod_ids.size(),
+                                    cudaMemcpyHostToDevice, stream),
+                    "Upload H3 row_mod_ids");
+  }
   cond.rope_cos = gpu::DeviceBuffer<float>(dev_, h_cos.size());
   cond.rope_sin = gpu::DeviceBuffer<float>(dev_, h_sin.size());
   gpu::check_cuda(cudaMemcpyAsync(cond.rope_cos.data(), h_cos.data(),
@@ -838,13 +1127,13 @@ MiniMaxH3Conditioning MiniMaxH3DiT::prepare_conditioning(
 
 MiniMaxH3DiTWorkspace MiniMaxH3DiT::allocate_workspace(
     cublasHandle_t blas, cudaStream_t stream, int txt_len, int latent_t,
-    int lat_h, int lat_w, int audio_t) {
+    int lat_h, int lat_w, int audio_t, int extra_cond_tokens) {
   gpu::DeviceGuard guard(dev_);
   const int hp = lat_h / cfg_.patch_h;
   const int wp = lat_w / cfg_.patch_w;
   const int audio_tokens = 2 * audio_t;
   const int video_tokens = latent_t * hp * wp;
-  const int S = txt_len + audio_tokens + video_tokens;
+  const int S = txt_len + extra_cond_tokens + audio_tokens + video_tokens;
   const int hidden = cfg_.hidden_size;
   const int inner = cfg_.inner_dim;
   const int ffn = cfg_.ffn_dim;
@@ -911,10 +1200,9 @@ MiniMaxH3DiTWorkspace MiniMaxH3DiT::allocate_workspace(
         dev_, static_cast<std::size_t>(ws.lora_fc2_subchunk) * ffn);
   }
 
-  ws.d_t_v8 = gpu::DeviceBuffer<float>(dev_, 8);
-  ws.d_t_a8 = gpu::DeviceBuffer<float>(dev_, 8);
-  ws.mod_3seg = gpu::DeviceBuffer<__nv_bfloat16>(
-      dev_, static_cast<std::size_t>(3 * 6 * hidden));
+  ws.d_t_4x8 = gpu::DeviceBuffer<float>(dev_, 32);
+  ws.mod_5seg = gpu::DeviceBuffer<__nv_bfloat16>(
+      dev_, static_cast<std::size_t>(5 * 6 * hidden));
   ws.final_shift = gpu::DeviceBuffer<float>(dev_, hidden);
   ws.final_scale = gpu::DeviceBuffer<float>(dev_, hidden);
 
@@ -933,7 +1221,7 @@ MiniMaxH3DiTWorkspace MiniMaxH3DiT::allocate_workspace(
   ws.total_bytes = ws.h_buf.bytes() + ws.tmp_hidden.bytes() +
                    ws.shared_scratch.bytes() + ws.act_i8.bytes() +
                    ws.act_scales.bytes() + ws.lora_mid.bytes() +
-                   ws.lora_fc2_act.bytes() + ws.mod_3seg.bytes() +
+                   ws.lora_fc2_act.bytes() + ws.mod_5seg.bytes() +
                    ws.patch_in_f32.bytes() + ws.patch_emb_f32.bytes() +
                    ws.final_out_f32.bytes();
 
@@ -961,8 +1249,10 @@ void MiniMaxH3DiT::run_block(int /*block_idx*/, const BlockWeights &bw,
                              MiniMaxH3DiTWorkspace &ws) {
   const int S = cond.total_tokens;
   const int S_pad = pad_rows_256(S);
-  const int seg1 = cond.txt_len;
-  const int seg2 = cond.txt_len + cond.audio_tokens;
+  const int seg1 = cond.audio_offset;
+  const int seg2 = cond.video_offset;
+  const std::uint8_t *row_mod_ids =
+      cond.row_mod_ids.empty() ? nullptr : cond.row_mod_ids.data();
   const int hidden = cfg_.hidden_size;
   const int inner = cfg_.inner_dim;
   const int ffn = cfg_.ffn_dim;
@@ -972,25 +1262,25 @@ void MiniMaxH3DiT::run_block(int /*block_idx*/, const BlockWeights &bw,
   const bool has_fc1_lora = has_active_bf16_loras(bw.fc1_loras);
   const bool has_fc2_lora = has_active_bf16_loras(bw.fc2_loras);
 
-  // 1. Evaluate 3-segment AdaLN [3, 6, 5376] BF16.
-  gpu::minimax_h3_adaln_proj_3seg(stream, bw.adaln_w.data(), bw.adaln_b.data(),
-                                  ws.d_t_v8.data(), ws.d_t_a8.data(),
-                                  ws.mod_3seg.data(), hidden);
+  // 1. Evaluate 5-segment AdaLN [5, 6, 5376] BF16.
+  gpu::minimax_h3_adaln_proj_5seg(stream, bw.adaln_w.data(), bw.adaln_b.data(),
+                                  ws.d_t_4x8.data(), ws.mod_5seg.data(),
+                                  hidden);
 
-  // 2. MSA: 3-segment RMSNorm + AdaLN -> ConvRot256 INT8 quant -> W8A8 qkv_proj
+  // 2. MSA: multi-segment RMSNorm + AdaLN -> ConvRot256 INT8 quant -> W8A8 qkv_proj
   if (!has_qkv_lora && hidden == 5376) {
     gpu::fused_rmsnorm_adaln_3seg_convrot256_quant(
-        stream, ws.h_buf.data(), bw.norm1.data(), ws.mod_3seg.data(),
+        stream, ws.h_buf.data(), bw.norm1.data(), ws.mod_5seg.data(),
         ws.act_i8.data(), ws.act_scales.data(), S, hidden, cfg_.norm_eps, seg1,
-        seg2, /*sub_offset=*/0, /*row_offset=*/0, S_pad);
+        seg2, /*sub_offset=*/0, /*row_offset=*/0, S_pad, row_mod_ids);
     gpu::int8_gemm(stream, ws.act_i8.data(), ws.act_scales.data(),
                    bw.qkv_proj.weight.data(), bw.qkv_proj.scale.data(), nullptr,
                    nullptr, nullptr, ws.qkv_buf, S, 3 * inner, hidden);
   } else {
     gpu::minimax_h3_3seg_rmsnorm_adaln(
-        stream, ws.h_buf.data(), bw.norm1.data(), ws.mod_3seg.data(),
+        stream, ws.h_buf.data(), bw.norm1.data(), ws.mod_5seg.data(),
         ws.tmp_hidden.data(), S, hidden, cfg_.norm_eps, seg1, seg2,
-        /*sub_offset=*/0, /*row_offset=*/0);
+        /*sub_offset=*/0, /*row_offset=*/0, row_mod_ids);
     gpu::convrot256_quant_rows(stream, ws.tmp_hidden.data(), ws.act_i8.data(),
                                ws.act_scales.data(), S, hidden, S_pad);
     gpu::int8_gemm(stream, ws.act_i8.data(), ws.act_scales.data(),
@@ -1001,22 +1291,20 @@ void MiniMaxH3DiT::run_block(int /*block_idx*/, const BlockWeights &bw,
   }
 
   // 3. Generic packed-QKV per-head QK RMSNorm + SPLIT_HALF RoPE + D=128 FA2
-  //    (Q/K rows [48..111] are pre-permuted and cos/sin[48..63] = (1, 0),
-  //    yielding exact partial-96 3D MM-RoPE with zero generic FA2 changes).
   gpu::flash_attention_d128_qkv(
       ws.qkv_buf, bw.q_norm.data(), bw.k_norm.data(), cond.rope_cos.data(),
       cond.rope_sin.data(), cfg_.qk_norm_eps, gpu::RopeLayout::SPLIT_HALF,
       ws.attn_out, ws.attn_qkv_scratch, nullptr, 0, S, cfg_.num_heads, stream);
 
-  // 4. out_proj + 3-segment gated residual add
+  // 4. out_proj + multi-segment gated residual add
   gpu::convrot256_quant_rows(stream, ws.attn_out, ws.act_i8.data(),
                              ws.act_scales.data(), S, inner, S_pad);
   if (!has_out_lora && S >= 512 && (hidden & 127) == 0) {
     gpu::int8_gemm_3seg_gated_residual(
         stream, ws.act_i8.data(), ws.act_scales.data(),
         bw.out_proj.weight.data(), bw.out_proj.scale.data(), ws.h_buf.data(),
-        ws.mod_3seg.data(), seg1, seg2, /*gate_offset=*/2 * hidden,
-        /*row_offset=*/0, S, hidden, inner);
+        ws.mod_5seg.data(), seg1, seg2, /*gate_offset=*/2 * hidden,
+        /*row_offset=*/0, S, hidden, inner, row_mod_ids);
   } else {
     gpu::int8_gemm(stream, ws.act_i8.data(), ws.act_scales.data(),
                    bw.out_proj.weight.data(), bw.out_proj.scale.data(), nullptr,
@@ -1025,8 +1313,9 @@ void MiniMaxH3DiT::run_block(int /*block_idx*/, const BlockWeights &bw,
                      ws.tmp_hidden.data(), ws.lora_mid.data(), S, inner,
                      hidden);
     gpu::minimax_h3_3seg_gated_residual_add(
-        stream, ws.h_buf.data(), ws.tmp_hidden.data(), ws.mod_3seg.data(), S,
-        hidden, seg1, seg2, /*gate_offset=*/2 * hidden, /*row_offset=*/0);
+        stream, ws.h_buf.data(), ws.tmp_hidden.data(), ws.mod_5seg.data(), S,
+        hidden, seg1, seg2, /*gate_offset=*/2 * hidden, /*row_offset=*/0,
+        row_mod_ids);
   }
 
   // 5. MLP (chunked when S > mlp_chunk_tokens to cap peak VRAM on long videos)
@@ -1038,17 +1327,17 @@ void MiniMaxH3DiT::run_block(int /*block_idx*/, const BlockWeights &bw,
         ws.h_buf.data() + static_cast<std::size_t>(row_off) * hidden;
     if (!has_fc1_lora && hidden == 5376) {
       gpu::fused_rmsnorm_adaln_3seg_convrot256_quant(
-          stream, h_slice, bw.norm2.data(), ws.mod_3seg.data(),
+          stream, h_slice, bw.norm2.data(), ws.mod_5seg.data(),
           ws.act_i8.data(), ws.act_scales.data(), n_rows, hidden, cfg_.norm_eps,
-          seg1, seg2, /*sub_offset=*/3 * hidden, row_off, n_pad);
+          seg1, seg2, /*sub_offset=*/3 * hidden, row_off, n_pad, row_mod_ids);
       gpu::int8_gemm(stream, ws.act_i8.data(), ws.act_scales.data(),
                      bw.fc1.weight.data(), bw.fc1.scale.data(), nullptr,
                      nullptr, nullptr, ws.mlp_fc1_out, n_rows, 2 * ffn, hidden);
     } else {
       gpu::minimax_h3_3seg_rmsnorm_adaln(
-          stream, h_slice, bw.norm2.data(), ws.mod_3seg.data(),
+          stream, h_slice, bw.norm2.data(), ws.mod_5seg.data(),
           ws.tmp_hidden.data(), n_rows, hidden, cfg_.norm_eps, seg1, seg2,
-          /*sub_offset=*/3 * hidden, row_off);
+          /*sub_offset=*/3 * hidden, row_off, row_mod_ids);
       gpu::convrot256_quant_rows(stream, ws.tmp_hidden.data(), ws.act_i8.data(),
                                  ws.act_scales.data(), n_rows, hidden, n_pad);
       gpu::int8_gemm(stream, ws.act_i8.data(), ws.act_scales.data(),
@@ -1064,8 +1353,9 @@ void MiniMaxH3DiT::run_block(int /*block_idx*/, const BlockWeights &bw,
     if (!has_fc2_lora && n_rows >= 512 && (hidden & 127) == 0) {
       gpu::int8_gemm_3seg_gated_residual(
           stream, ws.act_i8.data(), ws.act_scales.data(), bw.fc2.weight.data(),
-          bw.fc2.scale.data(), h_slice, ws.mod_3seg.data(), seg1, seg2,
-          /*gate_offset=*/5 * hidden, row_off, n_rows, hidden, ffn);
+          bw.fc2.scale.data(), h_slice, ws.mod_5seg.data(), seg1, seg2,
+          /*gate_offset=*/5 * hidden, row_off, n_rows, hidden, ffn,
+          row_mod_ids);
     } else {
       gpu::int8_gemm(stream, ws.act_i8.data(), ws.act_scales.data(),
                      bw.fc2.weight.data(), bw.fc2.scale.data(), nullptr,
@@ -1085,8 +1375,8 @@ void MiniMaxH3DiT::run_block(int /*block_idx*/, const BlockWeights &bw,
         }
       }
       gpu::minimax_h3_3seg_gated_residual_add(
-          stream, h_slice, ws.tmp_hidden.data(), ws.mod_3seg.data(), n_rows,
-          hidden, seg1, seg2, /*gate_offset=*/5 * hidden, row_off);
+          stream, h_slice, ws.tmp_hidden.data(), ws.mod_5seg.data(), n_rows,
+          hidden, seg1, seg2, /*gate_offset=*/5 * hidden, row_off, row_mod_ids);
     }
   }
 }
@@ -1102,27 +1392,39 @@ void MiniMaxH3DiT::forward_step(cublasHandle_t blas, cudaStream_t stream,
   gpu::DeviceGuard guard(dev_);
   const int hidden = cfg_.hidden_size;
   const int txt_len = cond.txt_len;
+  const int cond_tokens = cond.cond_tokens;
   const int audio_tokens = cond.audio_tokens;
   const int video_tokens = cond.video_tokens;
 
-  // 1. Upload interpolated AdaLN curve coordinates for t_v = 1 - sigma_v, t_a = 1 - sigma_a.
-  float h_tv8[8];
-  float h_ta8[8];
-  eval_adaln_curve(1.0F - sigma_v, h_tv8);
-  eval_adaln_curve(1.0F - sigma_a, h_ta8);
-  gpu::check_cuda(cudaMemcpyAsync(ws.d_t_v8.data(), h_tv8, sizeof(h_tv8),
+  // 1. Upload interpolated AdaLN curve coordinates for [t_v, t_a, t_cond_v, t_cond_a].
+  const float t_v = 1.0F - sigma_v;
+  const float t_a = 1.0F - sigma_a;
+  float h_t4x8[32];
+  eval_adaln_curve(t_v, h_t4x8 + 0);
+  eval_adaln_curve(t_a, h_t4x8 + 8);
+  eval_adaln_curve(std::max(t_v, 0.999F), h_t4x8 + 16);
+  eval_adaln_curve(std::max(t_a, 1.0F), h_t4x8 + 24);
+  gpu::check_cuda(cudaMemcpyAsync(ws.d_t_4x8.data(), h_t4x8, sizeof(h_t4x8),
                                   cudaMemcpyHostToDevice, stream),
-                  "Upload H3 t_v8");
-  gpu::check_cuda(cudaMemcpyAsync(ws.d_t_a8.data(), h_ta8, sizeof(h_ta8),
-                                  cudaMemcpyHostToDevice, stream),
-                  "Upload H3 t_a8");
+                  "Upload H3 t_4x8");
 
-  // 2. Embed & pack sequence: [text | audio | video] into ws.h_buf [S, 5376] BF16.
+  // 2. Embed & pack sequence: [text | cond_embeds | audio | video] into ws.h_buf.
   gpu::check_cuda(cudaMemcpyAsync(ws.h_buf.data(), cond.txt_cond.data(),
                                   static_cast<std::size_t>(txt_len) * hidden *
                                       sizeof(__nv_bfloat16),
                                   cudaMemcpyDeviceToDevice, stream),
                   "Copy H3 text tokens");
+
+  if (cond_tokens > 0) {
+    gpu::check_cuda(
+        cudaMemcpyAsync(ws.h_buf.data() +
+                            static_cast<std::size_t>(txt_len) * hidden,
+                        cond.cond_embeds.data(),
+                        static_cast<std::size_t>(cond_tokens) * hidden *
+                            sizeof(__nv_bfloat16),
+                        cudaMemcpyDeviceToDevice, stream),
+        "Copy H3 cond/ref tokens");
+  }
 
   if (audio_tokens > 0) {
     gpu::minimax_h3_audio_pack(stream, audio_latent_f32, ws.patch_in_f32.data(),
@@ -1133,7 +1435,7 @@ void MiniMaxH3DiT::forward_step(cublasHandle_t blas, cudaStream_t stream,
                                cfg_.audio_latent_ch, hidden);
     gpu::cast_f32_to_bf16(
         stream, ws.patch_emb_f32.data(),
-        ws.h_buf.data() + static_cast<std::size_t>(txt_len) * hidden,
+        ws.h_buf.data() + static_cast<std::size_t>(cond.audio_offset) * hidden,
         static_cast<std::size_t>(audio_tokens) * hidden);
   }
 
@@ -1146,8 +1448,7 @@ void MiniMaxH3DiT::forward_step(cublasHandle_t blas, cudaStream_t stream,
                              cfg_.video_patch_dim, hidden);
   gpu::cast_f32_to_bf16(
       stream, ws.patch_emb_f32.data(),
-      ws.h_buf.data() +
-          static_cast<std::size_t>(txt_len + audio_tokens) * hidden,
+      ws.h_buf.data() + static_cast<std::size_t>(cond.video_offset) * hidden,
       static_cast<std::size_t>(video_tokens) * hidden);
 
   // 3. Run 50 DiT blocks (blocks [0..resident_blocks_) directly from GPU,
@@ -1199,10 +1500,9 @@ void MiniMaxH3DiT::forward_step(cublasHandle_t blas, cudaStream_t stream,
   // 4. FinalLayer: video stream (t_v) + audio stream (t_a), both FP32 heads.
   {
     const __nv_bfloat16 *video_h =
-        ws.h_buf.data() +
-        static_cast<std::size_t>(txt_len + audio_tokens) * hidden;
+        ws.h_buf.data() + static_cast<std::size_t>(cond.video_offset) * hidden;
     gpu::minimax_h3_final_adaln_proj(stream, final_adaln_w_.data(),
-                                     final_adaln_b_.data(), ws.d_t_v8.data(),
+                                     final_adaln_b_.data(), ws.d_t_4x8.data(),
                                      ws.final_shift.data(),
                                      ws.final_scale.data(), hidden);
     gpu::minimax_h3_final_norm_modulate_f32(
@@ -1221,9 +1521,10 @@ void MiniMaxH3DiT::forward_step(cublasHandle_t blas, cudaStream_t stream,
 
   if (audio_tokens > 0 && audio_vel_out_f32 != nullptr) {
     const __nv_bfloat16 *audio_h =
-        ws.h_buf.data() + static_cast<std::size_t>(txt_len) * hidden;
+        ws.h_buf.data() + static_cast<std::size_t>(cond.audio_offset) * hidden;
     gpu::minimax_h3_final_adaln_proj(stream, final_adaln_w_.data(),
-                                     final_adaln_b_.data(), ws.d_t_a8.data(),
+                                     final_adaln_b_.data(),
+                                     ws.d_t_4x8.data() + 8,
                                      ws.final_shift.data(),
                                      ws.final_scale.data(), hidden);
     gpu::minimax_h3_final_norm_modulate_f32(

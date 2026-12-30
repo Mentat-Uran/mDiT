@@ -16,18 +16,18 @@ void minimax_h3_f32_linear(cublasHandle_t blas, cudaStream_t stream,
                            const float *bias_f32, float *out_f32, int rows,
                            int in_features, int out_features);
 
-// Evaluate pruned AdaLN curve projection for the 3 active T2VA segments:
-//   seg 0 (text,  tag=1, t=t_v),
-//   seg 1 (audio, tag=2, t=t_a),
-//   seg 2 (video, tag=0, t=t_v).
+// Evaluate pruned AdaLN curve projection for the 5 active MiniMax H3 segments:
+//   seg 0 (text,        tag=1, t=t_v),
+//   seg 1 (audio,       tag=2, t=t_a),
+//   seg 2 (video/vis,   tag=0, t=t_v),
+//   seg 3 (cond/ref v,  tag=0, t=t_cond_v),
+//   seg 4 (cond/ref a,  tag=2, t=t_cond_a).
 // `w_f16`: [3 * 6 * hidden, 8] F16, `b_f16`: [3 * 6 * hidden] F16.
-// `t_v_8`, `t_a_8`: 8-float curve coordinates on device.
-// Writes `out_bf16`: [3, 6 * hidden] BF16 (order: shift_msa, scale_msa,
-// gate_msa, shift_mlp, scale_mlp, gate_mlp per segment).
-void minimax_h3_adaln_proj_3seg(cudaStream_t stream, const __half *w_f16,
-                                const __half *b_f16, const float *t_v_8,
-                                const float *t_a_8, __nv_bfloat16 *out_bf16,
-                                int hidden);
+// `t_4x8`: 4 * 8 floats on device [t_v, t_a, t_cond_v, t_cond_a].
+// Writes `out_bf16`: [5, 6 * hidden] BF16.
+void minimax_h3_adaln_proj_5seg(cudaStream_t stream, const __half *w_f16,
+                                const __half *b_f16, const float *t_4x8,
+                                __nv_bfloat16 *out_bf16, int hidden);
 
 // Evaluate FinalLayer AdaLN projection [2 * hidden, 8] F16 for one timestep
 // coordinate `t_8` -> `out_shift_f32 [hidden]`, `out_scale_f32 [hidden]`.
@@ -36,24 +36,22 @@ void minimax_h3_final_adaln_proj(cudaStream_t stream, const __half *w_f16,
                                  float *out_shift_f32, float *out_scale_f32,
                                  int hidden);
 
-// 3-segment RMSNorm + AdaLN modulation -> BF16 [rows, hidden]:
-//   For global row `g = row_offset + r`, selects seg = (g < seg1 ? 0 : g < seg2 ? 1 : 2),
-//   then out[r, c] = rmsnorm(x[r], norm_w, eps)[c] * (1 + scale[seg, c]) + shift[seg, c].
-// `mod_3seg` layout: [3, 6 * hidden] BF16; `sub_offset` is 0 for MSA or 3*hidden for MLP.
+// Multi-segment RMSNorm + AdaLN modulation -> BF16 [rows, hidden]:
+//   When `row_mod_ids != nullptr`, `seg = row_mod_ids[row_offset + r]` (0..4);
+//   otherwise `seg = (g < seg1 ? 0 : g < seg2 ? 1 : 2)`.
 void minimax_h3_3seg_rmsnorm_adaln(
     cudaStream_t stream, const __nv_bfloat16 *x_bf16,
-    const __nv_bfloat16 *norm_w, const __nv_bfloat16 *mod_3seg,
+    const __nv_bfloat16 *norm_w, const __nv_bfloat16 *mod_5seg,
     __nv_bfloat16 *out_bf16, int rows, int hidden, float eps, int seg1,
-    int seg2, int sub_offset, int row_offset = 0);
+    int seg2, int sub_offset, int row_offset = 0,
+    const std::uint8_t *row_mod_ids = nullptr);
 
-// 3-segment gated residual add in-place on `x_bf16[rows, hidden]`:
-//   x[r, c] += residual[r, c] * gate[seg(row_offset + r), c].
-// `gate_offset` is 2*hidden for MSA gate or 5*hidden for MLP gate.
+// Multi-segment gated residual add in-place on `x_bf16[rows, hidden]`.
 void minimax_h3_3seg_gated_residual_add(
     cudaStream_t stream, __nv_bfloat16 *x_bf16,
-    const __nv_bfloat16 *residual_bf16, const __nv_bfloat16 *mod_3seg,
+    const __nv_bfloat16 *residual_bf16, const __nv_bfloat16 *mod_5seg,
     int rows, int hidden, int seg1, int seg2, int gate_offset,
-    int row_offset = 0);
+    int row_offset = 0, const std::uint8_t *row_mod_ids = nullptr);
 
 // Split packed QKV [tokens, 3 * num_heads * 128] into contiguous Q, K, V
 // [tokens, num_heads * 128], applying per-head 128-dim RMSNorm (q_norm, k_norm)

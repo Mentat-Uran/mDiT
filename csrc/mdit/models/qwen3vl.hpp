@@ -49,6 +49,22 @@ struct Qwen3VLConfig {
   }
 };
 
+struct Qwen3VLVisualItem {
+  // Packed RGB8 frames: [frames, height, width, 3].
+  // `frames == 1` for a single image (repeated to temporal_patch_size=2),
+  // `frames == 2` for a 2-frame video block (ref2va).
+  std::vector<std::uint8_t> rgb8;
+  int frames = 1;
+  int width = 0;
+  int height = 0;
+};
+
+struct Qwen3VLMultimodalOutput {
+  gpu::DeviceBuffer<__nv_bfloat16> hidden; // [seq_len, hidden_size] BF16
+  std::vector<std::uint8_t> token_tags;    // [seq_len]: 0 = vision, 1 = text
+  int seq_len = 0;
+};
+
 class Qwen3VLEncoder {
 public:
   Qwen3VLEncoder(DeviceId dev, cudaStream_t stream,
@@ -66,6 +82,16 @@ public:
   gpu::DeviceBuffer<__nv_bfloat16>
   encode(cudaStream_t stream, std::span<const std::int32_t> token_ids,
          int strip_prefix, int valid_len = -1);
+
+  // Multimodal MiniMax H3 encode (NVFP4-AWQ 32B): expands each `151655`
+  // (<|image_pad|>) token in `token_ids` with the corresponding visual item's
+  // Qwen3-VL ViT + DeepStack embeddings, runs interleaved 3D M-RoPE through
+  // the 50-layer LM, and returns [seq_len, hidden] BF16 + per-token modality
+  // tags (0 on <|vision_start|>..vision..<|vision_end|>, 1 on text).
+  Qwen3VLMultimodalOutput
+  encode_multimodal(cudaStream_t stream,
+                    std::span<const std::int32_t> token_ids,
+                    const std::vector<Qwen3VLVisualItem> &visuals);
 
   // Autoregressive text generation (prefill + KV-cached M=1 FP8 GEMV decode).
   // Reuses any resident layers and temporarily loads missing tail layers /
@@ -113,6 +139,12 @@ private:
   encode_nvfp4_streaming(cudaStream_t stream,
                          std::span<const std::int32_t> token_ids,
                          int strip_prefix, int valid_len);
+  gpu::DeviceBuffer<__nv_bfloat16> encode_nvfp4_streaming_embeds(
+      cudaStream_t stream, gpu::DeviceBuffer<__nv_bfloat16> x, int seq_len,
+      int strip_prefix, int valid_len, const float *custom_rope_cos,
+      const float *custom_rope_sin, const int *d_visual_indices,
+      int num_visual_tokens,
+      const std::array<const __nv_bfloat16 *, 3> &deepstack_ptrs);
 
   DeviceId dev_;
   Qwen3VLConfig cfg_;
