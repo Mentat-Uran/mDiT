@@ -854,6 +854,7 @@ impl LoadedRecipe for Krea2T2ILoaded {
             png_compress: p.png_compress,
             jpeg_quality: p.jpeg_quality,
             images,
+            videos: Vec::new(),
             timings,
             resolved_params: serde_json::to_value(&p)?,
         })

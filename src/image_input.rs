@@ -15,19 +15,36 @@ pub struct LoadedImage {
 
 fn safe_contained_filename(dir: &Path, filename: &str) -> Result<PathBuf> {
     if filename.is_empty()
-        || filename.contains('/')
         || filename.contains('\\')
         || filename.contains("..")
-        || filename.starts_with('.')
         || filename.contains('\0')
+        || filename.contains(':')
+    {
+        bail!("Invalid gallery image filename: {filename}");
+    }
+    let parts: Vec<&str> = filename.split('/').collect();
+    if parts.len() > 2
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || p.starts_with('.') || *p == "..")
     {
         bail!("Invalid gallery image filename: {filename}");
     }
     let root = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-    let dest = root.join(filename);
-    if dest.parent() != Some(root.as_path()) {
-        bail!("Gallery image path escapes output directory: {filename}");
-    }
+    let dest = if parts.len() == 1 {
+        let d = root.join(parts[0]);
+        if d.parent() != Some(root.as_path()) {
+            bail!("Gallery image path escapes output directory: {filename}");
+        }
+        d
+    } else {
+        let sub = root.join(parts[0]);
+        let d = sub.join(parts[1]);
+        if d.parent() != Some(sub.as_path()) || sub.parent() != Some(root.as_path()) {
+            bail!("Gallery image path escapes output directory: {filename}");
+        }
+        d
+    };
     if !dest.is_file() {
         bail!("Gallery image not found: {filename}");
     }
@@ -161,6 +178,17 @@ mod tests {
         // Local filesystem path rejected when allow_local_paths == false
         assert!(decode_image_spec("/etc/hosts", None, false).is_err());
         assert!(decode_image_spec("output:../secret.png", Some(Path::new(".")), false).is_err());
+        assert!(decode_image_spec("output:a/b/c.png", Some(Path::new(".")), false).is_err());
+
+        // 1-level nested batch subfolder image reference works cleanly
+        let tmp = std::env::temp_dir().join(format!("mdit_img_ref_{}", std::process::id()));
+        let sub = tmp.join("batch_01");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("01_s1.png"), &png).unwrap();
+        let nested = decode_image_spec("output:batch_01/01_s1.png", Some(&tmp), false)
+            .expect("decode nested batch output image");
+        assert_eq!((nested.orig_width, nested.orig_height), (32, 24));
+        let _ = fs::remove_dir_all(&tmp);
 
         // Aspect-preserving resize to ~1MP aligned to 16
         let (rw, rh, buf) = resize_by_megapixels_rgb8(&loaded.img, 0.0625, 16);

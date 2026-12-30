@@ -57,6 +57,14 @@ impl MditRequestFile {
             models: self.models.clone(),
         }
     }
+
+    pub fn write_to_dir(&self, dir: &Path) -> Result<PathBuf> {
+        let dest = dir.join("request.json");
+        let text = serde_json::to_string_pretty(self)?;
+        fs::write(&dest, text)
+            .with_context(|| format!("write request JSON {}", dest.display()))?;
+        Ok(dest)
+    }
 }
 
 pub fn default_models_dir() -> PathBuf {
@@ -171,7 +179,13 @@ pub struct ScannedModels {
 
 pub fn scan_models_dir(models_dir: &Path) -> ScannedModels {
     let mut categories = serde_json::Map::new();
-    for cat in ["diffusion_models", "text_encoders", "vae", "loras"] {
+    for cat in [
+        "diffusion_models",
+        "text_encoders",
+        "vae",
+        "loras",
+        "latent_upscale_models",
+    ] {
         categories.insert(cat.to_string(), json!(scan_category(models_dir, cat)));
     }
     ScannedModels {

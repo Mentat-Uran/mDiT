@@ -1,13 +1,15 @@
 use crate::ffi::core::{ffi as core_ffi, SendLlmSessionHandle};
-use crate::gallery_db::{GalleryDb, ImageAnnotation};
 use crate::prompt_assist::{
     run_prompt_assist_session, run_prompt_assist_with, PromptAssistMode, PromptAssistOptions,
 };
-use crate::recipes::{is_cancelled_err, GenerateContext, LoadedRecipe, RecipeRegistry};
+use crate::ratings::{self, ImageAnnotation};
+use crate::recipes::{
+    is_cancelled_err, GenerateContext, LoadedRecipe, RecipeRegistry, StoryboardPlan,
+};
 use crate::request::{resolve_model_path, scan_models_dir, LoadRecipeRequest, MditRequestFile};
 
 use anyhow::{bail, Result};
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
@@ -31,6 +33,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncRead, AsyncSeekExt};
 use tokio::sync::{broadcast, mpsc, Mutex as AsyncMutex, Notify, Semaphore};
 use tower_http::cors::{Any, CorsLayer};
 
@@ -38,6 +41,8 @@ const DEFAULT_THUMB_SIZE: u32 = 160;
 const MIN_THUMB_SIZE: u32 = 32;
 const MAX_THUMB_SIZE: u32 = 512;
 const THUMB_JPEG_QUALITY: u8 = 82;
+const POSTER_JPEG_QUALITY: u8 = 90;
+const FILE_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const THUMB_CACHE_MAX_ENTRIES: usize = 1024;
 const THUMB_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 const THUMB_MAX_CONCURRENT_DECODES: usize = 4;
@@ -53,6 +58,8 @@ const SUPPORTED_EXTS: &[(&str, &str)] = &[
     ("jpg", "image/jpeg"),
     ("jpeg", "image/jpeg"),
     ("webp", "image/webp"),
+    ("mp4", "video/mp4"),
+    ("mkv", "video/x-matroska"),
 ];
 
 const PATH_SEGMENT_SET: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.');
@@ -63,6 +70,20 @@ fn mime_for_image_ext(ext: &str) -> Option<&'static str> {
         .iter()
         .find(|(e, _)| *e == lower)
         .map(|(_, m)| *m)
+}
+
+fn is_sidecar_preview_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".poster.jpg") || lower.ends_with(".thumb.jpg")
+}
+
+fn mime_for_output_path(path: &Path) -> Option<&'static str> {
+    let name = path.file_name().and_then(|s| s.to_str())?;
+    if is_sidecar_preview_name(name) {
+        return None;
+    }
+    let ext = path.extension().and_then(|e| e.to_str())?;
+    mime_for_image_ext(ext)
 }
 
 fn encode_url_segment(name: &str) -> String {
@@ -76,6 +97,7 @@ fn safe_output_path(output_dir: &Path, filename: &str) -> std::result::Result<Pa
         || filename.contains("..")
         || filename.starts_with('.')
         || filename.contains('\0')
+        || filename.contains(':')
     {
         return Err("Invalid filename.".to_string());
     }
@@ -89,10 +111,170 @@ fn safe_output_path(output_dir: &Path, filename: &str) -> std::result::Result<Pa
     Ok(dest)
 }
 
+/// Validates either a root output file (`foo.png`) or a 1-level storyboard folder file
+/// (`my_storyboard/shot_01.mp4`), returning `(canonical_abs_path, normalized_rel_name)`.
+fn safe_output_rel_path(
+    output_dir: &Path,
+    filename: &str,
+) -> std::result::Result<(PathBuf, String), String> {
+    if filename.is_empty()
+        || filename.contains('\\')
+        || filename.contains("..")
+        || filename.contains('\0')
+        || filename.contains(':')
+        || filename.starts_with('/')
+        || filename.ends_with('/')
+    {
+        return Err("Invalid filename.".to_string());
+    }
+    let parts: Vec<&str> = filename.split('/').collect();
+    if parts.is_empty() || parts.len() > 2 {
+        return Err("Invalid filename.".to_string());
+    }
+    for seg in &parts {
+        if seg.is_empty() || *seg == "." || *seg == ".." || seg.starts_with('.') {
+            return Err("Invalid filename.".to_string());
+        }
+    }
+    let root = output_dir
+        .canonicalize()
+        .unwrap_or_else(|_| output_dir.to_path_buf());
+    if parts.len() == 1 {
+        let dest = root.join(parts[0]);
+        if dest.parent() != Some(root.as_path()) {
+            return Err("Resolved path escapes output directory.".to_string());
+        }
+        Ok((dest, parts[0].to_string()))
+    } else {
+        let sub = root.join(parts[0]);
+        let dest = sub.join(parts[1]);
+        if dest.parent() != Some(sub.as_path()) || sub.parent() != Some(root.as_path()) {
+            return Err("Resolved path escapes output directory.".to_string());
+        }
+        Ok((dest, format!("{}/{}", parts[0], parts[1])))
+    }
+}
+
+fn build_output_folder_name(
+    save_name: Option<&str>,
+    prefix: &str,
+    ts: &str,
+    short_id: &str,
+    fallback_stem: &str,
+) -> String {
+    match save_name {
+        Some(name) if !name.trim().is_empty() && !name.eq_ignore_ascii_case("auto") => {
+            let stem = Path::new(name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(fallback_stem);
+            let cleaned: String = stem
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .collect();
+            if cleaned.is_empty() {
+                format!("{prefix}_{ts}_{short_id}")
+            } else {
+                format!("{cleaned}_{ts}_{short_id}")
+            }
+        }
+        _ => format!("{prefix}_{ts}_{short_id}"),
+    }
+}
+
+fn cleanup_empty_output_subdir(output_dir: &Path, deleted_file: &Path) {
+    let root = output_dir
+        .canonicalize()
+        .unwrap_or_else(|_| output_dir.to_path_buf());
+    let Some(parent) = deleted_file.parent() else {
+        return;
+    };
+    if parent == root.as_path() || parent.parent() != Some(root.as_path()) {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(parent) else {
+        return;
+    };
+    let mut has_media = false;
+    let mut leftover_helpers: Vec<PathBuf> = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            return;
+        }
+        if mime_for_output_path(&p).is_some() {
+            has_media = true;
+            break;
+        }
+        leftover_helpers.push(p);
+    }
+    if !has_media {
+        for p in leftover_helpers {
+            let _ = fs::remove_file(p);
+        }
+        let _ = fs::remove_dir(parent);
+    }
+}
+
 fn meta_path_for(img_path: &Path) -> PathBuf {
     let mut name = img_path.file_name().unwrap_or_default().to_os_string();
     name.push(".meta.json");
     img_path.with_file_name(name)
+}
+
+pub fn poster_path_for(video_path: &Path) -> PathBuf {
+    let mut name = video_path.file_name().unwrap_or_default().to_os_string();
+    name.push(".poster.jpg");
+    video_path.with_file_name(name)
+}
+
+pub fn thumb_path_for(video_path: &Path) -> PathBuf {
+    let mut name = video_path.file_name().unwrap_or_default().to_os_string();
+    name.push(".thumb.jpg");
+    video_path.with_file_name(name)
+}
+
+fn write_sidecar_atomic(dest: &Path, bytes: &[u8]) {
+    let mut tmp_name = dest.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(format!(".tmp.{}", std::process::id()));
+    let tmp_path = dest.with_file_name(tmp_name);
+    if fs::write(&tmp_path, bytes).is_ok() && fs::rename(&tmp_path, dest).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+}
+
+/// Immediately extract and persist full-resolution frame-0 `.poster` and
+/// 160x160 `.thumb` sidecars for a newly generated video so gallery/player
+/// loads never have to re-decode the MP4 on demand.
+pub fn write_video_preview_sidecars(
+    video_path: &Path,
+    rgb_u8: &[u8],
+    width: u32,
+    height: u32,
+) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    let frame0_len = (width as usize) * (height as usize) * 3;
+    if frame0_len == 0 || rgb_u8.len() < frame0_len {
+        return (None, None);
+    }
+    let frame0 = &rgb_u8[..frame0_len];
+    let poster = encode_image_bytes(frame0, width, height, "jpeg", 1, POSTER_JPEG_QUALITY, None)
+        .ok()
+        .map(|(b, _)| b);
+    let thumb = encode_square_thumbnail_from_rgb(
+        frame0.to_vec(),
+        width,
+        height,
+        DEFAULT_THUMB_SIZE,
+    )
+    .ok();
+    if let Some(ref p) = poster {
+        write_sidecar_atomic(&poster_path_for(video_path), p);
+    }
+    if let Some(ref t) = thumb {
+        write_sidecar_atomic(&thumb_path_for(video_path), t);
+    }
+    (poster, thumb)
 }
 
 fn file_basename(p: &Path) -> String {
@@ -310,24 +492,6 @@ fn format_err_chain(err: &anyhow::Error) -> String {
     format!("{err:#}")
 }
 
-fn make_indexed_filename(base: &str, batch_idx: u32, img_idx: usize, multi_batch: bool, multi_img: bool) -> String {
-    if !multi_batch && !multi_img {
-        return base.to_string();
-    }
-    let suffix = if multi_batch && multi_img {
-        format!("_b{batch_idx}_{img_idx}")
-    } else if multi_img {
-        format!("_{img_idx}")
-    } else {
-        format!("_b{batch_idx}")
-    };
-    let p = Path::new(base);
-    match (p.file_stem().and_then(|s| s.to_str()), p.extension().and_then(|s| s.to_str())) {
-        (Some(stem), Some(ext)) => format!("{stem}{suffix}.{ext}"),
-        _ => format!("{base}{suffix}"),
-    }
-}
-
 impl GenerateApiBody {
     fn validate_envelope(&self) -> std::result::Result<(), String> {
         if self.recipe.trim().is_empty() {
@@ -518,7 +682,7 @@ pub struct ServerState {
     pub device_id: i32,
     pub models_dir: PathBuf,
     pub output_dir: Option<PathBuf>,
-    gallery_db: Option<StdMutex<GalleryDb>>,
+    ratings_lock: StdMutex<()>,
     gpu_slot: AsyncMutex<Option<Arc<dyn LoadedRecipe>>>,
     cached_llm: StdMutex<Option<CachedLlm>>,
     snapshot: RwLock<Option<LoadedSnapshot>>,
@@ -547,33 +711,6 @@ impl ServerState {
             }
             None => None,
         };
-        let gallery_db = match output_dir {
-            Some(ref dir) => {
-                let mut db = GalleryDb::open(dir)?;
-                let mut existing = HashSet::new();
-                if let Ok(read_dir) = fs::read_dir(dir) {
-                    for entry in read_dir.flatten() {
-                        let p = entry.path();
-                        if p.is_file()
-                            && p.extension()
-                                .and_then(|e| e.to_str())
-                                .and_then(mime_for_image_ext)
-                                .is_some()
-                        {
-                            existing.insert(file_basename(&p));
-                        }
-                    }
-                }
-                let pruned = db.prune_missing(&existing).unwrap_or(0);
-                if pruned > 0 {
-                    println!(
-                        "[mdit-server] pruned {pruned} stale record(s) from rating.sqlite3"
-                    );
-                }
-                Some(StdMutex::new(db))
-            }
-            None => None,
-        };
         let models_dir = models_dir.canonicalize().unwrap_or(models_dir);
         let (ws_broadcast, _) = broadcast::channel(64);
         Ok(Self {
@@ -581,7 +718,7 @@ impl ServerState {
             device_id,
             models_dir,
             output_dir,
-            gallery_db,
+            ratings_lock: StdMutex::new(()),
             gpu_slot: AsyncMutex::new(None),
             cached_llm: StdMutex::new(None),
             snapshot: RwLock::new(None),
@@ -1119,20 +1256,13 @@ impl ServerState {
         let Ok(read_dir) = fs::read_dir(dir) else {
             return Vec::new();
         };
-        let mut entries: Vec<(u128, PathBuf, &'static str, u64)> = Vec::new();
-        for entry in read_dir.flatten() {
-            let p = entry.path();
-            if !p.is_file() {
-                continue;
-            }
-            let Some(ext) = p.extension().and_then(|e| e.to_str()) else {
-                continue;
-            };
-            let Some(mime) = mime_for_image_ext(ext) else {
-                continue;
+        let mut entries: Vec<(u128, PathBuf, String, &'static str, u64)> = Vec::new();
+        let mut collect_file = |p: PathBuf, rel_name: String| {
+            let Some(mime) = mime_for_output_path(&p) else {
+                return;
             };
             let Ok(meta) = p.metadata() else {
-                continue;
+                return;
             };
             let mtime_ms = meta
                 .modified()
@@ -1140,43 +1270,110 @@ impl ServerState {
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map(|d| d.as_millis())
                 .unwrap_or(0);
-            entries.push((mtime_ms, p, mime, meta.len()));
+            entries.push((mtime_ms, p, rel_name, mime, meta.len()));
+        };
+
+        for entry in read_dir.flatten() {
+            let p = entry.path();
+            let base = file_basename(&p);
+            if base.starts_with('.') {
+                continue;
+            }
+            if p.is_file() {
+                collect_file(p, base);
+            } else if p.is_dir() {
+                if let Ok(sub_rd) = fs::read_dir(&p) {
+                    for sub_entry in sub_rd.flatten() {
+                        let sp = sub_entry.path();
+                        if !sp.is_file() {
+                            continue;
+                        }
+                        let sname = file_basename(&sp);
+                        if sname.starts_with('.') {
+                            continue;
+                        }
+                        collect_file(sp, format!("{base}/{sname}"));
+                    }
+                }
+            }
         }
         entries.sort_by(|a, b| b.0.cmp(&a.0));
 
-        let annotations: HashMap<String, ImageAnnotation> = self
-            .gallery_db
-            .as_ref()
-            .and_then(|m| m.lock().ok())
-            .and_then(|db| db.load_all().ok())
-            .unwrap_or_default();
+        let annotations: HashMap<String, ImageAnnotation> = {
+            let _guard = self.ratings_lock.lock().ok();
+            ratings::load_all(dir)
+        };
 
         entries
             .into_iter()
-            .map(|(mtime_ms, p, mime, size_bytes)| {
-                let name = file_basename(&p);
-                let dims = image::image_dimensions(&p).ok();
-                let meta: Option<Value> = crate::image_meta::read_embedded_metadata(&p).or_else(|| {
-                    fs::read_to_string(meta_path_for(&p))
-                        .ok()
-                        .and_then(|s| serde_json::from_str(&s).ok())
+            .map(|(mtime_ms, p, name, mime, size_bytes)| {
+                let is_video = mime.starts_with("video/");
+                let dims = if is_video {
+                    None
+                } else {
+                    image::image_dimensions(&p).ok()
+                };
+                let meta: Option<Value> = crate::image_meta::read_embedded_metadata(&p)
+                    .or_else(|| {
+                        fs::read_to_string(meta_path_for(&p))
+                            .ok()
+                            .and_then(|s| serde_json::from_str(&s).ok())
+                    });
+                let width = dims.map(|d| d.0).or_else(|| {
+                    meta.as_ref().and_then(|m| {
+                        m.get("width")
+                            .or_else(|| m.get("params").and_then(|pr| pr.get("width")))
+                            .and_then(|v| v.as_u64())
+                            .map(|v| v as u32)
+                    })
                 });
+                let height = dims.map(|d| d.1).or_else(|| {
+                    meta.as_ref().and_then(|m| {
+                        m.get("height")
+                            .or_else(|| m.get("params").and_then(|pr| pr.get("height")))
+                            .and_then(|v| v.as_u64())
+                            .map(|v| v as u32)
+                    })
+                });
+                let frames = meta.as_ref().and_then(|m| m.get("frames").and_then(|v| v.as_u64()));
+                let fps = meta.as_ref().and_then(|m| m.get("fps").and_then(|v| v.as_u64()));
+                let duration_sec = meta
+                    .as_ref()
+                    .and_then(|m| m.get("duration_sec").and_then(|v| v.as_f64()));
                 let ann = annotations.get(&name).copied().unwrap_or_default();
                 let encoded = encode_url_segment(&name);
                 let mtime_u64 = mtime_ms as u64;
-                json!({
+                let mut obj = json!({
                     "filename": name,
                     "url": format!("/v1/outputs/{encoded}"),
                     "thumb_url": format!("/v1/outputs/{encoded}?thumb={DEFAULT_THUMB_SIZE}&v={mtime_u64}"),
                     "mime_type": mime,
                     "size_bytes": size_bytes,
-                    "width": dims.map(|d| d.0),
-                    "height": dims.map(|d| d.1),
+                    "width": width,
+                    "height": height,
                     "modified_ms": mtime_u64,
                     "favorite": ann.favorite,
                     "rating": ann.rating,
                     "meta": meta,
-                })
+                });
+                if let Some(map) = obj.as_object_mut() {
+                    if mime.starts_with("video/") {
+                        map.insert(
+                            "poster_url".into(),
+                            json!(format!("/v1/outputs/{encoded}?poster=1&v={mtime_u64}")),
+                        );
+                    }
+                    if let Some(f) = frames {
+                        map.insert("frames".into(), json!(f));
+                    }
+                    if let Some(r) = fps {
+                        map.insert("fps".into(), json!(r));
+                    }
+                    if let Some(d) = duration_sec {
+                        map.insert("duration_sec".into(), json!(d));
+                    }
+                }
+                obj
             })
             .collect()
     }
@@ -1191,12 +1388,9 @@ impl ServerState {
                 "Output directory is not configured.".into(),
             ));
         };
-        let dest = safe_output_path(dir, filename).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-        let ext = dest
-            .extension()
-            .and_then(|e| e.to_str())
-            .ok_or_else(|| (StatusCode::NOT_FOUND, format!("Output not found: {filename}")))?;
-        let mime = mime_for_image_ext(ext)
+        let (dest, safe_name) =
+            safe_output_rel_path(dir, filename).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        let mime = mime_for_output_path(&dest)
             .ok_or_else(|| (StatusCode::NOT_FOUND, format!("Output not found: {filename}")))?;
         let md = fs::metadata(&dest)
             .map_err(|_| (StatusCode::NOT_FOUND, format!("Output not found: {filename}")))?;
@@ -1210,7 +1404,7 @@ impl ServerState {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
         Ok(OutputFileMeta {
-            safe_name: file_basename(&dest),
+            safe_name,
             path: dest,
             mime,
             size_bytes: md.len(),
@@ -1238,12 +1432,9 @@ impl ServerState {
                 "Output directory is not configured.".into(),
             ));
         };
-        let dest = safe_output_path(dir, filename).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-        let ext = dest
-            .extension()
-            .and_then(|e| e.to_str())
-            .ok_or_else(|| (StatusCode::NOT_FOUND, format!("Output not found: {filename}")))?;
-        if mime_for_image_ext(ext).is_none() || !dest.is_file() {
+        let (dest, safe_name) =
+            safe_output_rel_path(dir, filename).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        if mime_for_output_path(&dest).is_none() || !dest.is_file() {
             return Err((StatusCode::NOT_FOUND, format!("Output not found: {filename}")));
         }
         fs::remove_file(&dest)
@@ -1252,14 +1443,20 @@ impl ServerState {
         if mp.is_file() {
             let _ = fs::remove_file(mp);
         }
-        let safe_name = file_basename(&dest);
+        let pp = poster_path_for(&dest);
+        if pp.is_file() {
+            let _ = fs::remove_file(pp);
+        }
+        let tp = thumb_path_for(&dest);
+        if tp.is_file() {
+            let _ = fs::remove_file(tp);
+        }
+        if let Ok(_guard) = self.ratings_lock.lock() {
+            let _ = ratings::remove_filenames(dir, std::slice::from_ref(&safe_name));
+        }
+        cleanup_empty_output_subdir(dir, &dest);
         if let Ok(mut cache) = self.thumb_cache.lock() {
             cache.remove_filename(&safe_name);
-        }
-        if let Some(ref db_lock) = self.gallery_db {
-            if let Ok(mut db) = db_lock.lock() {
-                let _ = db.remove_filenames(std::slice::from_ref(&safe_name));
-            }
         }
         let res = json!({ "deleted": true, "filename": safe_name });
         self.broadcast_outputs_changed();
@@ -1281,21 +1478,28 @@ impl ServerState {
         }
         let mut resolved = Vec::with_capacity(filenames.len());
         for filename in filenames {
-            let dest =
-                safe_output_path(dir, filename).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-            let ext = dest.extension().and_then(|e| e.to_str());
-            if ext.and_then(mime_for_image_ext).is_some() && dest.is_file() {
-                resolved.push(dest);
+            let (dest, safe_name) =
+                safe_output_rel_path(dir, filename).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+            if mime_for_output_path(&dest).is_some() && dest.is_file() {
+                resolved.push((dest, safe_name));
             }
         }
         let mut deleted = Vec::with_capacity(resolved.len());
-        for dest in resolved {
+        for (dest, safe_name) in resolved {
             if fs::remove_file(&dest).is_ok() {
                 let mp = meta_path_for(&dest);
                 if mp.is_file() {
                     let _ = fs::remove_file(mp);
                 }
-                let safe_name = file_basename(&dest);
+                let pp = poster_path_for(&dest);
+                if pp.is_file() {
+                    let _ = fs::remove_file(pp);
+                }
+                let tp = thumb_path_for(&dest);
+                if tp.is_file() {
+                    let _ = fs::remove_file(tp);
+                }
+                cleanup_empty_output_subdir(dir, &dest);
                 if let Ok(mut cache) = self.thumb_cache.lock() {
                     cache.remove_filename(&safe_name);
                 }
@@ -1303,10 +1507,8 @@ impl ServerState {
             }
         }
         if !deleted.is_empty() {
-            if let Some(ref db_lock) = self.gallery_db {
-                if let Ok(mut db) = db_lock.lock() {
-                    let _ = db.remove_filenames(&deleted);
-                }
+            if let Ok(_guard) = self.ratings_lock.lock() {
+                let _ = ratings::remove_filenames(dir, &deleted);
             }
             self.broadcast_outputs_changed();
         }
@@ -1337,20 +1539,20 @@ impl ServerState {
             }
         }
         let meta = self.resolve_output_file(filename)?;
-        let Some(ref db_lock) = self.gallery_db else {
+        let Some(ref dir) = self.output_dir else {
             return Err((
                 StatusCode::NOT_FOUND,
-                "Gallery database is unavailable.".into(),
+                "Output directory is not configured.".into(),
             ));
         };
         let updated = {
-            let mut db = db_lock.lock().map_err(|_| {
+            let _guard = self.ratings_lock.lock().map_err(|_| {
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    "Gallery database lock poisoned.".into(),
+                    "Ratings lock poisoned.".into(),
                 )
             })?;
-            db.update_one(&meta.safe_name, favorite, rating)
+            ratings::update_one(dir, &meta.safe_name, favorite, rating)
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format_err_chain(&e)))?
         };
         self.broadcast_outputs_changed();
@@ -1397,27 +1599,20 @@ impl ServerState {
         };
         let mut valid_names = Vec::with_capacity(filenames.len());
         for filename in filenames {
-            let dest =
-                safe_output_path(dir, filename).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-            let ext = dest.extension().and_then(|e| e.to_str());
-            if ext.and_then(mime_for_image_ext).is_some() && dest.is_file() {
-                valid_names.push(file_basename(&dest));
+            let (dest, safe_name) =
+                safe_output_rel_path(dir, filename).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+            if mime_for_output_path(&dest).is_some() && dest.is_file() {
+                valid_names.push(safe_name);
             }
         }
-        let Some(ref db_lock) = self.gallery_db else {
-            return Err((
-                StatusCode::NOT_FOUND,
-                "Gallery database is unavailable.".into(),
-            ));
-        };
         let count = {
-            let mut db = db_lock.lock().map_err(|_| {
+            let _guard = self.ratings_lock.lock().map_err(|_| {
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    "Gallery database lock poisoned.".into(),
+                    "Ratings lock poisoned.".into(),
                 )
             })?;
-            db.update_batch(&valid_names, favorite, rating)
+            ratings::update_batch(dir, &valid_names, favorite, rating)
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format_err_chain(&e)))?
         };
         if count > 0 {
@@ -1429,6 +1624,544 @@ impl ServerState {
             "favorite": favorite,
             "rating": rating,
         }))
+    }
+
+    async fn execute_storyboard(
+        self: &Arc<Self>,
+        request_id: String,
+        body: GenerateApiBody,
+        loaded: Arc<dyn LoadedRecipe>,
+        plan: StoryboardPlan,
+        cancel: Arc<AtomicBool>,
+        emit: Arc<dyn Fn(&str, Value) + Send + Sync>,
+    ) -> Result<Value> {
+        let Some(ref out_dir) = self.output_dir else {
+            bail!("Storyboard generation requires an output directory.");
+        };
+
+        let models_cfg = loaded.models_json();
+        let residency = loaded.residency().to_string();
+        let recipe_id = loaded.id().to_string();
+        let shot_count = plan.shots.len();
+        let total_items = shot_count + 1; // index 0 = final.<ext>, index 1..=N = shot_01..shot_NN
+        let vid_ext = plan.video_encode.normalized_container();
+        let vid_mime = plan.video_encode.mime_type();
+
+        let ts = Local::now().format("%Y%m%d_%H%M%S").to_string();
+        let short_id = &request_id[..request_id.len().min(4)];
+        let prefix = recipe_id.replace('/', "_");
+        let folder_name = build_output_folder_name(
+            body.save_name.as_deref(),
+            &prefix,
+            &ts,
+            short_id,
+            "storyboard",
+        );
+
+        let sb_dir = safe_output_path(out_dir, &folder_name).map_err(|e| anyhow::anyhow!(e))?;
+        fs::create_dir_all(&sb_dir)?;
+        let mut req_params = plan.resolved_params.clone();
+        MditRequestFile {
+            recipe: recipe_id.clone(),
+            residency: residency.clone(),
+            models: models_cfg.clone(),
+            params: req_params.clone(),
+        }
+        .write_to_dir(&sb_dir)?;
+
+        let sb_batch_id = request_id.clone();
+        let t_total0 = Instant::now();
+        let mut shot_entries_json: Vec<Value> = Vec::with_capacity(shot_count);
+        let mut stitch_specs: Vec<crate::video_encode::StitchShotSpec> =
+            Vec::with_capacity(shot_count);
+        let mut shot_seeds: Vec<u64> = Vec::with_capacity(shot_count);
+        let mut total_width = 0i32;
+        let mut total_height = 0i32;
+        let mut fps_common = 24i32;
+        let mut first_seed = 0u64;
+        let mut first_poster_bytes: Option<Vec<u8>> = None;
+        let mut first_thumb_bytes: Option<Bytes> = None;
+
+        for (i, shot) in plan.shots.iter().enumerate() {
+            if cancel.load(Ordering::SeqCst) || self.shutting_down.load(Ordering::SeqCst) {
+                bail!("MDIT_CANCELLED: cancelled before shot {}", shot.shot_index);
+            }
+
+            let shot_start_overall =
+                ((i as f64) / ((shot_count as f64) + 0.08)).clamp(0.0, 0.96);
+            emit(
+                "progress",
+                json!({
+                    "request_id": request_id,
+                    "stage": "started",
+                    "step": 0,
+                    "total_steps": 0,
+                    "step_ms": 0.0,
+                    "progress": shot_start_overall,
+                    "shot_index": i,
+                    "shot_count": shot_count,
+                    "shot_progress": 0.0,
+                    "batch_index": i,
+                    "batch_count": shot_count,
+                    "batch_size": 1,
+                }),
+            );
+
+            let req_id_c = request_id.clone();
+            let shot_params_c = shot.params.clone();
+            let gen_ctx = GenerateContext {
+                output_dir: self.output_dir.clone(),
+                allow_local_image_paths: false,
+                batch_seeds: Vec::new(),
+            };
+            let cancel_c = Arc::clone(&cancel);
+            let loaded_c = Arc::clone(&loaded);
+            let emit_c = Arc::clone(&emit);
+            let emit_mapped: Arc<dyn Fn(&str, Value) + Send + Sync> = Arc::new(move |ev, mut v| {
+                if ev == "progress" {
+                    if let Some(obj) = v.as_object_mut() {
+                        let sub = obj
+                            .get("progress")
+                            .and_then(|p| p.as_f64())
+                            .unwrap_or(0.0)
+                            .clamp(0.0, 1.0);
+                        let overall = ((i as f64) + sub) / ((shot_count as f64) + 0.08);
+                        obj.insert("progress".into(), json!(overall.clamp(0.0, 0.96)));
+                        obj.insert("shot_index".into(), json!(i));
+                        obj.insert("shot_count".into(), json!(shot_count));
+                        obj.insert("shot_progress".into(), json!(sub));
+                        obj.insert("batch_index".into(), json!(i));
+                        obj.insert("batch_count".into(), json!(shot_count));
+                        obj.insert("batch_size".into(), json!(1));
+                    }
+                    emit_c(ev, v);
+                } else if ev == "started" && i == 0 {
+                    emit_c(ev, v);
+                }
+            });
+
+            let gen_out = tokio::task::spawn_blocking(move || {
+                loaded_c.generate(&req_id_c, &shot_params_c, &gen_ctx, cancel_c, emit_mapped)
+            })
+            .await??;
+
+            if cancel.load(Ordering::SeqCst) || self.shutting_down.load(Ordering::SeqCst) {
+                bail!("MDIT_CANCELLED: cancelled after shot {}", shot.shot_index);
+            }
+
+            let Some(vid) = gen_out.videos.into_iter().next() else {
+                bail!("Storyboard shot #{} produced no video output", shot.shot_index);
+            };
+
+            total_width = gen_out.width;
+            total_height = gen_out.height;
+            let src_fps = vid.fps.max(1);
+            let out_fps = if vid.output_fps > 0 { vid.output_fps } else { src_fps };
+            fps_common = out_fps;
+            if i == 0 {
+                first_seed = vid.seed;
+            }
+
+            let width_u32 = gen_out.width as u32;
+            let height_u32 = gen_out.height as u32;
+            let shot_frames = vid.frames;
+            let shot_fps = out_fps;
+            let shot_dur = (shot_frames as f64) / (src_fps as f64);
+            let has_audio = !vid.audio_pcm_f32.is_empty();
+            let shot_seed = vid.seed;
+            let shot_audio_sr = vid.audio_sample_rate;
+            let shot_audio_ch = vid.audio_channels;
+
+            let encode_overall =
+                (((i as f64) + 0.99) / ((shot_count as f64) + 0.08)).clamp(0.0, 0.96);
+            emit(
+                "progress",
+                json!({
+                    "request_id": request_id,
+                    "stage": "image_encode",
+                    "step": 0,
+                    "total_steps": 0,
+                    "step_ms": 0.0,
+                    "progress": encode_overall,
+                    "shot_index": i,
+                    "shot_count": shot_count,
+                    "shot_progress": 0.99,
+                    "batch_index": i,
+                    "batch_count": shot_count,
+                    "batch_size": 1,
+                }),
+            );
+
+            let shot_file = format!("shot_{:02}.{vid_ext}", shot.shot_index);
+            let rel_shot = format!("{folder_name}/{shot_file}");
+            let shot_dest = sb_dir.join(&shot_file);
+
+            let created_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let mut per_params = gen_out.resolved_params.clone();
+            if let Some(obj) = per_params.as_object_mut() {
+                obj.insert("seed".into(), json!(shot_seed));
+            }
+            let mut shot_meta = serde_json::to_value(MditRequestFile {
+                recipe: recipe_id.clone(),
+                residency: residency.clone(),
+                models: models_cfg.clone(),
+                params: per_params,
+            })?;
+            if let Some(obj) = shot_meta.as_object_mut() {
+                obj.insert("width".into(), json!(total_width));
+                obj.insert("height".into(), json!(total_height));
+                obj.insert("frames".into(), json!(shot_frames));
+                obj.insert("fps".into(), json!(shot_fps));
+                obj.insert("duration_sec".into(), json!(shot_dur));
+                obj.insert("audio_sample_rate".into(), json!(shot_audio_sr));
+                obj.insert("audio_channels".into(), json!(shot_audio_ch));
+                obj.insert("timings".into(), gen_out.timings.clone());
+                obj.insert("created_at_ms".into(), json!(created_ms));
+                obj.insert(
+                    "batch".into(),
+                    json!({
+                        "id": sb_batch_id,
+                        "index": i + 1,
+                        "size": total_items,
+                        "batch_index": i,
+                        "batch_count": shot_count,
+                    }),
+                );
+                obj.insert(
+                    "storyboard".into(),
+                    json!({
+                        "role": "shot",
+                        "shot_index": shot.shot_index,
+                        "shot_count": shot_count,
+                        "folder": folder_name,
+                    }),
+                );
+            }
+
+            let shot_meta_c = shot_meta.clone();
+            let (video_bytes, poster_jpg, thumb_bytes) = tokio::task::spawn_blocking(move || {
+                let encoded = crate::video_encode::encode_video_bytes(
+                    &vid.rgb_u8,
+                    width_u32,
+                    height_u32,
+                    shot_frames as u32,
+                    src_fps as u32,
+                    out_fps as u32,
+                    &vid.audio_pcm_f32,
+                    shot_audio_sr as u32,
+                    shot_audio_ch as u32,
+                    &vid.video_encode,
+                    Some(&shot_meta_c),
+                )?;
+                let frame0_len = (width_u32 as usize) * (height_u32 as usize) * 3;
+                let (poster, th) = if vid.rgb_u8.len() >= frame0_len {
+                    let f0 = &vid.rgb_u8[..frame0_len];
+                    let p = encode_image_bytes(f0, width_u32, height_u32, "jpeg", 1, 88, None)
+                        .ok()
+                        .map(|(b, _)| b);
+                    let t = encode_square_thumbnail_from_rgb(
+                        f0.to_vec(),
+                        width_u32,
+                        height_u32,
+                        DEFAULT_THUMB_SIZE,
+                    )
+                    .ok()
+                    .map(Bytes::from);
+                    (p, t)
+                } else {
+                    (None, None)
+                };
+                Ok::<_, anyhow::Error>((encoded, poster, th))
+            })
+            .await??;
+
+            fs::write(&shot_dest, &video_bytes)?;
+            if let Some(ref pbytes) = poster_jpg {
+                write_sidecar_atomic(&poster_path_for(&shot_dest), pbytes);
+                if i == 0 {
+                    first_poster_bytes = Some(pbytes.clone());
+                }
+            }
+            if let Some(ref tbytes) = thumb_bytes {
+                write_sidecar_atomic(&thumb_path_for(&shot_dest), tbytes);
+                if i == 0 {
+                    first_thumb_bytes = Some(tbytes.clone());
+                }
+            }
+
+            let mut mtime_ms = created_ms;
+            if let Ok(md) = fs::metadata(&shot_dest) {
+                mtime_ms = md
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(created_ms);
+                if let Some(tb) = thumb_bytes {
+                    self.put_cached_thumb(
+                        ThumbCacheKey {
+                            filename: rel_shot.clone(),
+                            mtime_ms,
+                            size_bytes: md.len(),
+                            size: DEFAULT_THUMB_SIZE,
+                        },
+                        tb,
+                    );
+                }
+            }
+
+            let enc_shot = encode_url_segment(&rel_shot);
+            shot_entries_json.push(json!({
+                "width": total_width,
+                "height": total_height,
+                "seed": shot_seed,
+                "mime_type": vid_mime,
+                "image_bytes": video_bytes.len(),
+                "frames": shot_frames,
+                "fps": shot_fps,
+                "duration_sec": shot_dur,
+                "batch_id": sb_batch_id,
+                "batch_index": i,
+                "image_index": i + 1,
+                "saved_path": shot_dest.display().to_string(),
+                "filename": rel_shot,
+                "url": format!("/v1/outputs/{enc_shot}"),
+                "thumb_url": format!("/v1/outputs/{enc_shot}?thumb={DEFAULT_THUMB_SIZE}&v={mtime_ms}"),
+                "poster_url": format!("/v1/outputs/{enc_shot}?poster=1&v={mtime_ms}"),
+            }));
+
+            stitch_specs.push(crate::video_encode::StitchShotSpec {
+                filename: shot_file.clone(),
+                duration_sec: shot_dur,
+                has_audio,
+            });
+            shot_seeds.push(shot_seed);
+
+            self.broadcast_outputs_changed();
+            emit(
+                "batch_completed",
+                json!({
+                    "request_id": request_id,
+                    "batch_index": i,
+                    "batch_count": shot_count,
+                    "batch_size": 1,
+                    "batch_id": sb_batch_id,
+                    "filenames": [rel_shot],
+                    "first_filename": rel_shot,
+                }),
+            );
+        }
+
+        if cancel.load(Ordering::SeqCst) || self.shutting_down.load(Ordering::SeqCst) {
+            bail!("MDIT_CANCELLED: cancelled before storyboard stitch");
+        }
+
+        emit(
+            "progress",
+            json!({
+                "request_id": request_id,
+                "stage": "video_stitch",
+                "step": shot_count,
+                "total_steps": shot_count,
+                "step_ms": 0.0,
+                "shot_count": shot_count,
+                "batch_index": shot_count.saturating_sub(1),
+                "batch_count": shot_count,
+                "batch_size": 1,
+                "image_index": 0,
+                "progress": 0.97,
+            }),
+        );
+
+        // Update folder request.json with resolved per-shot seeds for exact reproduction
+        if let Some(sb_arr) = req_params
+            .get_mut("shots")
+            .and_then(|v| v.as_array_mut())
+        {
+            for (idx, &seed_val) in shot_seeds.iter().enumerate() {
+                if let Some(dst_shot) = sb_arr.get_mut(idx).and_then(|v| v.as_object_mut()) {
+                    dst_shot.insert("seed".into(), json!(seed_val));
+                }
+            }
+        }
+        let _ = MditRequestFile {
+            recipe: recipe_id.clone(),
+            residency: residency.clone(),
+            models: models_cfg.clone(),
+            params: req_params.clone(),
+        }
+        .write_to_dir(&sb_dir);
+
+        let t_stitch0 = Instant::now();
+        let sb_dir_c = sb_dir.clone();
+        let stitch_opts = crate::video_encode::StitchOptions {
+            transition: plan.transition.clone(),
+            transition_sec: plan.transition_sec,
+            audio_loudnorm: plan.audio_loudnorm,
+            fps: plan.fps.max(1) as u32,
+            video_encode: plan.video_encode.clone(),
+        };
+        let est_final_dur =
+            crate::video_encode::estimate_stitched_duration(&stitch_specs, &stitch_opts);
+        let est_final_frames = (est_final_dur * (fps_common as f64)).round() as i32;
+        let created_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let mut final_meta = serde_json::to_value(MditRequestFile {
+            recipe: recipe_id.clone(),
+            residency: residency.clone(),
+            models: models_cfg.clone(),
+            params: req_params,
+        })?;
+        if let Some(obj) = final_meta.as_object_mut() {
+            obj.insert("width".into(), json!(total_width));
+            obj.insert("height".into(), json!(total_height));
+            obj.insert("frames".into(), json!(est_final_frames));
+            obj.insert("fps".into(), json!(fps_common));
+            obj.insert("duration_sec".into(), json!(est_final_dur));
+            obj.insert("audio_sample_rate".into(), json!(32000));
+            obj.insert("audio_channels".into(), json!(2));
+            obj.insert("created_at_ms".into(), json!(created_ms));
+            obj.insert(
+                "batch".into(),
+                json!({
+                    "id": sb_batch_id,
+                    "index": 0,
+                    "size": total_items,
+                    "batch_index": 0,
+                    "batch_count": shot_count,
+                }),
+            );
+            obj.insert(
+                "storyboard".into(),
+                json!({
+                    "role": "final",
+                    "shot_count": shot_count,
+                    "folder": folder_name,
+                    "transition": plan.transition,
+                    "transition_sec": plan.transition_sec,
+                    "audio_loudnorm": plan.audio_loudnorm,
+                    "scripts": ["stitch.sh", "stitch.ps1"],
+                }),
+            );
+        }
+
+        let final_name = format!("final.{vid_ext}");
+        let final_name_c = final_name.clone();
+        let final_meta_c = final_meta.clone();
+        let (final_dest, final_dur) = tokio::task::spawn_blocking(move || {
+            crate::video_encode::stitch_storyboard_folder(
+                &sb_dir_c,
+                &stitch_specs,
+                &final_name_c,
+                &stitch_opts,
+                Some(&final_meta_c),
+            )
+        })
+        .await??;
+        let stitch_ms = t_stitch0.elapsed().as_secs_f64() * 1000.0;
+        let total_ms = t_total0.elapsed().as_secs_f64() * 1000.0;
+
+        let rel_final = format!("{folder_name}/{final_name}");
+        if let Some(ref pbytes) = first_poster_bytes {
+            write_sidecar_atomic(&poster_path_for(&final_dest), pbytes);
+        }
+        if let Some(ref tbytes) = first_thumb_bytes {
+            write_sidecar_atomic(&thumb_path_for(&final_dest), tbytes);
+        }
+
+        let final_frames = (final_dur * (fps_common as f64)).round() as i32;
+        let final_timings = json!({
+            "shot_count": shot_count,
+            "video_stitch_ms": stitch_ms,
+            "total_ms": total_ms,
+        });
+
+        let final_md = fs::metadata(&final_dest)?;
+        let final_bytes = final_md.len() as usize;
+        let final_mtime_ms = final_md
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(created_ms);
+        if let Some(tb) = first_thumb_bytes {
+            self.put_cached_thumb(
+                ThumbCacheKey {
+                    filename: rel_final.clone(),
+                    mtime_ms: final_mtime_ms,
+                    size_bytes: final_md.len(),
+                    size: DEFAULT_THUMB_SIZE,
+                },
+                tb,
+            );
+        }
+
+        let enc_final = encode_url_segment(&rel_final);
+        let final_entry = json!({
+            "width": total_width,
+            "height": total_height,
+            "seed": first_seed,
+            "mime_type": vid_mime,
+            "image_bytes": final_bytes,
+            "frames": final_frames,
+            "fps": fps_common,
+            "duration_sec": final_dur,
+            "batch_id": sb_batch_id,
+            "batch_index": 0,
+            "image_index": 0,
+            "saved_path": final_dest.display().to_string(),
+            "filename": rel_final,
+            "url": format!("/v1/outputs/{enc_final}"),
+            "thumb_url": format!("/v1/outputs/{enc_final}?thumb={DEFAULT_THUMB_SIZE}&v={final_mtime_ms}"),
+            "poster_url": format!("/v1/outputs/{enc_final}?poster=1&v={final_mtime_ms}"),
+        });
+
+        let mut all_entries = Vec::with_capacity(total_items);
+        all_entries.push(final_entry);
+        all_entries.extend(shot_entries_json);
+
+        self.broadcast_outputs_changed();
+        emit(
+            "batch_completed",
+            json!({
+                "request_id": request_id,
+                "batch_index": shot_count,
+                "batch_count": shot_count,
+                "batch_size": 1,
+                "batch_id": sb_batch_id,
+                "filenames": [rel_final],
+                "first_filename": rel_final,
+            }),
+        );
+
+        let result = json!({
+            "request_id": request_id,
+            "recipe": recipe_id,
+            "width": total_width,
+            "height": total_height,
+            "seed": first_seed,
+            "mime_type": vid_mime,
+            "image_bytes": final_bytes,
+            "frames": final_frames,
+            "fps": fps_common,
+            "duration_sec": final_dur,
+            "timings": final_timings,
+            "saved_path": final_dest.display().to_string(),
+            "filename": rel_final,
+            "url": format!("/v1/outputs/{enc_final}"),
+            "thumb_url": format!("/v1/outputs/{enc_final}?thumb={DEFAULT_THUMB_SIZE}&v={final_mtime_ms}"),
+            "poster_url": format!("/v1/outputs/{enc_final}?poster=1&v={final_mtime_ms}"),
+            "batch_count": shot_count,
+            "batch_size": 1,
+            "total_images": total_items,
+            "images": all_entries,
+        });
+        Ok(result)
     }
 
     async fn execute_generate(
@@ -1496,13 +2229,51 @@ impl ServerState {
         loaded.validate_params(&body.params)?;
 
         // Reclaim any cached standalone prompt-assist LLM weights before starting
-        // image generation so diffusion/VAE have full VRAM headroom.
+        // generation so diffusion/VAE have full VRAM headroom.
         self.clear_cached_llm();
+
+        // Native multi-shot storyboard + folder packaging + ffmpeg stitching
+        if let Some(plan) = loaded.storyboard_plan(&body.params)? {
+            let res = self
+                .execute_storyboard(
+                    request_id,
+                    body,
+                    loaded,
+                    plan,
+                    cancel,
+                    emit,
+                )
+                .await;
+            drop(slot_guard.take());
+            return res;
+        }
 
         let models_cfg = loaded.models_json();
         let residency = loaded.residency().to_string();
         let recipe_id = loaded.id().to_string();
 
+        // Every generation (bs=1 image, multi-image batch, or single-shot video) gets its own
+        // dedicated folder under output_dir, keeping media, sidecars, and ratings.json together.
+        let output_folder: Option<(String, PathBuf)> =
+            if let (Some(ref save_name), Some(ref out_dir)) = (&body.save_name, &self.output_dir) {
+                let run_ts = Local::now().format("%Y%m%d_%H%M%S").to_string();
+                let short_id = &request_id[..request_id.len().min(4)];
+                let prefix = recipe_id.replace('/', "_");
+                let folder_name = build_output_folder_name(
+                    Some(save_name.as_str()),
+                    &prefix,
+                    &run_ts,
+                    short_id,
+                    "output",
+                );
+                let run_dir =
+                    safe_output_path(out_dir, &folder_name).map_err(|e| anyhow::anyhow!(e))?;
+                Some((folder_name, run_dir))
+            } else {
+                None
+            };
+
+        let mut request_json_written = false;
         let mut all_images_json: Vec<Value> =
             Vec::with_capacity((batch_count as usize) * (batch_size as usize));
         let mut last_timings = json!({});
@@ -1533,6 +2304,24 @@ impl ServerState {
             };
             let batch_id = shared_batch_id.clone();
 
+            if batch_count > 1 {
+                emit(
+                    "progress",
+                    json!({
+                        "request_id": request_id,
+                        "stage": "started",
+                        "step": 0,
+                        "total_steps": 0,
+                        "step_ms": 0.0,
+                        "batch_index": batch_idx,
+                        "batch_count": batch_count,
+                        "batch_size": batch_size,
+                        "batch_progress": 0.0,
+                        "progress": (batch_idx as f64) / (batch_count as f64),
+                    }),
+                );
+            }
+
             let req_id_c = request_id.clone();
             let params_c = body.params.clone();
             let gen_ctx = GenerateContext {
@@ -1558,6 +2347,7 @@ impl ServerState {
                                 .clamp(0.0, 1.0);
                             let overall =
                                 ((batch_idx as f64) + local_p * 0.98) / (batch_count as f64);
+                            obj.insert("batch_progress".into(), json!(local_p));
                             obj.insert("progress".into(), json!(overall));
                         }
                     }
@@ -1585,11 +2375,12 @@ impl ServerState {
                     "request_id": request_id,
                     "stage": "image_encode",
                     "step": 0,
-                    "total_steps": gen_out.images.len(),
+                    "total_steps": gen_out.images.len() + gen_out.videos.len(),
                     "step_ms": 0.0,
                     "batch_index": batch_idx,
                     "batch_count": batch_count,
                     "batch_size": batch_size,
+                    "batch_progress": 0.99,
                     "image_index": 0,
                     "progress": ((batch_idx as f64) + 0.99) / (batch_count as f64),
                 }),
@@ -1614,9 +2405,11 @@ impl ServerState {
             let models_cfg_c = models_cfg.clone();
             let batch_id_c = batch_id.clone();
             let images_raw = gen_out.images;
+            let videos_raw = gen_out.videos;
+            let is_video_output = !videos_raw.is_empty();
 
             let encoded_items = tokio::task::spawn_blocking(move || {
-                let mut out = Vec::with_capacity(images_raw.len());
+                let mut out = Vec::with_capacity(images_raw.len() + videos_raw.len());
                 for (img_idx, img) in images_raw.into_iter().enumerate() {
                     let global_idx = (batch_idx as usize) * (batch_size as usize) + img_idx;
                     let mut per_params = base_params.clone();
@@ -1667,7 +2460,96 @@ impl ServerState {
                     } else {
                         None
                     };
-                    out.push((img_idx, img.seed, bytes, mime, thumb, embed_meta));
+                    out.push((img_idx, img.seed, bytes, mime, thumb, None::<Vec<u8>>, embed_meta));
+                }
+                for (vid_idx, vid) in videos_raw.into_iter().enumerate() {
+                    let global_idx = (batch_idx as usize) * (batch_size as usize) + vid_idx;
+                    let mut per_params = base_params.clone();
+                    if let Some(obj) = per_params.as_object_mut() {
+                        obj.insert("seed".into(), json!(vid.seed));
+                    }
+                    let duration_sec = (vid.frames as f64) / (vid.fps.max(1) as f64);
+                    let req_record = MditRequestFile {
+                        recipe: recipe_id_c.clone(),
+                        residency: residency_c.clone(),
+                        models: models_cfg_c.clone(),
+                        params: per_params,
+                    };
+                    let mut embed_meta = serde_json::to_value(&req_record)?;
+                    if let Some(obj) = embed_meta.as_object_mut() {
+                        obj.insert("width".into(), json!(width_u32));
+                        obj.insert("height".into(), json!(height_u32));
+                        obj.insert("frames".into(), json!(vid.frames));
+                        obj.insert("fps".into(), json!(vid.fps));
+                        obj.insert("duration_sec".into(), json!(duration_sec));
+                        obj.insert("audio_sample_rate".into(), json!(vid.audio_sample_rate));
+                        obj.insert("audio_channels".into(), json!(vid.audio_channels));
+                        obj.insert("timings".into(), batch_timings.clone());
+                        obj.insert("created_at_ms".into(), json!(created_ms));
+                        if let Some(ref bid) = batch_id_c {
+                            obj.insert(
+                                "batch".into(),
+                                json!({
+                                    "id": bid,
+                                    "index": global_idx,
+                                    "size": total_planned_images,
+                                    "batch_index": batch_idx,
+                                    "batch_count": batch_count,
+                                }),
+                            );
+                        }
+                    }
+                    let src_fps = vid.fps.max(1);
+                    let out_fps = if vid.output_fps > 0 { vid.output_fps } else { src_fps };
+                    let vid_mime = vid.video_encode.mime_type();
+                    let video_bytes = crate::video_encode::encode_video_bytes(
+                        &vid.rgb_u8,
+                        width_u32,
+                        height_u32,
+                        vid.frames as u32,
+                        src_fps as u32,
+                        out_fps as u32,
+                        &vid.audio_pcm_f32,
+                        vid.audio_sample_rate as u32,
+                        vid.audio_channels as u32,
+                        &vid.video_encode,
+                        Some(&embed_meta),
+                    )?;
+                    let frame0_len = (width_u32 as usize) * (height_u32 as usize) * 3;
+                    let (poster_jpg, thumb) = if will_save && vid.rgb_u8.len() >= frame0_len {
+                        let frame0 = &vid.rgb_u8[..frame0_len];
+                        let poster = encode_image_bytes(
+                            frame0,
+                            width_u32,
+                            height_u32,
+                            "jpeg",
+                            1,
+                            88,
+                            None,
+                        )
+                        .ok()
+                        .map(|(b, _)| b);
+                        let th = encode_square_thumbnail_from_rgb(
+                            frame0.to_vec(),
+                            width_u32,
+                            height_u32,
+                            DEFAULT_THUMB_SIZE,
+                        )
+                        .ok()
+                        .map(Bytes::from);
+                        (poster, th)
+                    } else {
+                        (None, None)
+                    };
+                    out.push((
+                        vid_idx,
+                        vid.seed,
+                        video_bytes,
+                        vid_mime,
+                        thumb,
+                        poster_jpg,
+                        embed_meta,
+                    ));
                 }
                 Ok::<_, anyhow::Error>(out)
             })
@@ -1680,49 +2562,57 @@ impl ServerState {
             }
             last_timings = timings.clone();
 
-            let ts = Local::now().format("%Y%m%d_%H%M%S").to_string();
-            let short_id = &request_id[..request_id.len().min(4)];
-            let prefix = recipe_id.replace('/', "_");
-            let ext = if gen_out.image_format == "jpeg" {
+            let ext = if is_video_output {
+                if encoded_items
+                    .first()
+                    .map(|it| it.3 == "video/x-matroska")
+                    .unwrap_or(false)
+                {
+                    "mkv"
+                } else {
+                    "mp4"
+                }
+            } else if gen_out.image_format == "jpeg" {
                 "jpg"
             } else {
                 gen_out.image_format.as_str()
             };
 
             let mut batch_saved_filenames: Vec<String> = Vec::with_capacity(encoded_items.len());
-            for (img_idx, img_seed, img_bytes, mime_type, prebuilt_thumb, mut embed_meta) in
+            for (img_idx, img_seed, img_bytes, mime_type, prebuilt_thumb, poster_jpg, mut embed_meta) in
                 encoded_items
             {
                 let mut saved_path: Option<String> = None;
                 let mut saved_filename: Option<String> = None;
                 let mut saved_mtime_ms: Option<u64> = None;
 
-                if let (Some(ref save_name), Some(ref out_dir)) = (&body.save_name, &self.output_dir)
-                {
-                    let candidate = if save_name.eq_ignore_ascii_case("auto") {
-                        if batch_size > 1 {
-                            format!(
-                                "{prefix}_{ts}_b{batch_idx}_{img_idx}_s{img_seed}_{short_id}.{ext}"
-                            )
-                        } else if batch_count > 1 {
-                            format!("{prefix}_{ts}_b{batch_idx}_s{img_seed}_{short_id}.{ext}")
-                        } else {
-                            format!("{prefix}_{ts}_s{img_seed}_{short_id}.{ext}")
+                if let Some((ref folder_name, ref run_dir)) = output_folder {
+                    fs::create_dir_all(run_dir)?;
+                    if !request_json_written {
+                        let mut req_params = gen_out.resolved_params.clone();
+                        if !is_multi_image {
+                            if let Some(obj) = req_params.as_object_mut() {
+                                obj.insert("seed".into(), json!(img_seed));
+                            }
                         }
+                        let _ = MditRequestFile {
+                            recipe: recipe_id.clone(),
+                            residency: residency.clone(),
+                            models: models_cfg.clone(),
+                            params: req_params,
+                        }
+                        .write_to_dir(run_dir);
+                        request_json_written = true;
+                    }
+                    let leaf_name = if is_video_output {
+                        format!("shot_{:02}.{ext}", img_idx + 1)
                     } else {
-                        make_indexed_filename(
-                            save_name,
-                            batch_idx,
-                            img_idx,
-                            batch_count > 1,
-                            batch_size > 1,
-                        )
+                        format!("img_{:02}_{:02}.{ext}", batch_idx + 1, img_idx + 1)
                     };
-
-                    let dest =
-                        safe_output_path(out_dir, &candidate).map_err(|e| anyhow::anyhow!(e))?;
+                    let dest = safe_output_path(run_dir, &leaf_name)
+                        .map_err(|e| anyhow::anyhow!(e))?;
+                    let fname = format!("{folder_name}/{}", file_basename(&dest));
                     fs::write(&dest, &img_bytes)?;
-                    let fname = file_basename(&dest);
 
                     if let Ok(md) = fs::metadata(&dest) {
                         let mtime_ms = md
@@ -1732,7 +2622,10 @@ impl ServerState {
                             .map(|d| d.as_millis() as u64)
                             .unwrap_or(0);
                         saved_mtime_ms = Some(mtime_ms);
-                        if let Some(thumb_bytes) = prebuilt_thumb {
+                        if let Some(ref thumb_bytes) = prebuilt_thumb {
+                            if is_video_output {
+                                write_sidecar_atomic(&thumb_path_for(&dest), thumb_bytes);
+                            }
                             self.put_cached_thumb(
                                 ThumbCacheKey {
                                     filename: fname.clone(),
@@ -1740,13 +2633,17 @@ impl ServerState {
                                     size_bytes: md.len(),
                                     size: DEFAULT_THUMB_SIZE,
                                 },
-                                thumb_bytes,
+                                thumb_bytes.clone(),
                             );
                         }
                     }
 
-                    // PNG & JPEG carry self-contained embedded metadata; keep sidecar only for WebP.
-                    if gen_out.image_format == "webp" {
+                    if let Some(ref pbytes) = poster_jpg {
+                        write_sidecar_atomic(&poster_path_for(&dest), pbytes);
+                    }
+
+                    // PNG, JPEG, and MP4 carry self-contained embedded metadata; keep sidecar only for WebP.
+                    if gen_out.image_format == "webp" && !is_video_output {
                         if let Some(obj) = embed_meta.as_object_mut() {
                             obj.insert("timings".into(), timings.clone());
                         }
@@ -1767,6 +2664,17 @@ impl ServerState {
                 entry.insert("seed".into(), json!(img_seed));
                 entry.insert("mime_type".into(), json!(mime_type));
                 entry.insert("image_bytes".into(), json!(img_bytes.len()));
+                if is_video_output {
+                    if let Some(f) = embed_meta.get("frames") {
+                        entry.insert("frames".into(), f.clone());
+                    }
+                    if let Some(r) = embed_meta.get("fps") {
+                        entry.insert("fps".into(), r.clone());
+                    }
+                    if let Some(d) = embed_meta.get("duration_sec") {
+                        entry.insert("duration_sec".into(), d.clone());
+                    }
+                }
                 entry.insert("batch_index".into(), json!(batch_idx));
                 entry.insert(
                     "image_index".into(),
@@ -1787,9 +2695,15 @@ impl ServerState {
                                 "/v1/outputs/{encoded}?thumb={DEFAULT_THUMB_SIZE}&v={mtime_ms}"
                             )),
                         );
+                        if is_video_output {
+                            entry.insert(
+                                "poster_url".into(),
+                                json!(format!("/v1/outputs/{encoded}?poster=1&v={mtime_ms}")),
+                            );
+                        }
                     }
                 }
-                if body.return_base64 && !is_multi_image {
+                if body.return_base64 && !is_multi_image && !is_video_output {
                     let b64 = base64::engine::general_purpose::STANDARD.encode(&img_bytes);
                     entry.insert("image_base64".into(), json!(b64));
                 }
@@ -1805,7 +2719,7 @@ impl ServerState {
                         saved_path,
                         saved_filename,
                         saved_mtime_ms,
-                        if body.return_base64 && !is_multi_image {
+                        if body.return_base64 && !is_multi_image && !is_video_output {
                             Some(img_bytes)
                         } else {
                             None
@@ -1858,6 +2772,12 @@ impl ServerState {
                             "/v1/outputs/{encoded}?thumb={DEFAULT_THUMB_SIZE}&v={mtime_ms}"
                         )),
                     );
+                    if mime_type.starts_with("video/") {
+                        result.insert(
+                            "poster_url".into(),
+                            json!(format!("/v1/outputs/{encoded}?poster=1&v={mtime_ms}")),
+                        );
+                    }
                 }
             }
             if let Some(raw_bytes) = maybe_bytes {
@@ -2816,6 +3736,64 @@ async fn handle_list_outputs(State(st): State<Arc<ServerState>>) -> Json<Value> 
     Json(st.outputs_json())
 }
 
+struct FileChunkStream {
+    file: tokio::fs::File,
+    remaining: u64,
+    buf: Vec<u8>,
+}
+
+impl FileChunkStream {
+    fn new(file: tokio::fs::File, remaining: u64) -> Self {
+        let cap = (remaining as usize).min(FILE_STREAM_CHUNK_BYTES).max(1);
+        Self {
+            file,
+            remaining,
+            buf: vec![0u8; cap],
+        }
+    }
+}
+
+impl futures_core::Stream for FileChunkStream {
+    type Item = std::io::Result<Bytes>;
+
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        if this.remaining == 0 {
+            return std::task::Poll::Ready(None);
+        }
+        let to_read = (this.remaining as usize).min(this.buf.len());
+        let mut read_buf = tokio::io::ReadBuf::new(&mut this.buf[..to_read]);
+        match std::pin::Pin::new(&mut this.file).poll_read(cx, &mut read_buf) {
+            std::task::Poll::Pending => std::task::Poll::Pending,
+            std::task::Poll::Ready(Ok(())) => {
+                let n = read_buf.filled().len();
+                if n == 0 {
+                    this.remaining = 0;
+                    return std::task::Poll::Ready(None);
+                }
+                this.remaining = this.remaining.saturating_sub(n as u64);
+                std::task::Poll::Ready(Some(Ok(Bytes::copy_from_slice(&this.buf[..n]))))
+            }
+            std::task::Poll::Ready(Err(e)) => {
+                this.remaining = 0;
+                std::task::Poll::Ready(Some(Err(e)))
+            }
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        if self.remaining == 0 {
+            (0, Some(0))
+        } else {
+            let chunks = ((self.remaining - 1) / FILE_STREAM_CHUNK_BYTES as u64 + 1) as usize;
+            (1, Some(chunks))
+        }
+    }
+}
+
 async fn handle_get_output(
     State(st): State<Arc<ServerState>>,
     AxumPath(filename): AxumPath<String>,
@@ -2828,7 +3806,10 @@ async fn handle_get_output(
     };
 
     let is_download = query.get("download").map(|v| v.as_str()) == Some("1");
-    let thumb_size = if is_download {
+    let is_video = meta.mime.starts_with("video/");
+    let is_poster =
+        !is_download && is_video && query.get("poster").map(|v| v.as_str()) == Some("1");
+    let thumb_size = if is_download || is_poster {
         None
     } else {
         query
@@ -2837,14 +3818,21 @@ async fn handle_get_output(
             .map(|px| px.clamp(MIN_THUMB_SIZE, MAX_THUMB_SIZE))
     };
 
-    let etag = match thumb_size {
-        Some(px) => format!("\"t-{}-{}-{}\"", meta.size_bytes, meta.mtime_ms, px),
-        None => format!("\"{}-{}\"", meta.size_bytes, meta.mtime_ms),
+    let etag = if is_poster {
+        format!("\"p-{}-{}\"", meta.size_bytes, meta.mtime_ms)
+    } else if let Some(px) = thumb_size {
+        format!("\"t-{}-{}-{}\"", meta.size_bytes, meta.mtime_ms, px)
+    } else {
+        format!("\"{}-{}\"", meta.size_bytes, meta.mtime_ms)
     };
-    let cache_ctrl = match thumb_size {
-        Some(_) if query.contains_key("v") => "private, max-age=86400, immutable",
-        Some(_) => "private, max-age=60, must-revalidate",
-        None => "no-cache",
+    let cache_ctrl = if is_poster || thumb_size.is_some() {
+        if query.contains_key("v") {
+            "private, max-age=86400, immutable"
+        } else {
+            "private, max-age=60, must-revalidate"
+        }
+    } else {
+        "no-cache"
     };
 
     if etag_matches(req_headers.get(header::IF_NONE_MATCH), &etag) {
@@ -2856,6 +3844,68 @@ async fn handle_get_output(
         return (StatusCode::NOT_MODIFIED, headers).into_response();
     }
 
+    if is_poster {
+        let poster_path = poster_path_for(&meta.path);
+        let bytes = if let Ok(existing) = tokio::fs::read(&poster_path).await {
+            Bytes::from(existing)
+        } else {
+            let Ok(_permit) = st.thumb_sem.acquire().await else {
+                return json_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Poster generator unavailable.",
+                );
+            };
+            if let Ok(existing) = tokio::fs::read(&poster_path).await {
+                Bytes::from(existing)
+            } else {
+                let video_path = meta.path.clone();
+                let poster_dest = poster_path.clone();
+                let extracted = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+                    let img = crate::video_encode::extract_first_frame_dynamic(&video_path)?;
+                    let rgb = img.to_rgb8();
+                    let (jpeg, _) = encode_image_bytes(
+                        rgb.as_raw(),
+                        rgb.width(),
+                        rgb.height(),
+                        "jpeg",
+                        1,
+                        POSTER_JPEG_QUALITY,
+                        None,
+                    )?;
+                    write_sidecar_atomic(&poster_dest, &jpeg);
+                    Ok(jpeg)
+                })
+                .await;
+                match extracted {
+                    Ok(Ok(vec)) => Bytes::from(vec),
+                    Ok(Err(e)) => {
+                        return json_error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("Failed to extract video poster: {e}"),
+                        );
+                    }
+                    Err(e) => {
+                        return json_error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("Poster task failed: {e}"),
+                        );
+                    }
+                }
+            }
+        };
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_ctrl));
+        if let Ok(v) = HeaderValue::from_str(&bytes.len().to_string()) {
+            headers.insert(header::CONTENT_LENGTH, v);
+        }
+        if let Ok(val) = HeaderValue::from_str(&etag) {
+            headers.insert(header::ETAG, val);
+        }
+        return (StatusCode::OK, headers, bytes).into_response();
+    }
+
     if let Some(size) = thumb_size {
         let cache_key = ThumbCacheKey {
             filename: meta.safe_name.clone(),
@@ -2865,6 +3915,60 @@ async fn handle_get_output(
         };
         let bytes = if let Some(hit) = st.get_cached_thumb(&cache_key) {
             hit
+        } else if is_video && size == DEFAULT_THUMB_SIZE {
+            let thumb_sidecar = thumb_path_for(&meta.path);
+            if let Ok(existing) = tokio::fs::read(&thumb_sidecar).await {
+                let b = Bytes::from(existing);
+                st.put_cached_thumb(cache_key, b.clone());
+                b
+            } else {
+                let Ok(_permit) = st.thumb_sem.acquire().await else {
+                    return json_error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "Thumbnail generator unavailable.",
+                    );
+                };
+                if let Some(hit) = st.get_cached_thumb(&cache_key) {
+                    hit
+                } else if let Ok(existing) = tokio::fs::read(&thumb_sidecar).await {
+                    let b = Bytes::from(existing);
+                    st.put_cached_thumb(cache_key, b.clone());
+                    b
+                } else {
+                    let path = meta.path.clone();
+                    let encoded = tokio::task::spawn_blocking(move || {
+                        let poster = poster_path_for(&path);
+                        let img = if poster.is_file() {
+                            image::load_from_memory(&fs::read(&poster)?)?
+                        } else {
+                            crate::video_encode::extract_first_frame_dynamic(&path)?
+                        };
+                        let vec = encode_square_thumbnail_from_dynamic(&img, size)?;
+                        write_sidecar_atomic(&thumb_path_for(&path), &vec);
+                        Ok::<_, anyhow::Error>(vec)
+                    })
+                    .await;
+                    match encoded {
+                        Ok(Ok(vec)) => {
+                            let b = Bytes::from(vec);
+                            st.put_cached_thumb(cache_key, b.clone());
+                            b
+                        }
+                        Ok(Err(e)) => {
+                            return json_error(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                format!("Failed to generate thumbnail: {e}"),
+                            );
+                        }
+                        Err(e) => {
+                            return json_error(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                format!("Thumbnail task failed: {e}"),
+                            );
+                        }
+                    }
+                }
+            }
         } else {
             let Ok(_permit) = st.thumb_sem.acquire().await else {
                 return json_error(
@@ -2878,7 +3982,16 @@ async fn handle_get_output(
             } else {
                 let path = meta.path.clone();
                 let encoded = tokio::task::spawn_blocking(move || {
-                    let img = image::open(&path)?;
+                    let img = if is_video {
+                        let poster = poster_path_for(&path);
+                        if poster.is_file() {
+                            image::load_from_memory(&fs::read(&poster)?)?
+                        } else {
+                            crate::video_encode::extract_first_frame_dynamic(&path)?
+                        }
+                    } else {
+                        image::open(&path)?
+                    };
                     encode_square_thumbnail_from_dynamic(&img, size)
                 })
                 .await;
@@ -2914,27 +4027,113 @@ async fn handle_get_output(
     }
 
     let path = meta.path.clone();
-    let read_res = tokio::task::spawn_blocking(move || fs::read(&path)).await;
-    let bytes = match read_res {
-        Ok(Ok(b)) => Bytes::from(b),
-        Ok(Err(e)) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    let total_len = meta.size_bytes;
+
+    // Support HTTP Range requests with constant-memory async chunked streaming
+    // (critical for browser <video> playback & seeking without buffering whole files in RAM).
+    if let Some(range_hdr) = req_headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("bytes="))
+    {
+        if total_len == 0 {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::CONTENT_RANGE,
+                HeaderValue::from_static("bytes */0"),
+            );
+            return (StatusCode::RANGE_NOT_SATISFIABLE, headers).into_response();
+        }
+        let first_spec = range_hdr.split(',').next().unwrap_or("").trim();
+        let parsed = if let Some((s_str, e_str)) = first_spec.split_once('-') {
+            if s_str.is_empty() {
+                e_str.parse::<u64>().ok().and_then(|suffix| {
+                    if suffix == 0 {
+                        None
+                    } else {
+                        let start = total_len.saturating_sub(suffix);
+                        Some((start, total_len - 1))
+                    }
+                })
+            } else if e_str.is_empty() {
+                s_str
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&start| start < total_len)
+                    .map(|start| (start, total_len - 1))
+            } else {
+                match (s_str.parse::<u64>(), e_str.parse::<u64>()) {
+                    (Ok(start), Ok(end)) if start <= end && start < total_len => {
+                        Some((start, end.min(total_len - 1)))
+                    }
+                    _ => None,
+                }
+            }
+        } else {
+            None
+        };
+
+        let Some((start, end)) = parsed else {
+            let mut headers = HeaderMap::new();
+            if let Ok(v) = HeaderValue::from_str(&format!("bytes */{total_len}")) {
+                headers.insert(header::CONTENT_RANGE, v);
+            }
+            return (StatusCode::RANGE_NOT_SATISFIABLE, headers).into_response();
+        };
+
+        let slice_len = end - start + 1;
+        let mut file = match tokio::fs::File::open(&path).await {
+            Ok(f) => f,
+            Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        };
+        if start > 0 {
+            if let Err(e) = file.seek(std::io::SeekFrom::Start(start)).await {
+                return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+            }
+        }
+        let body = Body::from_stream(FileChunkStream::new(file, slice_len));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(meta.mime));
+        headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_ctrl));
+        if let Ok(v) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total_len}")) {
+            headers.insert(header::CONTENT_RANGE, v);
+        }
+        if let Ok(v) = HeaderValue::from_str(&slice_len.to_string()) {
+            headers.insert(header::CONTENT_LENGTH, v);
+        }
+        if let Ok(val) = HeaderValue::from_str(&etag) {
+            headers.insert(header::ETAG, val);
+        }
+        return (StatusCode::PARTIAL_CONTENT, headers, body).into_response();
+    }
+
+    let file = match tokio::fs::File::open(&path).await {
+        Ok(f) => f,
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
+    let body = Body::from_stream(FileChunkStream::new(file, total_len));
 
     let mut headers = HeaderMap::new();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(meta.mime));
+    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_ctrl));
+    if let Ok(v) = HeaderValue::from_str(&total_len.to_string()) {
+        headers.insert(header::CONTENT_LENGTH, v);
+    }
     if let Ok(val) = HeaderValue::from_str(&etag) {
         headers.insert(header::ETAG, val);
     }
     if is_download {
+        let dl_name = meta.safe_name.replace('/', "_");
         if let Ok(val) =
-            HeaderValue::from_str(&format!("attachment; filename=\"{}\"", meta.safe_name))
+            HeaderValue::from_str(&format!("attachment; filename=\"{}\"", dl_name))
         {
             headers.insert(header::CONTENT_DISPOSITION, val);
         }
     }
-    (StatusCode::OK, headers, bytes).into_response()
+    (StatusCode::OK, headers, body).into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -3292,6 +4491,17 @@ mod tests {
         assert!(safe_output_path(&dir, "sub/a.png").is_err());
         assert!(safe_output_path(&dir, "sub\\a.png").is_err());
         assert!(safe_output_path(&dir, ".hidden.png").is_err());
+
+        // 1-level nested storyboard paths allowed only via safe_output_rel_path
+        assert!(safe_output_rel_path(&dir, "ok_image.png").is_ok());
+        assert!(safe_output_rel_path(&dir, "sb_folder/final.mp4").is_ok());
+        assert!(safe_output_rel_path(&dir, "a/b/c.mp4").is_err());
+        assert!(safe_output_rel_path(&dir, "../secret.mp4").is_err());
+        assert!(safe_output_rel_path(&dir, "sub/../secret.mp4").is_err());
+        assert!(safe_output_rel_path(&dir, ".hidden/a.mp4").is_err());
+        assert!(safe_output_rel_path(&dir, "sub/.hidden.mp4").is_err());
+        assert!(safe_output_rel_path(&dir, "sub\\a.mp4").is_err());
+        assert!(safe_output_rel_path(&dir, "C:/a.mp4").is_err());
     }
 
     #[tokio::test]
@@ -3500,7 +4710,7 @@ mod tests {
         assert_eq!(del_val["deleted_count"], 2);
         assert!(!f1.exists() && !f2.exists());
 
-        // 6d. Gallery rating & favorite endpoints persist in rating.sqlite3 & reject invalid inputs
+        // 6d. Gallery rating & favorite endpoints persist in per-folder ratings.json (no sqlite)
         let f3 = state.output_dir.as_ref().unwrap().join("rated.png");
         fs::write(&f3, &png_bytes).unwrap();
         let bad_rate = app
@@ -3582,6 +4792,83 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bad_gen.status(), StatusCode::BAD_REQUEST);
+
+        // 6d. 1-level nested storyboard folder: listing, Range 206 serving, and auto-cleanup on delete
+        let sb_dir = state.output_dir.as_ref().unwrap().join("sb_demo_01");
+        fs::create_dir_all(&sb_dir).unwrap();
+        let fake_mp4 = b"0123456789ABCDEF0123456789abcdef";
+        fs::write(sb_dir.join("final.mp4"), fake_mp4).unwrap();
+        fs::write(
+            sb_dir.join("final.mp4.meta.json"),
+            json!({
+                "recipe": "minimax_h3/t2v",
+                "width": 832,
+                "height": 480,
+                "duration_sec": 10.0,
+                "storyboard": { "role": "final", "shot_count": 2, "folder": "sb_demo_01" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(sb_dir.join("stitch.sh"), "#!/usr/bin/env bash\n").unwrap();
+        fs::write(sb_dir.join("request.json"), "{}").unwrap();
+
+        let sb_list = app
+            .clone()
+            .oneshot(Request::builder().uri("/v1/outputs").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let sb_list_json: Value = serde_json::from_slice(
+            &sb_list.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        let sb_item = sb_list_json["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["filename"] == "sb_demo_01/final.mp4")
+            .expect("nested storyboard final.mp4 listed");
+        assert_eq!(sb_item["mime_type"], "video/mp4");
+        assert_eq!(sb_item["url"], "/v1/outputs/sb_demo_01%2Ffinal.mp4");
+
+        let range_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/outputs/sb_demo_01%2Ffinal.mp4")
+                    .header(header::RANGE, "bytes=0-7")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(range_resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            range_resp.headers().get(header::CONTENT_RANGE).unwrap(),
+            "bytes 0-7/32"
+        );
+        let range_body = range_resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&range_body[..], b"01234567");
+
+        let del_sb = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/outputs/delete_batch")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"filenames": ["sb_demo_01/final.mp4"]}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_sb.status(), StatusCode::OK);
+        assert!(
+            !sb_dir.exists(),
+            "empty storyboard directory + helper scripts should be cleaned up"
+        );
 
         // 7. Cancel endpoints respond cleanly
         let resp = app
@@ -3822,6 +5109,280 @@ mod tests {
         assert_eq!(l1["data"]["finished"], true);
         assert_eq!(l2["event"], "result");
         assert_eq!(l2["data"]["filename"], "out.png");
+
+        let _ = fs::remove_dir_all(&tmp_root);
+    }
+
+    #[tokio::test]
+    async fn video_async_chunked_streaming_and_poster_thumb_sidecars() {
+        let (state, tmp_root) = make_test_state();
+        let out_dir = state.output_dir.clone().unwrap();
+        let app = build_router(Arc::clone(&state));
+
+        // Create a multi-chunk (> 2 * 64 KiB) synthetic MP4 payload with deterministic bytes
+        let payload_len = FILE_STREAM_CHUNK_BYTES * 2 + 12345;
+        let payload: Vec<u8> = (0..payload_len)
+            .map(|i| ((i.wrapping_mul(31) ^ (i >> 8)) & 0xff) as u8)
+            .collect();
+        let mp4_path = out_dir.join("clip.mp4");
+        fs::write(&mp4_path, &payload).unwrap();
+
+        // Persist full-res frame-0 .poster.jpg (320x180) and 160x160 .thumb.jpg sidecars immediately
+        let rgb = vec![120u8; 320 * 180 * 3];
+        let (poster_opt, thumb_opt) = write_video_preview_sidecars(&mp4_path, &rgb, 320, 180);
+        assert!(poster_opt.is_some());
+        assert!(thumb_opt.is_some());
+        assert!(poster_path_for(&mp4_path).ends_with("clip.mp4.poster.jpg"));
+        assert!(thumb_path_for(&mp4_path).ends_with("clip.mp4.thumb.jpg"));
+        assert!(poster_path_for(&mp4_path).is_file());
+        assert!(thumb_path_for(&mp4_path).is_file());
+
+        // 1. /v1/outputs lists only clip.mp4 (excludes .poster.jpg / .thumb.jpg) with poster_url & thumb_url
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri("/v1/outputs").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let outs: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(outs["items"].as_array().unwrap().len(), 1);
+        let item = &outs["items"][0];
+        let poster_url = item["poster_url"].as_str().unwrap();
+        let thumb_url = item["thumb_url"].as_str().unwrap();
+        assert!(poster_url.starts_with("/v1/outputs/clip.mp4?poster=1&v="));
+        assert!(thumb_url.starts_with("/v1/outputs/clip.mp4?thumb=160&v="));
+
+        // Direct GET of sidecar .poster.jpg / .thumb.jpg is hidden as 404
+        for hidden in [
+            "/v1/outputs/clip.mp4.poster.jpg",
+            "/v1/outputs/clip.mp4.thumb.jpg",
+        ] {
+            let r = app
+                .clone()
+                .oneshot(Request::builder().uri(hidden).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        }
+
+        // 2. ?poster=1 returns full-resolution 320x180 JPEG + ETag/304 + immutable cache
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri(poster_url).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()[header::CONTENT_TYPE], "image/jpeg");
+        assert!(resp.headers()[header::CACHE_CONTROL]
+            .to_str()
+            .unwrap()
+            .contains("immutable"));
+        let poster_etag = resp.headers()[header::ETAG].to_str().unwrap().to_string();
+        let poster_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let poster_img = image::load_from_memory(&poster_bytes).unwrap();
+        assert_eq!((poster_img.width(), poster_img.height()), (320, 180));
+
+        let resp_304 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(poster_url)
+                    .header(header::IF_NONE_MATCH, poster_etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_304.status(), StatusCode::NOT_MODIFIED);
+
+        // 3. ?thumb=160 returns pre-generated 160x160 .thumb directly (even without real MP4 stream)
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri(thumb_url).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()[header::CONTENT_TYPE], "image/jpeg");
+        let thumb_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let thumb_img = image::load_from_memory(&thumb_bytes).unwrap();
+        assert_eq!((thumb_img.width(), thumb_img.height()), (160, 160));
+
+        // 4. Full 200 OK async chunked stream preserves exact Content-Length & bytes
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/outputs/clip.mp4")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()[header::ACCEPT_RANGES], "bytes");
+        assert_eq!(
+            resp.headers()[header::CONTENT_LENGTH],
+            payload_len.to_string().as_str()
+        );
+        let full_body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(full_body.as_ref(), payload.as_slice());
+
+        // 5. 206 Partial Content across chunk boundary (open-ended, closed, and suffix ranges)
+        let start = FILE_STREAM_CHUNK_BYTES - 100;
+        let end = FILE_STREAM_CHUNK_BYTES + 200;
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/outputs/clip.mp4")
+                    .header(header::RANGE, format!("bytes={start}-{end}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            resp.headers()[header::CONTENT_RANGE],
+            format!("bytes {start}-{end}/{payload_len}").as_str()
+        );
+        assert_eq!(
+            resp.headers()[header::CONTENT_LENGTH],
+            (end - start + 1).to_string().as_str()
+        );
+        let slice_body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(slice_body.as_ref(), &payload[start..=end]);
+
+        // Open-ended range spanning multiple chunks
+        let open_start = 1000usize;
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/outputs/clip.mp4")
+                    .header(header::RANGE, format!("bytes={open_start}-"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            resp.headers()[header::CONTENT_LENGTH],
+            (payload_len - open_start).to_string().as_str()
+        );
+        let open_body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(open_body.as_ref(), &payload[open_start..]);
+
+        // Suffix range
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/outputs/clip.mp4")
+                    .header(header::RANGE, "bytes=-512")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        let suffix_body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(suffix_body.as_ref(), &payload[payload_len - 512..]);
+
+        // Unsatisfiable range returns 416
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/outputs/clip.mp4")
+                    .header(header::RANGE, format!("bytes={}-", payload_len + 10))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+
+        // 6. DELETE cleans up .mp4, .poster.jpg, and .thumb.jpg sidecars
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/v1/outputs/clip.mp4")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(!mp4_path.exists());
+        assert!(!poster_path_for(&mp4_path).exists());
+        assert!(!thumb_path_for(&mp4_path).exists());
+
+        // 7. Nested image batch folder supports listing, meta_batch, delete_batch, and empty-dir cleanup
+        let batch_dir = out_dir.join("krea2_t2i_20261230_213000_abcd");
+        fs::create_dir_all(&batch_dir).unwrap();
+        let (png_bytes, _) = encode_image_bytes(&vec![90u8; 64 * 64 * 3], 64, 64, "png", 1, 95, None).unwrap();
+        let b1 = batch_dir.join("img_01_01.png");
+        let b2 = batch_dir.join("img_01_02.png");
+        fs::write(&b1, &png_bytes).unwrap();
+        fs::write(&b2, &png_bytes).unwrap();
+
+        let rel1 = "krea2_t2i_20261230_213000_abcd/img_01_01.png";
+        let rel2 = "krea2_t2i_20261230_213000_abcd/img_01_02.png";
+        let meta_batch_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/outputs/meta_batch")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"filenames": [rel1, rel2], "favorite": true, "rating": 5}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(meta_batch_resp.status(), StatusCode::OK);
+        let mb_json: Value = serde_json::from_slice(
+            &meta_batch_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(mb_json["updated_count"], 2);
+
+        // Recreating ServerState loads per-folder ratings.json directly (no rating.sqlite3 needed)
+        assert!(batch_dir.join(ratings::RATINGS_FILENAME).is_file());
+        assert!(!out_dir.join("rating.sqlite3").exists());
+        let reloaded_state = ServerState::new(
+            RecipeRegistry::with_compiled_recipes(),
+            0,
+            tmp_root.join("models"),
+            Some(out_dir.clone()),
+        )
+        .unwrap();
+        let reloaded_items = reloaded_state.list_outputs();
+        assert_eq!(reloaded_items.len(), 2);
+        assert!(reloaded_items
+            .iter()
+            .all(|it| it["favorite"] == true && it["rating"] == 5));
+
+        let del_batch_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/outputs/delete_batch")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({"filenames": [rel1, rel2]}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_batch_resp.status(), StatusCode::OK);
+        assert!(!batch_dir.exists());
 
         let _ = fs::remove_dir_all(&tmp_root);
     }

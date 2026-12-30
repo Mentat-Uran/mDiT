@@ -46,6 +46,16 @@ const QWEN_PAD_ID: i32 = 151643;
 const QWEN35_PAD_ID: i32 = 248044;
 const QWEN35_IM_END_ID: i32 = 248046;
 
+const MINIMAX_H3_EXTRA_SPECIAL: &[(&str, i32)] = &[
+    ("<d>", 151669),
+    ("</d>", 151670),
+    ("<|cutoff|>", 151671),
+    ("<|lyrics_start|>", 151672),
+    ("<|lyrics_end|>", 151673),
+    ("<|caption_start|>", 151674),
+    ("<|caption_end|>", 151675),
+];
+
 const QWEN2_SPLIT_PAT: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const QWEN35_SPLIT_PAT: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
@@ -121,6 +131,16 @@ impl BpeTokenizer {
         cfg_gz: &[u8],
         split_pat: &str,
     ) -> Result<Self> {
+        Self::from_gzipped_with_extras(vocab_gz, merges_gz, cfg_gz, split_pat, &[])
+    }
+
+    fn from_gzipped_with_extras(
+        vocab_gz: &[u8],
+        merges_gz: &[u8],
+        cfg_gz: &[u8],
+        split_pat: &str,
+        extra_special: &[(&str, i32)],
+    ) -> Result<Self> {
         let vocab_json = gunzip_to_string(vocab_gz).context("decompress vocab.json.gz")?;
         let merges_txt = gunzip_to_string(merges_gz).context("decompress merges.txt.gz")?;
         let cfg_json =
@@ -155,6 +175,10 @@ impl BpeTokenizer {
                 special_decoder.insert(tid, info.content.clone());
                 special.insert(info.content, tid);
             }
+        }
+        for &(tok, tid) in extra_special {
+            special_decoder.insert(tid, tok.to_string());
+            special.insert(tok.to_string(), tid);
         }
 
         let mut special_sorted: Vec<&String> = special.keys().collect();
@@ -452,6 +476,34 @@ impl Krea2Tokenizer {
         self.inner
             .append_token_bytes(id, skip_special, &mut dec.pending);
         dec.drain_valid()
+    }
+}
+
+pub struct MiniMaxH3Tokenizer {
+    inner: BpeTokenizer,
+}
+
+impl MiniMaxH3Tokenizer {
+    pub fn from_embedded() -> Result<Self> {
+        Ok(Self {
+            inner: BpeTokenizer::from_gzipped_with_extras(
+                QWEN3_VOCAB_JSON_GZ,
+                QWEN3_MERGES_TXT_GZ,
+                QWEN3_TOKENIZER_CONFIG_JSON_GZ,
+                QWEN2_SPLIT_PAT,
+                MINIMAX_H3_EXTRA_SPECIAL,
+            )?,
+        })
+    }
+
+    /// MiniMax H3 T2VA conditioning uses raw prompt tokens with NO chat template
+    /// (falling back to a single Qwen pad token 151643 if the prompt is empty).
+    pub fn encode_t2va(&self, prompt: &str) -> Vec<i32> {
+        let mut ids = self.inner.encode(prompt);
+        if ids.is_empty() {
+            ids.push(QWEN_PAD_ID);
+        }
+        ids
     }
 }
 

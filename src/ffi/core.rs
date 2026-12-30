@@ -83,6 +83,7 @@ pub mod ffi {
 
         fn cuda_device_count() -> Result<i32>;
         fn query_device_arch(device_id: i32) -> Result<i32>;
+        fn query_device_kernel_timeout(device_id: i32) -> Result<bool>;
 
         fn quantize_fp8_to_nvfp4(
             device_id: i32,

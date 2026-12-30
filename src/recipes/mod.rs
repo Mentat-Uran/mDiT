@@ -1,5 +1,6 @@
 pub mod flux3_klein;
 pub mod krea2;
+pub mod minimax_h3;
 pub mod moss_image;
 
 use crate::request::LoadRecipeRequest;
@@ -90,6 +91,18 @@ pub struct GeneratedImage {
     pub rgb_u8: Vec<u8>,
 }
 
+pub struct GeneratedVideo {
+    pub seed: u64,
+    pub frames: i32,
+    pub fps: i32,
+    pub output_fps: i32,
+    pub audio_sample_rate: i32,
+    pub audio_channels: i32,
+    pub rgb_u8: Vec<u8>,
+    pub audio_pcm_f32: Vec<f32>,
+    pub video_encode: crate::video_encode::VideoEncodeOptions,
+}
+
 pub struct GeneratedOutput {
     pub width: i32,
     pub height: i32,
@@ -97,8 +110,28 @@ pub struct GeneratedOutput {
     pub png_compress: u8,
     pub jpeg_quality: u8,
     pub images: Vec<GeneratedImage>,
+    pub videos: Vec<GeneratedVideo>,
     pub timings: Value,
     /// Normalized params written back to metadata (with defaults filled; per-image seed set on save)
+    pub resolved_params: Value,
+}
+
+#[derive(Debug, Clone)]
+pub struct StoryboardShotPlan {
+    pub shot_index: usize, // 1-based
+    pub prompt: String,
+    pub params: Value, // single-shot params passed to LoadedRecipe::generate
+    pub frames: i32,
+}
+
+#[derive(Debug, Clone)]
+pub struct StoryboardPlan {
+    pub shots: Vec<StoryboardShotPlan>,
+    pub fps: i32,
+    pub transition: String, // "fade" | "cut"
+    pub transition_sec: f64,
+    pub audio_loudnorm: bool,
+    pub video_encode: crate::video_encode::VideoEncodeOptions,
     pub resolved_params: Value,
 }
 
@@ -120,6 +153,12 @@ pub trait LoadedRecipe: Send + Sync {
 
     /// Validate recipe-specific `params` before enqueuing.
     fn validate_params(&self, params: &Value) -> Result<()>;
+
+    /// When a request specifies multiple storyboard shots, expand into an ordered
+    /// shot execution + stitching plan. Returns `Ok(None)` for normal single-clip runs.
+    fn storyboard_plan(&self, _params: &Value) -> Result<Option<StoryboardPlan>> {
+        Ok(None)
+    }
 
     fn generate(
         &self,
@@ -170,6 +209,7 @@ impl RecipeRegistry {
         krea2::register(&mut reg);
         flux3_klein::register(&mut reg);
         moss_image::register(&mut reg);
+        minimax_h3::register(&mut reg);
         reg
     }
 

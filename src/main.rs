@@ -1,13 +1,14 @@
 mod export;
 mod ffi;
-mod gallery_db;
 mod image_input;
 mod image_meta;
 mod prompt_assist;
+mod ratings;
 mod recipes;
 mod request;
 mod server;
 mod tokenizer;
+mod video_encode;
 
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
@@ -112,9 +113,15 @@ fn cmd_info(device: i32) -> Result<()> {
     let reg = RecipeRegistry::with_compiled_recipes();
     let count = ffi::core::ffi::cuda_device_count()?;
     let arch = ffi::core::ffi::query_device_arch(device)?;
+    let has_timeout = ffi::core::ffi::query_device_kernel_timeout(device)?;
     let prec = arch_precision_labels(arch);
     println!("mdit single-binary runtime (Rust + cxx + static C++/CUDA)");
     println!("  CUDA devices:       {count} (cuda:{device} -> SM{arch})");
+    println!(
+        "  CUDA Graph:         {} (kernel_exec_timeout={})",
+        if has_timeout { "disabled" } else { "enabled" },
+        has_timeout
+    );
     println!(
         "  Precision policy:   NVFP4={} / {} | FP8 TE={} | Attn={}",
         prec.nvfp4_smooth, prec.nvfp4_sensitive, prec.fp8_te, prec.attention
@@ -175,23 +182,30 @@ fn apply_param_overrides(params: &mut Value, overrides: &[String]) -> Result<()>
     Ok(())
 }
 
-fn indexed_output_path(base: &PathBuf, global_idx: usize, total_images: usize) -> PathBuf {
-    if total_images <= 1 {
-        return base.clone();
-    }
+fn cli_output_folder(base: &PathBuf) -> PathBuf {
     let stem = base
         .file_stem()
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty())
-        .unwrap_or("out");
-    let filename = match base.extension().and_then(|e| e.to_str()) {
-        Some(ext) if !ext.is_empty() => format!("{stem}_{global_idx:03}.{ext}"),
-        _ => format!("{stem}_{global_idx:03}"),
-    };
+        .unwrap_or("output");
     match base.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join(filename),
-        _ => PathBuf::from(filename),
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(stem),
+        _ => PathBuf::from(stem),
     }
+}
+
+fn cli_image_output_path(base: &PathBuf, batch_idx: u32, img_idx: usize) -> PathBuf {
+    let filename = match base.extension().and_then(|e| e.to_str()) {
+        Some(ext) if !ext.is_empty() => {
+            format!("img_{:02}_{:02}.{ext}", batch_idx + 1, img_idx + 1)
+        }
+        _ => format!("img_{:02}_{:02}.png", batch_idx + 1, img_idx + 1),
+    };
+    cli_output_folder(base).join(filename)
+}
+
+fn cli_video_output_path(base: &PathBuf, shot_idx: usize, ext: &str) -> PathBuf {
+    cli_output_folder(base).join(format!("shot_{:02}.{ext}", shot_idx + 1))
 }
 
 fn explicit_seed_override(overrides: &[String]) -> Option<u64> {
@@ -206,6 +220,60 @@ fn explicit_seed_override(overrides: &[String]) -> Option<u64> {
         }
     }
     found
+}
+
+fn make_cli_progress_printer(batch_size: u32) -> Arc<dyn Fn(&str, Value) + Send + Sync> {
+    let last_printed = std::sync::Mutex::new((String::new(), -1i64));
+    Arc::new(move |ev, payload| {
+        if ev != "progress" {
+            return;
+        }
+        let stage = payload["stage"].as_str().unwrap_or("");
+        if stage.is_empty() {
+            return;
+        }
+        let step = payload["step"].as_i64().unwrap_or(0);
+        let total_steps = payload["total_steps"].as_i64().unwrap_or(0);
+        let step_ms = payload["step_ms"].as_f64().unwrap_or(0.0);
+        let pct = (payload["progress"].as_f64().unwrap_or(0.0).clamp(0.0, 1.0)) * 100.0;
+
+        let mut stage_changed = true;
+        if let Ok(mut guard) = last_printed.lock() {
+            if guard.0 == stage && guard.1 == step {
+                return;
+            }
+            stage_changed = guard.0 != stage;
+            guard.0.clear();
+            guard.0.push_str(stage);
+            guard.1 = step;
+        }
+
+        let bs_tag = if batch_size > 1 {
+            format!(" [bs={batch_size}]")
+        } else {
+            String::new()
+        };
+
+        match stage {
+            "denoise" | "refine" => {
+                if step > 0 && total_steps > 0 {
+                    println!(
+                        "  [{pct:3.0}%] {stage} {step}/{total_steps}{bs_tag} ({:.2}s)",
+                        step_ms / 1000.0,
+                    );
+                } else if stage_changed {
+                    println!("  [{pct:3.0}%] {stage}...");
+                }
+            }
+            _ => {
+                if step > 0 && total_steps > 1 && total_steps <= 8 {
+                    println!("  [{pct:3.0}%] {stage} {step}/{total_steps}");
+                } else if stage_changed {
+                    println!("  [{pct:3.0}%] {stage}...");
+                }
+            }
+        }
+    })
 }
 
 async fn cmd_generate(
@@ -296,7 +364,278 @@ async fn cmd_generate(
         let models_json = loaded.models_json();
         let residency = loaded.residency().to_string();
         let recipe_id = loaded.id().to_string();
+
+        // Native multi-shot storyboard packaging (dedicated folder + shots + scripts + final.mp4)
+        if let Some(plan) = loaded.storyboard_plan(&params)? {
+            let stem = output_c
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("storyboard");
+            let sb_dir = match output_c.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p.join(stem),
+                _ => PathBuf::from(stem),
+            };
+            std::fs::create_dir_all(&sb_dir)?;
+            let folder_name = sb_dir
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| stem.to_string());
+            let sb_batch_id = format!(
+                "cli_sb_{}_{:08x}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0),
+                rand::rng().next_u32()
+            );
+            let shot_count = plan.shots.len();
+            let total_items = shot_count + 1;
+            let vid_ext = plan.video_encode.normalized_container();
+            println!(
+                "[mdit] storyboard mode: {} shots -> folder '{}'",
+                shot_count,
+                sb_dir.display()
+            );
+
+            let mut stitch_specs: Vec<video_encode::StitchShotSpec> =
+                Vec::with_capacity(shot_count);
+            let mut shot_seeds: Vec<u64> = Vec::with_capacity(shot_count);
+            let mut width_common = 0i32;
+            let mut height_common = 0i32;
+            let mut fps_common = 24i32;
+            let mut first_poster_bytes: Option<Vec<u8>> = None;
+            let mut first_thumb_bytes: Option<Vec<u8>> = None;
+
+            for (i, shot) in plan.shots.iter().enumerate() {
+                if cancel.load(Ordering::SeqCst) {
+                    bail!("MDIT_CANCELLED: cancelled before shot {}", shot.shot_index);
+                }
+                println!(
+                    "[mdit] shot {}/{} ({}f): {}",
+                    shot.shot_index,
+                    shot_count,
+                    shot.frames,
+                    shot.prompt.chars().take(80).collect::<String>()
+                );
+                let emit = make_cli_progress_printer(1);
+                let out = loaded.generate(
+                    &format!("cli_s{}", shot.shot_index),
+                    &shot.params,
+                    &GenerateContext {
+                        output_dir: None,
+                        allow_local_image_paths: true,
+                        batch_seeds: Vec::new(),
+                    },
+                    Arc::clone(&cancel),
+                    emit,
+                )?;
+                let Some(vid) = out.videos.into_iter().next() else {
+                    bail!("Shot #{} produced no video output", shot.shot_index);
+                };
+                width_common = out.width;
+                height_common = out.height;
+                let source_fps = vid.fps.max(1);
+                fps_common = if vid.output_fps > 0 {
+                    vid.output_fps
+                } else {
+                    source_fps
+                };
+                let shot_dur = (vid.frames as f64) / (source_fps as f64);
+                let out_frames = (shot_dur * (fps_common as f64)).round() as i32;
+                let shot_file = format!("shot_{:02}.{vid_ext}", shot.shot_index);
+                let shot_path = sb_dir.join(&shot_file);
+                let created_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let mut per_params = out.resolved_params.clone();
+                if let Some(obj) = per_params.as_object_mut() {
+                    obj.insert("seed".into(), json!(vid.seed));
+                }
+                let mut shot_meta = serde_json::to_value(MditRequestFile {
+                    recipe: recipe_id.clone(),
+                    residency: residency.clone(),
+                    models: models_json.clone(),
+                    params: per_params,
+                })?;
+                if let Some(obj) = shot_meta.as_object_mut() {
+                    obj.insert("width".into(), json!(out.width));
+                    obj.insert("height".into(), json!(out.height));
+                    obj.insert("frames".into(), json!(out_frames));
+                    obj.insert("fps".into(), json!(fps_common));
+                    obj.insert("duration_sec".into(), json!(shot_dur));
+                    obj.insert("timings".into(), out.timings.clone());
+                    obj.insert("created_at_ms".into(), json!(created_ms));
+                    obj.insert(
+                        "batch".into(),
+                        json!({
+                            "id": sb_batch_id,
+                            "index": i + 1,
+                            "size": total_items,
+                            "batch_index": i,
+                            "batch_count": shot_count,
+                        }),
+                    );
+                    obj.insert(
+                        "storyboard".into(),
+                        json!({
+                            "role": "shot",
+                            "shot_index": shot.shot_index,
+                            "shot_count": shot_count,
+                            "folder": folder_name,
+                        }),
+                    );
+                }
+                let video_bytes = video_encode::encode_video_bytes(
+                    &vid.rgb_u8,
+                    out.width as u32,
+                    out.height as u32,
+                    vid.frames as u32,
+                    source_fps as u32,
+                    fps_common as u32,
+                    &vid.audio_pcm_f32,
+                    vid.audio_sample_rate as u32,
+                    vid.audio_channels as u32,
+                    &vid.video_encode,
+                    Some(&shot_meta),
+                )?;
+                std::fs::write(&shot_path, &video_bytes)?;
+                let (shot_poster, shot_thumb) = server::write_video_preview_sidecars(
+                    &shot_path,
+                    &vid.rgb_u8,
+                    out.width as u32,
+                    out.height as u32,
+                );
+                if i == 0 {
+                    first_poster_bytes = shot_poster;
+                    first_thumb_bytes = shot_thumb;
+                }
+
+                stitch_specs.push(video_encode::StitchShotSpec {
+                    filename: shot_file.clone(),
+                    duration_sec: shot_dur,
+                    has_audio: !vid.audio_pcm_f32.is_empty(),
+                });
+                shot_seeds.push(vid.seed);
+                let shot_sec = out
+                    .timings
+                    .get("total_ms")
+                    .and_then(|v| v.as_f64())
+                    .map(|ms| format!(", {:.1}s", ms / 1000.0))
+                    .unwrap_or_default();
+                println!(
+                    "  saved {} ({:.2} MB, {}f @ {}fps, seed={}{})",
+                    shot_path.display(),
+                    video_bytes.len() as f64 / 1e6,
+                    vid.frames,
+                    fps_common,
+                    vid.seed,
+                    shot_sec,
+                );
+            }
+
+            let mut final_req_params = plan.resolved_params.clone();
+            if let Some(sb_arr) = final_req_params
+                .get_mut("shots")
+                .and_then(|v| v.as_array_mut())
+            {
+                for (idx, &seed_val) in shot_seeds.iter().enumerate() {
+                    if let Some(dst_shot) = sb_arr.get_mut(idx).and_then(|v| v.as_object_mut()) {
+                        dst_shot.insert("seed".into(), json!(seed_val));
+                    }
+                }
+            }
+            MditRequestFile {
+                recipe: recipe_id.clone(),
+                residency: residency.clone(),
+                models: models_json.clone(),
+                params: final_req_params.clone(),
+            }
+            .write_to_dir(&sb_dir)?;
+
+            let stitch_opts = video_encode::StitchOptions {
+                transition: plan.transition.clone(),
+                transition_sec: plan.transition_sec,
+                audio_loudnorm: plan.audio_loudnorm,
+                fps: plan.fps.max(1) as u32,
+                video_encode: plan.video_encode.clone(),
+            };
+            let est_final_dur =
+                video_encode::estimate_stitched_duration(&stitch_specs, &stitch_opts);
+            let final_frames = (est_final_dur * (fps_common as f64)).round() as i32;
+            let created_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let mut final_meta = serde_json::to_value(MditRequestFile {
+                recipe: recipe_id.clone(),
+                residency: residency.clone(),
+                models: models_json.clone(),
+                params: final_req_params,
+            })?;
+            if let Some(obj) = final_meta.as_object_mut() {
+                obj.insert("width".into(), json!(width_common));
+                obj.insert("height".into(), json!(height_common));
+                obj.insert("frames".into(), json!(final_frames));
+                obj.insert("fps".into(), json!(fps_common));
+                obj.insert("duration_sec".into(), json!(est_final_dur));
+                obj.insert("created_at_ms".into(), json!(created_ms));
+                obj.insert(
+                    "batch".into(),
+                    json!({
+                        "id": sb_batch_id,
+                        "index": 0,
+                        "size": total_items,
+                        "batch_index": 0,
+                        "batch_count": shot_count,
+                    }),
+                );
+                obj.insert(
+                    "storyboard".into(),
+                    json!({
+                        "role": "final",
+                        "shot_count": shot_count,
+                        "folder": folder_name,
+                        "transition": plan.transition,
+                        "transition_sec": plan.transition_sec,
+                        "audio_loudnorm": plan.audio_loudnorm,
+                        "scripts": ["stitch.sh", "stitch.ps1"],
+                    }),
+                );
+            }
+
+            let final_name = format!("final.{vid_ext}");
+            println!(
+                "[mdit] stitching {} shots -> {}...",
+                shot_count,
+                sb_dir.join(&final_name).display()
+            );
+            let (final_path, final_dur) = video_encode::stitch_storyboard_folder(
+                &sb_dir,
+                &stitch_specs,
+                &final_name,
+                &stitch_opts,
+                Some(&final_meta),
+            )?;
+            if let Some(ref pbytes) = first_poster_bytes {
+                let _ = std::fs::write(server::poster_path_for(&final_path), pbytes);
+            }
+            if let Some(ref tbytes) = first_thumb_bytes {
+                let _ = std::fs::write(server::thumb_path_for(&final_path), tbytes);
+            }
+            println!(
+                "[mdit] storyboard complete: {} ({:.2}s, {} shots + stitch.sh / stitch.ps1 in '{}')",
+                final_path.display(),
+                final_dur,
+                shot_count,
+                sb_dir.display()
+            );
+            return Ok(total_items);
+        }
+
         let mut total_saved = 0usize;
+        let mut request_json_written = false;
 
         for batch_idx in 0..batches {
             if cancel.load(Ordering::SeqCst) {
@@ -326,23 +665,7 @@ async fn cmd_generate(
                 Vec::new()
             };
 
-            let emit: Arc<dyn Fn(&str, Value) + Send + Sync> = Arc::new(move |ev, payload| {
-                if ev == "progress" && payload["stage"] == "denoise" {
-                    let bs_tag = if batch_size > 1 {
-                        format!(" [bs={batch_size}]")
-                    } else {
-                        String::new()
-                    };
-                    println!(
-                        "  step {}/{}{} ({:.2}s, progress={:.0}%)",
-                        payload["step"].as_i64().unwrap_or(0),
-                        payload["total_steps"].as_i64().unwrap_or(0),
-                        bs_tag,
-                        payload["step_ms"].as_f64().unwrap_or(0.0) / 1000.0,
-                        payload["progress"].as_f64().unwrap_or(0.0) * 100.0,
-                    );
-                }
-            });
+            let emit = make_cli_progress_printer(batch_size);
 
             let req_id = format!("cli_b{batch_idx}");
             let out = loaded.generate(
@@ -361,6 +684,155 @@ async fn cmd_generate(
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(0);
+
+            if !out.videos.is_empty() {
+                let base_out = if output_c
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("png"))
+                    .unwrap_or(false)
+                {
+                    output_c.with_extension("mp4")
+                } else {
+                    output_c.clone()
+                };
+
+                let t_save0 = Instant::now();
+                let mut saved_paths: Vec<(PathBuf, usize, u64, i32, i32)> =
+                    Vec::with_capacity(out.videos.len());
+                for (vid_idx, vid) in out.videos.iter().enumerate() {
+                    let global_idx = (batch_idx as usize) * (batch_size as usize) + vid_idx;
+                    let vid_ext = vid.video_encode.normalized_container();
+                    let dst_path = cli_video_output_path(&base_out, vid_idx, vid_ext);
+                    if let Some(parent) = dst_path.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                    }
+                    let mut per_params = out.resolved_params.clone();
+                    if let Some(obj) = per_params.as_object_mut() {
+                        obj.insert("seed".into(), json!(vid.seed));
+                    }
+                    if !request_json_written {
+                        if let Some(parent) = dst_path.parent() {
+                            MditRequestFile {
+                                recipe: recipe_id.clone(),
+                                residency: residency.clone(),
+                                models: models_json.clone(),
+                                params: per_params.clone(),
+                            }
+                            .write_to_dir(parent)?;
+                        }
+                        request_json_written = true;
+                    }
+                    let duration_sec = (vid.frames as f64) / (vid.fps.max(1) as f64);
+                    let mut embed_meta = serde_json::to_value(MditRequestFile {
+                        recipe: recipe_id.clone(),
+                        residency: residency.clone(),
+                        models: models_json.clone(),
+                        params: per_params,
+                    })?;
+                    if let Some(obj) = embed_meta.as_object_mut() {
+                        obj.insert("width".into(), json!(out.width));
+                        obj.insert("height".into(), json!(out.height));
+                        obj.insert("frames".into(), json!(vid.frames));
+                        obj.insert("fps".into(), json!(vid.fps));
+                        obj.insert("duration_sec".into(), json!(duration_sec));
+                        obj.insert("audio_sample_rate".into(), json!(vid.audio_sample_rate));
+                        obj.insert("audio_channels".into(), json!(vid.audio_channels));
+                        obj.insert("timings".into(), out.timings.clone());
+                        obj.insert("created_at_ms".into(), json!(created_ms));
+                        if let Some(ref bid) = shared_batch_id_c {
+                            obj.insert(
+                                "batch".into(),
+                                json!({
+                                    "id": bid,
+                                    "index": global_idx,
+                                    "size": total_images,
+                                    "batch_index": batch_idx,
+                                    "batch_count": batches,
+                                }),
+                            );
+                        }
+                    }
+
+                    let src_fps = vid.fps.max(1);
+                    let out_fps = if vid.output_fps > 0 { vid.output_fps } else { src_fps };
+                    let video_bytes = video_encode::encode_video_bytes(
+                        &vid.rgb_u8,
+                        out.width as u32,
+                        out.height as u32,
+                        vid.frames as u32,
+                        src_fps as u32,
+                        out_fps as u32,
+                        &vid.audio_pcm_f32,
+                        vid.audio_sample_rate as u32,
+                        vid.audio_channels as u32,
+                        &vid.video_encode,
+                        Some(&embed_meta),
+                    )?;
+                    std::fs::write(&dst_path, &video_bytes)?;
+                    let _ = server::write_video_preview_sidecars(
+                        &dst_path,
+                        &vid.rgb_u8,
+                        out.width as u32,
+                        out.height as u32,
+                    );
+                    saved_paths.push((dst_path, video_bytes.len(), vid.seed, vid.frames, out_fps));
+                    total_saved += 1;
+                }
+                let save_ms = t_save0.elapsed().as_secs_f64() * 1000.0;
+                let tm = &out.timings;
+                let total_ms = tm["total_ms"].as_f64().unwrap_or(0.0);
+                for (path, nbytes, seed, frames, fps) in &saved_paths {
+                    println!(
+                        "[mdit] saved {} ({:.2} MB, {}x{}, {}f @ {}fps, seed={})",
+                        path.display(),
+                        *nbytes as f64 / 1e6,
+                        out.width,
+                        out.height,
+                        frames,
+                        fps,
+                        seed,
+                    );
+                }
+                let up_ms = tm["upscale_ms"].as_f64().unwrap_or(0.0);
+                let p2_ms = tm["pass2_denoise_ms"].as_f64().unwrap_or(0.0);
+                let up_line = if up_ms > 0.0 || p2_ms > 0.0 {
+                    format!(
+                        "  Stage 2.5 (Upscale):  load={:.2}s, upscale={:.2}s, pass2_refine={:.2}s\n",
+                        tm["load_upscaler_ms"].as_f64().unwrap_or(0.0) / 1e3,
+                        up_ms / 1e3,
+                        p2_ms / 1e3,
+                    )
+                } else {
+                    String::new()
+                };
+                println!(
+                    "  Stage 1 (Text):       load={:.2}s, encode={:.2}s\n  \
+                     Stage 2 (DiT):        load={:.2}s (resident_blocks={}), cond={:.2}s, denoise={:.2}s\n\
+                     {up_line}  \
+                     Stage 3 (Video VAE):  load={:.2}s, decode={:.2}s\n  \
+                     Stage 4 (Audio VAE):  load={:.2}s, decode={:.2}s\n  \
+                     MP4 mux+save:         {:.2}s\n  \
+                     TOTAL (batch):        {:.2}s  (with save: {:.2}s)",
+                    tm["load_text_ms"].as_f64().unwrap_or(0.0) / 1e3,
+                    tm["encode_text_ms"].as_f64().unwrap_or(0.0) / 1e3,
+                    tm["load_dit_ms"].as_f64().unwrap_or(0.0) / 1e3,
+                    tm["dit_resident_blocks"].as_i64().unwrap_or(0),
+                    tm["prepare_cond_ms"].as_f64().unwrap_or(0.0) / 1e3,
+                    tm["denoise_ms"].as_f64().unwrap_or(0.0) / 1e3,
+                    tm["load_video_vae_ms"].as_f64().unwrap_or(0.0) / 1e3,
+                    tm["video_vae_decode_ms"].as_f64().unwrap_or(0.0) / 1e3,
+                    tm["load_audio_vae_ms"].as_f64().unwrap_or(0.0) / 1e3,
+                    tm["audio_vae_decode_ms"].as_f64().unwrap_or(0.0) / 1e3,
+                    save_ms / 1e3,
+                    total_ms / 1e3,
+                    (total_ms + save_ms) / 1e3,
+                );
+                continue;
+            }
+
             let ext = output_c
                 .extension()
                 .and_then(|e| e.to_str())
@@ -380,10 +852,32 @@ async fn cmd_generate(
             let mut saved_paths: Vec<(PathBuf, usize, u64)> = Vec::with_capacity(out.images.len());
             for (img_idx, img) in out.images.iter().enumerate() {
                 let global_idx = (batch_idx as usize) * (batch_size as usize) + img_idx;
-                let dst_path = indexed_output_path(&output_c, global_idx, total_images);
+                let dst_path = cli_image_output_path(&output_c, batch_idx, img_idx);
+                if let Some(parent) = dst_path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                }
                 let mut per_params = out.resolved_params.clone();
                 if let Some(obj) = per_params.as_object_mut() {
                     obj.insert("seed".into(), json!(img.seed));
+                }
+                if !request_json_written {
+                    if let Some(parent) = dst_path.parent() {
+                        let req_params = if total_images <= 1 {
+                            per_params.clone()
+                        } else {
+                            out.resolved_params.clone()
+                        };
+                        MditRequestFile {
+                            recipe: recipe_id.clone(),
+                            residency: residency.clone(),
+                            models: models_json.clone(),
+                            params: req_params,
+                        }
+                        .write_to_dir(parent)?;
+                    }
+                    request_json_written = true;
                 }
                 let mut embed_meta = serde_json::to_value(MditRequestFile {
                     recipe: recipe_id.clone(),
