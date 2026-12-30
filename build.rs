@@ -70,6 +70,10 @@ fn collect_cuda_archs() -> String {
 
 fn apply_msvc_env(cmd: &mut Command, target: &str) {
     if target.contains("msvc") {
+        // Force English cl.exe diagnostics so `/showIncludes` emits ASCII
+        // `Note: including file:` and Ninja tracks `.hpp` deps reliably on
+        // non-English Windows locales (GBK vs UTF-8 prefix mismatch).
+        cmd.env("VSLANG", "1033");
         if let Some(tool) = cc::windows_registry::find_tool(target, "cl.exe") {
             for (k, v) in tool.get_envs() {
                 cmd.env(k, v);
@@ -169,6 +173,48 @@ fn fetch_and_compress_tokenizer(
             );
             enc.write_all(&raw).expect("compress tokenizer asset");
             enc.finish().expect("finish gzip stream");
+        }
+    }
+}
+
+fn newest_header_mtime(dir: &Path) -> Option<SystemTime> {
+    let mut best: Option<SystemTime> = None;
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let cand = if p.is_dir() {
+            newest_header_mtime(&p)
+        } else {
+            match p.extension().and_then(|e| e.to_str()) {
+                Some("h" | "hpp" | "cuh" | "inl") => fs::metadata(&p).ok().and_then(|m| m.modified().ok()),
+                _ => None,
+            }
+        };
+        if let Some(t) = cand {
+            if best.map_or(true, |b| t > b) {
+                best = Some(t);
+            }
+        }
+    }
+    best
+}
+
+fn remove_stale_cpp_objs(dir: &Path, cutoff: SystemTime) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            remove_stale_cpp_objs(&p, cutoff);
+        } else if p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".cpp.obj"))
+        {
+            if let Ok(mtime) = fs::metadata(&p).and_then(|m| m.modified()) {
+                if mtime < cutoff {
+                    let _ = fs::remove_file(&p);
+                }
+            }
         }
     }
 }
@@ -435,26 +481,79 @@ fn main() {
         cuda_root.join("lib64")
     };
 
-    // 1. Configure & build C++/CUDA static libraries via CMake
-    let cmake_build_dir = out_dir.join("cmake-build");
+    // 1. Configure & build C++/CUDA static libraries via CMake in a stable cache
+    //    directory under `<target_dir>/cmake-cache/` so Cargo OUT_DIR hash churn
+    //    (Cargo.toml/build.rs edits, test vs build profiles) never discards compiled
+    //    CUDA kernels.
+    let target_dir = match env::var_os("CARGO_TARGET_DIR") {
+        Some(v) if !v.is_empty() => {
+            let p = PathBuf::from(v);
+            if p.is_absolute() {
+                p
+            } else {
+                manifest_dir.join(p)
+            }
+        }
+        _ => manifest_dir.join("target"),
+    };
+    let profile = env::var("PROFILE").unwrap_or_else(|_| "release".to_string());
+    let arch_key: String = cuda_archs
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let cmake_build_dir = target_dir
+        .join("cmake-cache")
+        .join(format!("{target}_{profile}_{arch_key}"));
     let use_ninja = has_ninja(&target);
 
-    let mut cfg = Command::new("cmake");
-    apply_msvc_env(&mut cfg, &target);
-    cfg.arg("-S")
-        .arg(&csrc_dir)
-        .arg("-B")
-        .arg(&cmake_build_dir)
-        .arg(format!("-DCMAKE_CUDA_ARCHITECTURES={cuda_archs}"))
-        .arg("-DCMAKE_BUILD_TYPE=Release");
-    if use_ninja {
-        cfg.arg("-G").arg("Ninja");
+    let sig_path = cmake_build_dir.join(".mdit-cmake-sig");
+    let expected_sig = format!(
+        "src={}\narchs={}\ncuda={}\nninja={}\nmsvc={}\nvslang=1033\n",
+        csrc_dir.display(),
+        cuda_archs,
+        cuda_root.display(),
+        use_ninja,
+        is_msvc
+    );
+    let build_file_ready = if use_ninja {
+        cmake_build_dir.join("build.ninja").is_file()
+    } else {
+        cmake_build_dir.join("mdit.sln").is_file() || cmake_build_dir.join("Makefile").is_file()
+    };
+    let needs_configure = !cmake_build_dir.join("CMakeCache.txt").is_file()
+        || !build_file_ready
+        || fs::read_to_string(&sig_path).ok().as_deref() != Some(expected_sig.as_str());
+
+    if needs_configure {
+        let mut cfg = Command::new("cmake");
+        apply_msvc_env(&mut cfg, &target);
+        cfg.arg("-S")
+            .arg(&csrc_dir)
+            .arg("-B")
+            .arg(&cmake_build_dir)
+            .arg(format!("-DCMAKE_CUDA_ARCHITECTURES={cuda_archs}"))
+            .arg("-DCMAKE_BUILD_TYPE=Release");
+        if use_ninja {
+            cfg.arg("-G").arg("Ninja");
+        }
+        if is_msvc {
+            cfg.arg("-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL");
+        }
+        let status = cfg.status().expect("Failed to invoke cmake configure");
+        assert!(status.success(), "CMake configure failed");
+        let _ = fs::write(&sig_path, &expected_sig);
     }
-    if is_msvc {
-        cfg.arg("-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL");
+
+    // On localized (e.g. zh-CN CP936) MSVC + Ninja builds, CMake writes UTF-8
+    // `msvc_deps_prefix` into rules.ninja while `cl.exe /showIncludes` emits
+    // system-codepage bytes, causing Ninja to miss `.hpp` header changes on
+    // `.cpp.obj` targets. Invalidate any `.cpp.obj` older than the newest C++
+    // header under `csrc/` (fast ~2s `.cpp` rebuild; keeps slow `.cu.obj` cached).
+    if is_msvc && use_ninja {
+        if let Some(hdr_mtime) = newest_header_mtime(&csrc_dir) {
+            remove_stale_cpp_objs(&cmake_build_dir, hdr_mtime);
+        }
     }
-    let status = cfg.status().expect("Failed to invoke cmake configure");
-    assert!(status.success(), "CMake configure failed");
 
     let mut bld = Command::new("cmake");
     apply_msvc_env(&mut bld, &target);
@@ -472,6 +571,7 @@ fn main() {
         "src/ffi/krea2.rs",
         "src/ffi/flux3_klein.rs",
         "src/ffi/moss_image.rs",
+        "src/ffi/minimax_h3.rs",
     ];
     let bridge_cpp_files = vec![
         csrc_dir.join("mdit").join("bridge_core.cpp"),
@@ -486,6 +586,10 @@ fn main() {
         csrc_dir
             .join("mdit-recipes")
             .join("moss_image")
+            .join("bridge.cpp"),
+        csrc_dir
+            .join("mdit-recipes")
+            .join("minimax_h3")
             .join("bridge.cpp"),
     ];
 
@@ -535,6 +639,7 @@ fn main() {
     println!("cargo:rustc-link-lib=static=mdit_recipe_krea2");
     println!("cargo:rustc-link-lib=static=mdit_recipe_flux3_klein");
     println!("cargo:rustc-link-lib=static=mdit_recipe_moss_image");
+    println!("cargo:rustc-link-lib=static=mdit_recipe_minimax_h3");
     println!("cargo:rustc-link-lib=static=mdit_core");
     println!("cargo:rustc-link-lib=static=cudart_static");
     println!("cargo:rustc-link-lib=dylib=cublas");
