@@ -103,3 +103,9 @@ add_library(mdit_recipe_moss_image STATIC
 )
 mdit_configure_target(mdit_recipe_moss_image)
 target_link_libraries(mdit_recipe_moss_image PUBLIC mdit_core)
+
+add_library(mdit_recipe_minimax_h3 STATIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/mdit-recipes/minimax_h3/t2v.cpp"
+)
+mdit_configure_target(mdit_recipe_minimax_h3)
+target_link_libraries(mdit_recipe_minimax_h3 PUBLIC mdit_core)

@@ -37,6 +37,7 @@ All recipe scripts share a consistent interface:
 | **Krea 2 Turbo** | `krea2/t2i`, `krea2/i2i` | Qwen3-VL-4B FP8 + Krea 2 Turbo NVFP4 + Wan2.1 VAE | No | [`krea2/`](krea2/README.md) |
 | **FLUX.3 Klein** | `flux3_klein/t2i`, `flux3_klein/i2i` | Qwen3-VL-4B FP8 + FLUX.3 Klein NVFP4 + FLUX.2 Full VAE | Yes (`black-forest-labs/flux-3-image-klein-comfy`) | [`flux3_klein/`](flux3_klein/README.md) |
 | **MOSS-Image** | `moss_image/t2i`, `moss_image/i2i` | Qwen3.5-9B W4A8-GPTQ + MOSS-Image SFT INT8 ConvRot + FLUX.2 Full VAE *(+ optional Edit LoRA)* | No (`Comfy-Org/MOSS-Image`) | [`moss_image/`](moss_image/README.md) |
+| **MiniMax H3** | `minimax_h3/t2v` | Qwen3-VL-32B NVFP4-AWQ + MiniMax H3 50L NVFP4 DiT + ViT3D Video VAE + BigVGAN 32 kHz Audio VAE | No (`Comfy-Org/MiniMax-H3`) | [`minimax_h3/`](minimax_h3/README.md) |
 
 > T2I and I2I within each model family share the exact same checkpoint files (no additional weights required). `krea2` and `flux3_klein` share `models/text_encoders/qwen3vl_4b_fp8_scaled.safetensors` (~5.24 GB), and `flux3_klein` and `moss_image` share the exact same FLUX.2 VAE (`models/vae/flux2-vae.safetensors` / `flux2_vae_full.safetensors`, ~321 MiB).
 
@@ -50,6 +51,7 @@ cargo build --release
 ./recipes/krea2/download.sh
 ./recipes/flux3_klein/download.sh
 ./recipes/moss_image/download.sh --with-edit-lora
+./recipes/minimax_h3/download.sh
 
 # 3. Launch HTTP + WebSocket server + embedded Web UI (switch T2I / I2I recipes live in the browser)
 ./target/release/mdit serve --open
@@ -63,4 +65,6 @@ REF_IMAGES=output/flux3_klein_t2i.png ./recipes/flux3_klein/generate_i2i.sh
 
 ./recipes/moss_image/generate_t2i.sh
 REF_IMAGES=output/moss_image_t2i.png ./recipes/moss_image/generate_i2i.sh
+
+./recipes/minimax_h3/generate_t2v.sh
 ```
