@@ -306,65 +306,6 @@ MossLoraMap build_moss_lora_map(const std::vector<LoraSpec> &loras, int dim) {
   return map;
 }
 
-void read_tensor_to_f32(const SafeTensorsFile &st, const std::string &key,
-                        float *dst, std::size_t expected_elems) {
-  const TensorMeta &tm = st.meta(key);
-  const auto bytes = st.data(key);
-  std::size_t elems = 1;
-  for (std::int64_t d : tm.shape) {
-    elems *= static_cast<std::size_t>(d);
-  }
-  if (elems != expected_elems) {
-    throw std::runtime_error("Unexpected tensor element count for " + key);
-  }
-  if (tm.dtype == TensorDType::F32) {
-    std::memcpy(dst, bytes.data(), elems * sizeof(float));
-  } else if (tm.dtype == TensorDType::BF16) {
-    const auto *src = reinterpret_cast<const std::uint16_t *>(bytes.data());
-    for (std::size_t i = 0; i < elems; ++i) {
-      dst[i] = bf16_bits_to_float(src[i]);
-    }
-  } else if (tm.dtype == TensorDType::F16) {
-    const auto *src = reinterpret_cast<const std::uint16_t *>(bytes.data());
-    for (std::size_t i = 0; i < elems; ++i) {
-      dst[i] = f16_bits_to_float(src[i]);
-    }
-  } else {
-    throw std::runtime_error("Unsupported MOSS-Image LoRA dtype for " + key);
-  }
-}
-
-struct LoraMergeScratch {
-  gpu::DeviceBuffer<float> w_f32;
-  gpu::DeviceBuffer<float> a_f32;
-  gpu::DeviceBuffer<float> b_f32;
-  gpu::PinnedBuffer<float> h_a;
-  gpu::PinnedBuffer<float> h_b;
-  std::unique_ptr<gpu::Event> h2d_done;
-
-  void ensure(DeviceId dev, std::size_t w_elems, std::size_t a_elems,
-              std::size_t b_elems) {
-    if (w_f32.size() < w_elems) {
-      w_f32 = gpu::DeviceBuffer<float>(dev, w_elems);
-    }
-    if (a_f32.size() < a_elems) {
-      a_f32 = gpu::DeviceBuffer<float>(dev, a_elems);
-    }
-    if (b_f32.size() < b_elems) {
-      b_f32 = gpu::DeviceBuffer<float>(dev, b_elems);
-    }
-    if (h_a.size() < a_elems) {
-      h_a = gpu::PinnedBuffer<float>(a_elems);
-    }
-    if (h_b.size() < b_elems) {
-      h_b = gpu::PinnedBuffer<float>(b_elems);
-    }
-    if (!h2d_done) {
-      h2d_done = std::make_unique<gpu::Event>(dev);
-    }
-  }
-};
-
 } // namespace
 
 MossImageDiT::MossImageDiT(DeviceId dev, cudaStream_t stream,
@@ -372,17 +313,11 @@ MossImageDiT::MossImageDiT(DeviceId dev, cudaStream_t stream,
                            MossDiTConfig cfg, cublasHandle_t blas,
                            const std::vector<LoraSpec> &loras)
     : dev_(dev), cfg_(cfg), arch_(gpu::query_device_arch(dev)) {
+  (void)blas;
   gpu::DeviceGuard guard(dev_);
   SafeTensorsFile st(safetensors_path);
 
   const MossLoraMap lora_map = build_moss_lora_map(loras, cfg_.dim);
-  std::unique_ptr<gpu::CublasHandle> local_blas;
-  cublasHandle_t blas_handle = blas;
-  if (!lora_map.by_target.empty() && blas_handle == nullptr) {
-    local_blas = std::make_unique<gpu::CublasHandle>(dev_);
-    blas_handle = local_blas->get();
-  }
-  LoraMergeScratch merge_scratch;
 
   auto load_b = [&](const std::string &key) {
     auto buf = load_bf16_tensor(dev_, stream, st, key);
@@ -403,74 +338,45 @@ MossImageDiT::MossImageDiT(DeviceId dev, cudaStream_t stream,
     w.k = static_cast<int>(wm.shape[1]);
     w.weight = load_i8_buf(dev_, stream, st, wk);
     w.scale = load_f32_buf(dev_, stream, st, prefix + ".weight_scale");
-
-    const auto it = lora_map.by_target.find(prefix);
-    if (it != lora_map.by_target.end() && !it->second.empty()) {
-      const std::size_t w_elems =
-          static_cast<std::size_t>(w.n) * static_cast<std::size_t>(w.k);
-      if (merge_scratch.w_f32.size() < w_elems) {
-        merge_scratch.w_f32 = gpu::DeviceBuffer<float>(dev_, w_elems);
-      }
-      gpu::dequant_i8_rowwise(stream, w.weight.data(), w.scale.data(),
-                                     merge_scratch.w_f32.data(), w.n, w.k);
-      gpu::check_cublas(cublasSetStream(blas_handle, stream),
-                        "Set cuBLAS stream for MOSS LoRA merge");
-
-      // In ConvRot256 basis: (W + scale * B @ A) @ H_256 = W_rot + scale * B @ (A @ H_256).
-      for (const MossLoraPatch &patch : it->second) {
-        if (patch.in_features != w.k || (w.k & 255) != 0 ||
-            patch.row_offset < 0 || patch.row_offset + patch.out_slice > w.n) {
-          throw std::runtime_error(
-              "MOSS-Image LoRA dimensions incompatible with " + prefix);
-        }
-        const std::size_t a_elems =
-            static_cast<std::size_t>(patch.rank) * w.k;
-        const std::size_t b_elems =
-            static_cast<std::size_t>(patch.out_slice) * patch.rank;
-        if (merge_scratch.h2d_done) {
-          merge_scratch.h2d_done->synchronize();
-        }
-        merge_scratch.ensure(dev_, w_elems, a_elems, b_elems);
-
-        read_tensor_to_f32(*patch.file, patch.a_key, merge_scratch.h_a.data(),
-                           a_elems);
-        gpu::convrot256_host_inplace(merge_scratch.h_a.data(), patch.rank, w.k);
-        read_tensor_to_f32(*patch.file, patch.b_key, merge_scratch.h_b.data(),
-                           b_elems);
-
-        gpu::check_cuda(
-            cudaMemcpyAsync(merge_scratch.a_f32.data(),
-                            merge_scratch.h_a.data(), a_elems * sizeof(float),
-                            cudaMemcpyHostToDevice, stream),
-            "H2D rotated MOSS LoRA A");
-        gpu::check_cuda(
-            cudaMemcpyAsync(merge_scratch.b_f32.data(),
-                            merge_scratch.h_b.data(), b_elems * sizeof(float),
-                            cudaMemcpyHostToDevice, stream),
-            "H2D MOSS LoRA B");
-        merge_scratch.h2d_done->record(stream);
-
-        // Row-major: W_slice[out_slice, K] += scale * B[out_slice, R] @ A_rot[R, K]
-        // Col-major: W_cm[K, out_slice]    += scale * A_cm[K, R]      @ B_cm[R, out_slice]
-        const float alpha_f = patch.scale;
-        const float beta_f = 1.0F;
-        float *w_slice = merge_scratch.w_f32.data() +
-                         static_cast<std::size_t>(patch.row_offset) * w.k;
-        gpu::check_cublas(
-            cublasSgemm(blas_handle, CUBLAS_OP_N, CUBLAS_OP_N, w.k,
-                        patch.out_slice, patch.rank, &alpha_f,
-                        merge_scratch.a_f32.data(), w.k,
-                        merge_scratch.b_f32.data(), patch.rank, &beta_f,
-                        w_slice, w.k),
-            "cuBLAS SGEMM MOSS ConvRot LoRA merge");
-        ++merged_lora_patches_;
-      }
-      gpu::quant_rowwise_to_i8(stream, merge_scratch.w_f32.data(),
-                                   w.weight.data(), w.scale.data(), w.n, w.k);
-    }
-
     total_weight_bytes_ += w.allocated_bytes();
     return w;
+  };
+
+  auto load_loras = [&](const std::string &prefix, int in_f, int out_f,
+                        bool is_residual_proj,
+                        bool is_ffn_down) -> std::vector<Bf16LoraPatch> {
+    std::vector<Bf16LoraPatch> out;
+    const auto it = lora_map.by_target.find(prefix);
+    if (it == lora_map.by_target.end() || it->second.empty()) {
+      return out;
+    }
+    out.reserve(it->second.size());
+    for (const MossLoraPatch &patch : it->second) {
+      if (patch.in_features != in_f || patch.row_offset < 0 ||
+          patch.row_offset + patch.out_slice > out_f) {
+        throw std::runtime_error(
+            "MOSS-Image LoRA dimensions incompatible with " + prefix);
+      }
+      Bf16LoraPatch lp;
+      lp.rank = patch.rank;
+      lp.cap_rank = patch.rank;
+      lp.row_offset = patch.row_offset;
+      lp.out_slice = patch.out_slice;
+      lp.scale = patch.scale;
+      lp.a = load_bf16_tensor(dev_, stream, *patch.file, patch.a_key);
+      lp.b = load_bf16_tensor(dev_, stream, *patch.file, patch.b_key);
+      total_weight_bytes_ += lp.allocated_bytes();
+      max_lora_rank_ = std::max(max_lora_rank_, lp.rank);
+      if (is_residual_proj) {
+        has_residual_lora_ = true;
+      }
+      if (is_ffn_down) {
+        has_ffn_down_lora_ = true;
+      }
+      ++lora_patch_count_;
+      out.push_back(std::move(lp));
+    }
+    return out;
   };
 
   video_embedder_w_ = load_b("video_embedder.weight");
@@ -520,6 +426,13 @@ MossImageDiT::MossImageDiT(DeviceId dev, cudaStream_t stream,
     blk.o = load_i8(p + ".proj.o");
     blk.ffn_up_gate = load_i8(p + ".proj.ffn_up_gate");
     blk.ffn_down = load_i8(p + ".proj.ffn_down");
+    blk.qkv_loras =
+        load_loras(p + ".proj.qkv", cfg_.dim, 3 * cfg_.dim, false, false);
+    blk.o_loras = load_loras(p + ".proj.o", cfg_.dim, cfg_.dim, true, false);
+    blk.ffn_up_gate_loras = load_loras(p + ".proj.ffn_up_gate", cfg_.dim,
+                                       2 * cfg_.ffn_dim, false, false);
+    blk.ffn_down_loras =
+        load_loras(p + ".proj.ffn_down", cfg_.ffn_dim, cfg_.dim, true, true);
     layers_.push_back(std::move(blk));
   }
 
@@ -588,12 +501,92 @@ MossDiTWorkspace MossImageDiT::allocate_workspace_tokens(
   ws.mod6 = gpu::DeviceBuffer<__nv_bfloat16>(dev_, 6U * D);
   ws.head_mod = gpu::DeviceBuffer<__nv_bfloat16>(dev_, 2U * D);
 
+  if (max_lora_rank_ > 0) {
+    const int lora_x_cols = has_ffn_down_lora_ ? F : D;
+    ws.lora_x = gpu::DeviceBuffer<__nv_bfloat16>(
+        dev_, static_cast<std::size_t>(total_rows) * lora_x_cols);
+    ws.lora_mid = gpu::DeviceBuffer<__nv_bfloat16>(
+        dev_, static_cast<std::size_t>(total_rows) * max_lora_rank_);
+    if (has_residual_lora_) {
+      ws.lora_out = gpu::DeviceBuffer<__nv_bfloat16>(
+          dev_, static_cast<std::size_t>(total_rows) * D);
+    }
+  }
+
   ws.total_bytes = ws.joint.bytes() + ws.attn_out.bytes() + ws.lat_io.bytes() +
                    ws.act_i8.bytes() + ws.act_scales.bytes() +
                    ws.shared_scratch.bytes() + ws.t_emb.bytes() +
                    ws.t_hidden.bytes() + ws.vec.bytes() + ws.mod6.bytes() +
-                   ws.head_mod.bytes();
+                   ws.head_mod.bytes() + ws.lora_x.bytes() +
+                   ws.lora_mid.bytes() + ws.lora_out.bytes();
   return ws;
+}
+
+void MossImageDiT::run_dit_block_o_and_ffn(
+    cublasHandle_t blas, cudaStream_t stream, const DiTBlockWeights &blk,
+    MossDiTWorkspace &ws, const __nv_bfloat16 *gate1,
+    const __nv_bfloat16 *shift2, const __nv_bfloat16 *scale2,
+    const __nv_bfloat16 *gate2, int rows, int padded_rows) const {
+  const int D = cfg_.dim;
+  const int F = cfg_.ffn_dim;
+
+  gpu::convrot256_quant_rows(stream, ws.attn_out.data(), ws.act_i8.data(),
+                             ws.act_scales.data(), rows, D, padded_rows);
+  gpu::int8_gemm(stream, ws.act_i8.data(), ws.act_scales.data(),
+                 blk.o.weight.data(), blk.o.scale.data(), nullptr,
+                 ws.joint.data(), gate1, ws.joint.data(), rows, D, D);
+  if (has_active_bf16_loras(blk.o_loras)) {
+    gpu::check_cuda(
+        cudaMemsetAsync(ws.lora_out.data(), 0,
+                        static_cast<std::size_t>(rows) * D *
+                            sizeof(__nv_bfloat16),
+                        stream),
+        "Zero MOSS o_lora scratch");
+    apply_bf16_loras(blas, stream, blk.o_loras, ws.attn_out.data(),
+                     ws.lora_out.data(), ws.lora_mid.data(), rows, D, D);
+    gpu::gated_residual_add(stream, ws.joint.data(), ws.lora_out.data(), gate1,
+                            rows, D);
+  }
+
+  // SiTU FFN sub-block
+  if (has_active_bf16_loras(blk.ffn_up_gate_loras)) {
+    gpu::rmsnorm_modulate(stream, ws.joint.data(), blk.norm2.data(), scale2,
+                          shift2, ws.lora_x.data(), rows, D, cfg_.norm_eps);
+    gpu::convrot256_quant_rows(stream, ws.lora_x.data(), ws.act_i8.data(),
+                               ws.act_scales.data(), rows, D, padded_rows);
+    gpu::int8_gemm(stream, ws.act_i8.data(), ws.act_scales.data(),
+                   blk.ffn_up_gate.weight.data(), blk.ffn_up_gate.scale.data(),
+                   nullptr, nullptr, nullptr, ws.up_gate_buf, rows, 2 * F, D);
+    apply_bf16_loras(blas, stream, blk.ffn_up_gate_loras, ws.lora_x.data(),
+                     ws.up_gate_buf, ws.lora_mid.data(), rows, D, 2 * F);
+  } else {
+    gpu::fused_rmsnorm_adaln_convrot256_quant(
+        stream, ws.joint.data(), blk.norm2.data(), scale2, shift2,
+        ws.act_i8.data(), ws.act_scales.data(), rows, D, cfg_.norm_eps,
+        padded_rows);
+    gpu::int8_gemm(stream, ws.act_i8.data(), ws.act_scales.data(),
+                   blk.ffn_up_gate.weight.data(), blk.ffn_up_gate.scale.data(),
+                   nullptr, nullptr, nullptr, ws.up_gate_buf, rows, 2 * F, D);
+  }
+
+  gpu::fused_situ_convrot256_quant(stream, ws.up_gate_buf, ws.act_i8.data(),
+                                   ws.act_scales.data(), rows, F, padded_rows);
+  gpu::int8_gemm(stream, ws.act_i8.data(), ws.act_scales.data(),
+                 blk.ffn_down.weight.data(), blk.ffn_down.scale.data(), nullptr,
+                 ws.joint.data(), gate2, ws.joint.data(), rows, D, F);
+  if (has_active_bf16_loras(blk.ffn_down_loras)) {
+    gpu::situ_concat(stream, ws.up_gate_buf, ws.lora_x.data(), rows, F);
+    gpu::check_cuda(
+        cudaMemsetAsync(ws.lora_out.data(), 0,
+                        static_cast<std::size_t>(rows) * D *
+                            sizeof(__nv_bfloat16),
+                        stream),
+        "Zero MOSS ffn_down_lora scratch");
+    apply_bf16_loras(blas, stream, blk.ffn_down_loras, ws.lora_x.data(),
+                     ws.lora_out.data(), ws.lora_mid.data(), rows, F, D);
+    gpu::gated_residual_add(stream, ws.joint.data(), ws.lora_out.data(), gate2,
+                            rows, D);
+  }
 }
 
 MossDiTWorkspace MossImageDiT::allocate_workspace(int max_txt_len, int lat_h,
@@ -773,13 +766,27 @@ MossRefKV MossImageDiT::preprocess_refs(
   for (int i = 0; i < cfg_.num_layers; ++i) {
     const auto &blk = layers_[static_cast<std::size_t>(i)];
 
-    gpu::fused_rmsnorm_adaln_convrot256_quant(
-        stream, ws.joint.data(), blk.norm1.data(), scale1, shift1,
-        ws.act_i8.data(), ws.act_scales.data(), ref_tokens, D, cfg_.norm_eps,
-        padded_tokens);
-    gpu::int8_gemm(stream, ws.act_i8.data(), ws.act_scales.data(),
-                        blk.qkv.weight.data(), blk.qkv.scale.data(), nullptr,
-                        nullptr, nullptr, ws.qkv_buf, ref_tokens, 3 * D, D);
+    if (has_active_bf16_loras(blk.qkv_loras)) {
+      gpu::rmsnorm_modulate(stream, ws.joint.data(), blk.norm1.data(), scale1,
+                            shift1, ws.lora_x.data(), ref_tokens, D,
+                            cfg_.norm_eps);
+      gpu::convrot256_quant_rows(stream, ws.lora_x.data(), ws.act_i8.data(),
+                                 ws.act_scales.data(), ref_tokens, D,
+                                 padded_tokens);
+      gpu::int8_gemm(stream, ws.act_i8.data(), ws.act_scales.data(),
+                     blk.qkv.weight.data(), blk.qkv.scale.data(), nullptr,
+                     nullptr, nullptr, ws.qkv_buf, ref_tokens, 3 * D, D);
+      apply_bf16_loras(blas, stream, blk.qkv_loras, ws.lora_x.data(),
+                       ws.qkv_buf, ws.lora_mid.data(), ref_tokens, D, 3 * D);
+    } else {
+      gpu::fused_rmsnorm_adaln_convrot256_quant(
+          stream, ws.joint.data(), blk.norm1.data(), scale1, shift1,
+          ws.act_i8.data(), ws.act_scales.data(), ref_tokens, D, cfg_.norm_eps,
+          padded_tokens);
+      gpu::int8_gemm(stream, ws.act_i8.data(), ws.act_scales.data(),
+                     blk.qkv.weight.data(), blk.qkv.scale.data(), nullptr,
+                     nullptr, nullptr, ws.qkv_buf, ref_tokens, 3 * D, D);
+    }
     gpu::cache_qkv_attention_layer_d128(
         ws.qkv_buf, blk.q_norm.data(), blk.k_norm.data(), rope_cos.data(),
         rope_sin.data(), cfg_.norm_eps, gpu::RopeLayout::SPLIT_HALF, out.cache,
@@ -787,30 +794,8 @@ MossRefKV MossImageDiT::preprocess_refs(
         ws.attn_scratch, ref_tokens, cfg_.num_heads, stream);
 
     if (i + 1 < cfg_.num_layers) {
-      gpu::convrot256_quant_rows(stream, ws.attn_out.data(),
-                                    ws.act_i8.data(), ws.act_scales.data(),
-                                    ref_tokens, D, padded_tokens);
-      gpu::int8_gemm(stream, ws.act_i8.data(), ws.act_scales.data(),
-                          blk.o.weight.data(), blk.o.scale.data(), nullptr,
-                          ws.joint.data(), gate1, ws.joint.data(), ref_tokens,
-                          D, D);
-
-      gpu::fused_rmsnorm_adaln_convrot256_quant(
-          stream, ws.joint.data(), blk.norm2.data(), scale2, shift2,
-          ws.act_i8.data(), ws.act_scales.data(), ref_tokens, D, cfg_.norm_eps,
-          padded_tokens);
-      gpu::int8_gemm(stream, ws.act_i8.data(), ws.act_scales.data(),
-                          blk.ffn_up_gate.weight.data(),
-                          blk.ffn_up_gate.scale.data(), nullptr, nullptr,
-                          nullptr, ws.up_gate_buf, ref_tokens, 2 * F, D);
-      gpu::fused_situ_convrot256_quant(stream, ws.up_gate_buf,
-                                          ws.act_i8.data(),
-                                          ws.act_scales.data(), ref_tokens, F,
-                                          padded_tokens);
-      gpu::int8_gemm(stream, ws.act_i8.data(), ws.act_scales.data(),
-                          blk.ffn_down.weight.data(), blk.ffn_down.scale.data(),
-                          nullptr, ws.joint.data(), gate2, ws.joint.data(),
-                          ref_tokens, D, F);
+      run_dit_block_o_and_ffn(blas, stream, blk, ws, gate1, shift2, scale2,
+                              gate2, ref_tokens, padded_tokens);
     }
   }
 
@@ -902,42 +887,34 @@ void MossImageDiT::forward_step_ptr(cublasHandle_t blas, cudaStream_t stream,
     const auto &blk = layers_[static_cast<std::size_t>(i)];
 
     // Attention sub-block
-    gpu::fused_rmsnorm_adaln_convrot256_quant(
-        stream, ws.joint.data(), blk.norm1.data(), scale1, shift1,
-        ws.act_i8.data(), ws.act_scales.data(), total_rows, D, cfg_.norm_eps,
-        padded_rows);
-    gpu::int8_gemm(stream, ws.act_i8.data(), ws.act_scales.data(),
-                        blk.qkv.weight.data(), blk.qkv.scale.data(), nullptr,
-                        nullptr, nullptr, ws.qkv_buf, total_rows, 3 * D, D);
+    if (has_active_bf16_loras(blk.qkv_loras)) {
+      gpu::rmsnorm_modulate(stream, ws.joint.data(), blk.norm1.data(), scale1,
+                            shift1, ws.lora_x.data(), total_rows, D,
+                            cfg_.norm_eps);
+      gpu::convrot256_quant_rows(stream, ws.lora_x.data(), ws.act_i8.data(),
+                                 ws.act_scales.data(), total_rows, D,
+                                 padded_rows);
+      gpu::int8_gemm(stream, ws.act_i8.data(), ws.act_scales.data(),
+                     blk.qkv.weight.data(), blk.qkv.scale.data(), nullptr,
+                     nullptr, nullptr, ws.qkv_buf, total_rows, 3 * D, D);
+      apply_bf16_loras(blas, stream, blk.qkv_loras, ws.lora_x.data(),
+                       ws.qkv_buf, ws.lora_mid.data(), total_rows, D, 3 * D);
+    } else {
+      gpu::fused_rmsnorm_adaln_convrot256_quant(
+          stream, ws.joint.data(), blk.norm1.data(), scale1, shift1,
+          ws.act_i8.data(), ws.act_scales.data(), total_rows, D, cfg_.norm_eps,
+          padded_rows);
+      gpu::int8_gemm(stream, ws.act_i8.data(), ws.act_scales.data(),
+                     blk.qkv.weight.data(), blk.qkv.scale.data(), nullptr,
+                     nullptr, nullptr, ws.qkv_buf, total_rows, 3 * D, D);
+    }
     gpu::flash_attention_d128_qkv(
         ws.qkv_buf, blk.q_norm.data(), blk.k_norm.data(), cond.rope_cos.data(),
         cond.rope_sin.data(), cfg_.norm_eps, gpu::RopeLayout::SPLIT_HALF,
         ws.attn_out.data(), ws.attn_scratch, ref_cache, i, total_tokens,
         cfg_.num_heads, stream, batch_size);
-    gpu::convrot256_quant_rows(stream, ws.attn_out.data(), ws.act_i8.data(),
-                                  ws.act_scales.data(), total_rows, D,
-                                  padded_rows);
-    gpu::int8_gemm(stream, ws.act_i8.data(), ws.act_scales.data(),
-                        blk.o.weight.data(), blk.o.scale.data(), nullptr,
-                        ws.joint.data(), gate1, ws.joint.data(), total_rows,
-                        D, D);
-
-    // SiTU FFN sub-block
-    gpu::fused_rmsnorm_adaln_convrot256_quant(
-        stream, ws.joint.data(), blk.norm2.data(), scale2, shift2,
-        ws.act_i8.data(), ws.act_scales.data(), total_rows, D, cfg_.norm_eps,
-        padded_rows);
-    gpu::int8_gemm(stream, ws.act_i8.data(), ws.act_scales.data(),
-                        blk.ffn_up_gate.weight.data(),
-                        blk.ffn_up_gate.scale.data(), nullptr, nullptr, nullptr,
-                        ws.up_gate_buf, total_rows, 2 * F, D);
-    gpu::fused_situ_convrot256_quant(stream, ws.up_gate_buf,
-                                        ws.act_i8.data(), ws.act_scales.data(),
-                                        total_rows, F, padded_rows);
-    gpu::int8_gemm(stream, ws.act_i8.data(), ws.act_scales.data(),
-                        blk.ffn_down.weight.data(), blk.ffn_down.scale.data(),
-                        nullptr, ws.joint.data(), gate2, ws.joint.data(),
-                        total_rows, D, F);
+    run_dit_block_o_and_ffn(blas, stream, blk, ws, gate1, shift2, scale2, gate2,
+                            total_rows, padded_rows);
   }
 
   // 4. Final video head (image tokens 0..img_tokens-1 only, per batch item).

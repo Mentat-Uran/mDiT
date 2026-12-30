@@ -137,14 +137,14 @@ Krea2DiT::Krea2DiT(DeviceId dev, cublasHandle_t blas, cudaStream_t stream,
     b.knorm = load_zero_centered_rmsnorm(dev_, stream, st, p + ".attn.qknorm.knorm.scale");
 
     // Load bit-exact NVFP4 base weights in W4A8 mode (zero re-quantization).
-    b.w_q = load_nvfp4_linear(dev_, blas, stream, st, p + ".attn.wq", nullptr, W4A8, scratch);
-    b.w_k = load_nvfp4_linear(dev_, blas, stream, st, p + ".attn.wk", nullptr, W4A8, scratch);
-    b.w_v = load_nvfp4_linear(dev_, blas, stream, st, p + ".attn.wv", nullptr, W4A8, scratch);
-    b.w_gate = load_nvfp4_linear(dev_, blas, stream, st, p + ".attn.gate", nullptr, W4A8, scratch);
-    b.w_o = load_nvfp4_linear(dev_, blas, stream, st, p + ".attn.wo", nullptr, W4A8, scratch);
-    b.w_gate_mlp = load_nvfp4_linear(dev_, blas, stream, st, p + ".mlp.gate", nullptr, W4A8, scratch);
-    b.w_up_mlp = load_nvfp4_linear(dev_, blas, stream, st, p + ".mlp.up", nullptr, W4A8, scratch);
-    b.w_down = load_nvfp4_linear(dev_, blas, stream, st, p + ".mlp.down", nullptr, W4A8, scratch);
+    b.w_q = load_nvfp4_linear(dev_, stream, st, p + ".attn.wq", W4A8, scratch);
+    b.w_k = load_nvfp4_linear(dev_, stream, st, p + ".attn.wk", W4A8, scratch);
+    b.w_v = load_nvfp4_linear(dev_, stream, st, p + ".attn.wv", W4A8, scratch);
+    b.w_gate = load_nvfp4_linear(dev_, stream, st, p + ".attn.gate", W4A8, scratch);
+    b.w_o = load_nvfp4_linear(dev_, stream, st, p + ".attn.wo", W4A8, scratch);
+    b.w_gate_mlp = load_nvfp4_linear(dev_, stream, st, p + ".mlp.gate", W4A8, scratch);
+    b.w_up_mlp = load_nvfp4_linear(dev_, stream, st, p + ".mlp.up", W4A8, scratch);
+    b.w_down = load_nvfp4_linear(dev_, stream, st, p + ".mlp.down", W4A8, scratch);
 
     // Independent balanced W4A8 LoRA bypasses.
     b.lora_qkvg = load_nvfp4_lora_group4(
@@ -204,14 +204,14 @@ Krea2DiT::Krea2DiT(DeviceId dev, cublasHandle_t blas, cudaStream_t stream,
     //   SM120: Non-sensitive 5 layers -> W4A4, sensitive 3 -> W4A8-FP8
     //   SM89 : All 8 layers -> W4A8-FP8
     //   SM86 : All 8 layers -> W4A8-INT8 (zero-SMEM-B repacked INT8 TC)
-    b.w_q = load_nvfp4_linear(dev_, blas, stream, st, p + ".attn.wq", nullptr, main_mode, scratch);
-    b.w_k = load_nvfp4_linear(dev_, blas, stream, st, p + ".attn.wk", nullptr, main_mode, scratch);
-    b.w_v = load_nvfp4_linear(dev_, blas, stream, st, p + ".attn.wv", nullptr, main_mode, scratch);
-    b.w_gate = load_nvfp4_linear(dev_, blas, stream, st, p + ".attn.gate", nullptr, W4A8, scratch);
-    b.w_o = load_nvfp4_linear(dev_, blas, stream, st, p + ".attn.wo", nullptr, W4A8, scratch);
-    b.w_gate_mlp = load_nvfp4_linear(dev_, blas, stream, st, p + ".mlp.gate", nullptr, main_mode, scratch);
-    b.w_up_mlp = load_nvfp4_linear(dev_, blas, stream, st, p + ".mlp.up", nullptr, main_mode, scratch);
-    b.w_down = load_nvfp4_linear(dev_, blas, stream, st, p + ".mlp.down", nullptr, W4A8, scratch);
+    b.w_q = load_nvfp4_linear(dev_, stream, st, p + ".attn.wq", main_mode, scratch);
+    b.w_k = load_nvfp4_linear(dev_, stream, st, p + ".attn.wk", main_mode, scratch);
+    b.w_v = load_nvfp4_linear(dev_, stream, st, p + ".attn.wv", main_mode, scratch);
+    b.w_gate = load_nvfp4_linear(dev_, stream, st, p + ".attn.gate", W4A8, scratch);
+    b.w_o = load_nvfp4_linear(dev_, stream, st, p + ".attn.wo", W4A8, scratch);
+    b.w_gate_mlp = load_nvfp4_linear(dev_, stream, st, p + ".mlp.gate", main_mode, scratch);
+    b.w_up_mlp = load_nvfp4_linear(dev_, stream, st, p + ".mlp.up", main_mode, scratch);
+    b.w_down = load_nvfp4_linear(dev_, stream, st, p + ".mlp.down", W4A8, scratch);
 
     // Independent balanced LoRA bypasses matched to each base layer's mode
     // so LoRA-B fuses directly into the Base GEMM K-loop (zero RMW HBM traffic!).

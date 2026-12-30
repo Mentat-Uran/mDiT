@@ -41,13 +41,31 @@ Qwen3VLEncoder::load_layer(cudaStream_t stream, int layer_idx,
 Qwen3VLEncoder::Qwen3VLEncoder(DeviceId dev, cudaStream_t stream,
                                const std::string &safetensors_path,
                                Qwen3VLConfig cfg)
-    : dev_(dev), cfg_(cfg), st_(safetensors_path) {
+    : dev_(dev), cfg_(cfg),
+      st_(safetensors_path, /*map_file=*/(cfg.hidden_size < 5120)) {
   gpu::DeviceGuard guard(dev_);
   const auto &probe = st_.meta("model.layers.0.self_attn.q_proj.weight");
+  if (probe.dtype == TensorDType::U8) {
+    // NVFP4-AWQ checkpoint (e.g. qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors):
+    // streamed layer-by-layer during encode() so 32B runs in ~1.2 GB VRAM.
+    is_nvfp4_streaming_ = true;
+    const int n_layers = cfg_.num_layers_to_run;
+    for (int i = 0; i < n_layers; ++i) {
+      const std::string p = "model.layers." + std::to_string(i);
+      for (const char *proj : {".self_attn.q_proj", ".self_attn.k_proj",
+                               ".self_attn.v_proj", ".self_attn.o_proj",
+                               ".mlp.gate_proj", ".mlp.up_proj",
+                               ".mlp.down_proj"}) {
+        const std::string base = p + proj;
+        total_weight_bytes_ += st_.meta(base + ".weight").nbytes;
+        total_weight_bytes_ += st_.meta(base + ".weight_scale").nbytes;
+      }
+    }
+    return;
+  }
   if (probe.dtype != TensorDType::F8_E4M3) {
     throw std::invalid_argument(
-        "Qwen3VLEncoder requires an official FP8 E4M3 checkpoint "
-        "(e.g. qwen3vl_4b_fp8_scaled.safetensors): " +
+        "Qwen3VLEncoder requires an official FP8 E4M3 or NVFP4-AWQ checkpoint: " +
         safetensors_path);
   }
   WeightLoadScratch scratch;
@@ -72,9 +90,370 @@ Qwen3VLEncoder::Qwen3VLEncoder(DeviceId dev, cudaStream_t stream,
 }
 
 gpu::DeviceBuffer<__nv_bfloat16>
+Qwen3VLEncoder::encode_nvfp4_streaming(cudaStream_t stream,
+                                       std::span<const std::int32_t> token_ids,
+                                       int strip_prefix, int valid_len) {
+  gpu::DeviceGuard guard(dev_);
+  const int seq_len = static_cast<int>(token_ids.size());
+  if (seq_len <= 0) {
+    throw std::invalid_argument("Qwen3VLEncoder::encode: empty token_ids");
+  }
+  if (strip_prefix < 0 || strip_prefix >= seq_len) {
+    throw std::invalid_argument("Qwen3VLEncoder::encode: invalid strip_prefix");
+  }
+  const int kv_len =
+      (valid_len > 0 && valid_len < seq_len) ? valid_len : seq_len;
+  const int out_len = seq_len - strip_prefix;
+  const int hidden = cfg_.hidden_size;
+  const int inter = cfg_.intermediate_size;
+  const int q_dim = cfg_.num_heads * cfg_.head_dim;
+  const int kv_dim = cfg_.num_kv_heads * cfg_.head_dim;
+  const gpu::GpuArch arch = gpu::query_device_arch(dev_);
+
+  // 1. Streaming embed_tokens row lookup (INT8 rowwise or BF16) -> BF16 [seq_len, hidden].
+  const TensorMeta &emb_meta = st_.meta("model.embed_tokens.weight");
+  std::vector<__nv_bfloat16> host_x(static_cast<std::size_t>(seq_len) * hidden);
+  if (emb_meta.dtype == TensorDType::I8) {
+    std::vector<std::int8_t> row_i8(static_cast<std::size_t>(hidden));
+    for (int t = 0; t < seq_len; ++t) {
+      const int id = token_ids[static_cast<std::size_t>(t)];
+      if (id < 0 || id >= cfg_.vocab_size) {
+        throw std::out_of_range("Qwen3VLEncoder token_id out of vocab range");
+      }
+      float s = 1.0F;
+      st_.read_slice_into("model.embed_tokens.weight_scale",
+                          static_cast<std::size_t>(id) * sizeof(float), &s,
+                          sizeof(float));
+      st_.read_slice_into("model.embed_tokens.weight",
+                          static_cast<std::size_t>(id) * hidden, row_i8.data(),
+                          static_cast<std::size_t>(hidden));
+      __nv_bfloat16 *dst_row =
+          host_x.data() + static_cast<std::size_t>(t) * hidden;
+      for (int c = 0; c < hidden; ++c) {
+        dst_row[c] = __float2bfloat16(static_cast<float>(row_i8[c]) * s);
+      }
+    }
+  } else if (emb_meta.dtype == TensorDType::BF16) {
+    const std::size_t row_bytes =
+        static_cast<std::size_t>(hidden) * sizeof(__nv_bfloat16);
+    for (int t = 0; t < seq_len; ++t) {
+      const int id = token_ids[static_cast<std::size_t>(t)];
+      if (id < 0 || id >= cfg_.vocab_size) {
+        throw std::out_of_range("Qwen3VLEncoder token_id out of vocab range");
+      }
+      st_.read_slice_into("model.embed_tokens.weight",
+                          static_cast<std::size_t>(id) * row_bytes,
+                          host_x.data() + static_cast<std::size_t>(t) * hidden,
+                          row_bytes);
+    }
+  } else {
+    throw std::runtime_error("Unsupported embed_tokens dtype in Qwen3-VL");
+  }
+
+  gpu::DeviceBuffer<__nv_bfloat16> x(
+      dev_, static_cast<std::size_t>(seq_len) * hidden);
+  gpu::check_cuda(cudaMemcpyAsync(x.data(), host_x.data(),
+                                  host_x.size() * sizeof(__nv_bfloat16),
+                                  cudaMemcpyHostToDevice, stream),
+                  "Upload Qwen3-VL-32B embeddings");
+
+  // 2. Build 1D RoPE tables [seq_len, head_dim / 2].
+  gpu::DeviceBuffer<float> rope_cos(
+      dev_, static_cast<std::size_t>(seq_len) * (cfg_.head_dim / 2));
+  gpu::DeviceBuffer<float> rope_sin(
+      dev_, static_cast<std::size_t>(seq_len) * (cfg_.head_dim / 2));
+  if (kv_len < seq_len) {
+    gpu::build_1d_rope_tables_padded(stream, rope_cos.data(), rope_sin.data(),
+                                     seq_len, kv_len, cfg_.head_dim,
+                                     cfg_.rope_theta);
+  } else {
+    gpu::build_1d_rope_tables(stream, rope_cos.data(), rope_sin.data(), seq_len,
+                              cfg_.head_dim, cfg_.rope_theta);
+  }
+
+  // 3. Activation scratch + single reusable BF16 weight dequant buffer (~250 MB)
+  //    + cuBLAS handle for full-precision BF16 GEMMs (matches full_precision_matrix_mult).
+  gpu::CublasHandle blas(dev_);
+  gpu::check_cublas(cublasSetStream(blas.get(), stream),
+                    "Bind cuBLAS stream for Qwen3-VL-32B");
+
+  gpu::DeviceBuffer<__nv_bfloat16> norm_buf(
+      dev_, static_cast<std::size_t>(seq_len) * hidden);
+  gpu::DeviceBuffer<__nv_bfloat16> q_buf(
+      dev_, static_cast<std::size_t>(seq_len) * q_dim);
+  gpu::DeviceBuffer<__nv_bfloat16> k_buf(
+      dev_, static_cast<std::size_t>(seq_len) * kv_dim);
+  gpu::DeviceBuffer<__nv_bfloat16> v_buf(
+      dev_, static_cast<std::size_t>(seq_len) * kv_dim);
+  gpu::DeviceBuffer<__nv_bfloat16> attn_out_buf(
+      dev_, static_cast<std::size_t>(seq_len) * q_dim);
+  gpu::DeviceBuffer<__nv_bfloat16> o_buf(
+      dev_, static_cast<std::size_t>(seq_len) * hidden);
+  gpu::DeviceBuffer<__nv_bfloat16> mlp_gate_buf(
+      dev_, static_cast<std::size_t>(seq_len) * inter);
+  gpu::DeviceBuffer<__nv_bfloat16> mlp_up_buf(
+      dev_, static_cast<std::size_t>(seq_len) * inter);
+  gpu::DeviceBuffer<__nv_bfloat16> mlp_act_buf(
+      dev_, static_cast<std::size_t>(seq_len) * inter);
+
+  const std::size_t max_w_elems =
+      std::max<std::size_t>(static_cast<std::size_t>(inter) * hidden,
+                            static_cast<std::size_t>(q_dim) * hidden);
+  gpu::DeviceBuffer<__nv_bfloat16> deq_w(dev_, max_w_elems);
+
+  gpu::DeviceBuffer<std::uint8_t> k_fp8(
+      dev_, gpu::AttentionWorkspace::k_fp8_bytes(1, kv_len, cfg_.num_kv_heads));
+  gpu::DeviceBuffer<float> k_sc(
+      dev_, gpu::AttentionWorkspace::k_sc_bytes(1, kv_len, cfg_.num_kv_heads) /
+                sizeof(float));
+  gpu::DeviceBuffer<std::uint8_t> v_fp8_t(
+      dev_, gpu::AttentionWorkspace::v_fp8_t_bytes(1, kv_len, cfg_.num_kv_heads));
+  gpu::DeviceBuffer<float> v_sc(
+      dev_, gpu::AttentionWorkspace::v_sc_bytes(1, kv_len, cfg_.num_kv_heads,
+                                                arch) /
+                sizeof(float));
+  gpu::AttentionWorkspace attn_ws{k_fp8.data(), k_sc.data(), v_fp8_t.data(),
+                                  v_sc.data()};
+
+  // 4. Two ping-pong GPU layer slots + async copy stream + pinned staging (~275 MB/slot).
+  struct ProjLayout {
+    const char *suffix;
+    int out_f;
+    int in_f;
+    bool has_pre_scale;
+  };
+  const std::array<ProjLayout, 7> proj_defs = {{
+      {".self_attn.q_proj", q_dim, hidden, false},
+      {".self_attn.k_proj", kv_dim, hidden, false},
+      {".self_attn.v_proj", kv_dim, hidden, false},
+      {".self_attn.o_proj", hidden, q_dim, true},
+      {".mlp.gate_proj", inter, hidden, false},
+      {".mlp.up_proj", inter, hidden, false},
+      {".mlp.down_proj", hidden, inter, true},
+  }};
+
+  auto align16 = [](std::size_t x) -> std::size_t { return (x + 15U) & ~15U; };
+  struct SlotOffsets {
+    std::size_t input_ln = 0;
+    std::size_t post_attn_ln = 0;
+    std::size_t q_norm = 0;
+    std::size_t k_norm = 0;
+    std::array<std::size_t, 7> w_off{};
+    std::array<std::size_t, 7> s_off{};
+    std::array<std::size_t, 7> pre_off{};
+    std::size_t total_bytes = 0;
+  } off;
+
+  {
+    std::size_t cur = 0;
+    off.input_ln = cur;
+    cur = align16(cur + static_cast<std::size_t>(hidden) * sizeof(__nv_bfloat16));
+    off.post_attn_ln = cur;
+    cur = align16(cur + static_cast<std::size_t>(hidden) * sizeof(__nv_bfloat16));
+    off.q_norm = cur;
+    cur = align16(cur + static_cast<std::size_t>(cfg_.head_dim) * sizeof(__nv_bfloat16));
+    off.k_norm = cur;
+    cur = align16(cur + static_cast<std::size_t>(cfg_.head_dim) * sizeof(__nv_bfloat16));
+    for (std::size_t p = 0; p < 7; ++p) {
+      const std::string base = "model.layers.0" + std::string(proj_defs[p].suffix);
+      off.w_off[p] = cur;
+      cur = align16(cur + st_.meta(base + ".weight").nbytes);
+      off.s_off[p] = cur;
+      cur = align16(cur + st_.meta(base + ".weight_scale").nbytes);
+      if (proj_defs[p].has_pre_scale) {
+        off.pre_off[p] = cur;
+        cur = align16(cur + static_cast<std::size_t>(proj_defs[p].in_f) *
+                                sizeof(__nv_bfloat16));
+      }
+    }
+    off.total_bytes = cur;
+  }
+
+  gpu::Stream copy_stream(dev_);
+  std::array<gpu::DeviceBuffer<std::uint8_t>, 2> gpu_slots{
+      gpu::DeviceBuffer<std::uint8_t>(dev_, off.total_bytes),
+      gpu::DeviceBuffer<std::uint8_t>(dev_, off.total_bytes)};
+  std::array<gpu::PinnedBuffer<std::byte>, 2> pinned_slots{
+      gpu::PinnedBuffer<std::byte>(off.total_bytes),
+      gpu::PinnedBuffer<std::byte>(off.total_bytes)};
+  std::array<gpu::Event, 2> h2d_done{gpu::Event(dev_), gpu::Event(dev_)};
+  std::array<gpu::Event, 2> compute_done{gpu::Event(dev_), gpu::Event(dev_)};
+  std::array<std::array<float, 7>, 2> slot_scale2{};
+  std::array<std::array<bool, 7>, 2> slot_has_pre{};
+  std::array<bool, 2> slot_used{false, false};
+
+  auto stage_layer = [&](int layer_idx, int s) {
+    if (slot_used[s]) {
+      // Wait for previous compute on slot `s` before overwriting pinned/GPU buffer.
+      compute_done[s].synchronize();
+    }
+    const std::string p = "model.layers." + std::to_string(layer_idx);
+    std::byte *dst = pinned_slots[s].data();
+    auto copy_tensor = [&](const std::string &key, std::size_t byte_off) {
+      const std::size_t nb = st_.meta(key).nbytes;
+      st_.read_into(key, dst + byte_off, nb);
+    };
+    copy_tensor(p + ".input_layernorm.weight", off.input_ln);
+    copy_tensor(p + ".post_attention_layernorm.weight", off.post_attn_ln);
+    copy_tensor(p + ".self_attn.q_norm.weight", off.q_norm);
+    copy_tensor(p + ".self_attn.k_norm.weight", off.k_norm);
+    for (std::size_t j = 0; j < 7; ++j) {
+      const std::string base = p + proj_defs[j].suffix;
+      copy_tensor(base + ".weight", off.w_off[j]);
+      copy_tensor(base + ".weight_scale", off.s_off[j]);
+      slot_scale2[s][j] = st_.read_scalar_f32(base + ".weight_scale_2");
+      const std::string pre_key = base + ".pre_quant_scale";
+      if (proj_defs[j].has_pre_scale && st_.has(pre_key)) {
+        copy_tensor(pre_key, off.pre_off[j]);
+        slot_has_pre[s][j] = true;
+      } else {
+        slot_has_pre[s][j] = false;
+      }
+    }
+    gpu::check_cuda(
+        cudaMemcpyAsync(gpu_slots[s].data(), pinned_slots[s].data(),
+                        off.total_bytes, cudaMemcpyHostToDevice,
+                        copy_stream.get()),
+        "Async H2D Qwen3-VL-32B layer");
+    h2d_done[s].record(copy_stream.get());
+    slot_used[s] = true;
+  };
+
+  auto linear_nvfp4_bf16 = [&](int s, std::size_t proj_idx,
+                               const __nv_bfloat16 *in_bf16,
+                               __nv_bfloat16 *out_bf16) {
+    const int out_f = proj_defs[proj_idx].out_f;
+    const int in_f = proj_defs[proj_idx].in_f;
+    const std::uint8_t *base = gpu_slots[s].data();
+    const __nv_bfloat16 *mat_in = in_bf16;
+    if (slot_has_pre[s][proj_idx]) {
+      const auto *pre =
+          reinterpret_cast<const __nv_bfloat16 *>(base + off.pre_off[proj_idx]);
+      // Input buffers passed to o_proj (attn_out_buf) and down_proj (mlp_act_buf)
+      // are consumed exclusively here, so scaling in-place is safe and zero-alloc.
+      gpu::mul_rowwise_bf16(stream, in_bf16, pre,
+                            const_cast<__nv_bfloat16 *>(in_bf16), seq_len, in_f);
+    }
+    gpu::dequantize_comfy_nvfp4_to_bf16(
+        stream, base + off.w_off[proj_idx], base + off.s_off[proj_idx],
+        slot_scale2[s][proj_idx], deq_w.data(), out_f, in_f);
+    // Row-major out[seq_len, out_f] = in[seq_len, in_f] @ W[out_f, in_f]^T
+    // => col-major out^T[out_f, seq_len] = W^T^T[out_f, in_f] @ in^T[in_f, seq_len]
+    const float alpha = 1.0F;
+    const float beta = 0.0F;
+    gpu::check_cublas(
+        cublasGemmEx(blas.get(), CUBLAS_OP_T, CUBLAS_OP_N, out_f, seq_len, in_f,
+                     &alpha, deq_w.data(), CUDA_R_16BF, in_f, mat_in,
+                     CUDA_R_16BF, in_f, &beta, out_bf16, CUDA_R_16BF, out_f,
+                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+        "Qwen3-VL-32B BF16 GEMM");
+  };
+
+  const int num_taps = static_cast<int>(cfg_.tap_layers.size());
+  gpu::DeviceBuffer<__nv_bfloat16> taps_out(
+      dev_, static_cast<std::size_t>(out_len) * num_taps * hidden);
+
+  auto record_tap = [&](int tap_idx) {
+    const __nv_bfloat16 *src_ptr =
+        x.data() + static_cast<std::size_t>(strip_prefix) * hidden;
+    __nv_bfloat16 *dst_ptr =
+        taps_out.data() + static_cast<std::size_t>(tap_idx) * hidden;
+    gpu::check_cuda(
+        cudaMemcpy2DAsync(dst_ptr,
+                          static_cast<std::size_t>(num_taps) * hidden *
+                              sizeof(__nv_bfloat16),
+                          src_ptr,
+                          static_cast<std::size_t>(hidden) *
+                              sizeof(__nv_bfloat16),
+                          static_cast<std::size_t>(hidden) *
+                              sizeof(__nv_bfloat16),
+                          static_cast<std::size_t>(out_len),
+                          cudaMemcpyDeviceToDevice, stream),
+        "Copy Qwen3-VL-32B layer tap");
+  };
+
+  if (cfg_.num_layers_to_run > 0) {
+    stage_layer(0, 0);
+  }
+
+  int next_tap = 0;
+  for (int i = 0; i < cfg_.num_layers_to_run; ++i) {
+    if (next_tap < num_taps && cfg_.tap_layers[next_tap] == i) {
+      record_tap(next_tap++);
+    }
+    const int cur_s = i & 1;
+    const int nxt_s = (i + 1) & 1;
+
+    gpu::check_cuda(cudaStreamWaitEvent(stream, h2d_done[cur_s].get(), 0),
+                    "Wait Qwen3-VL-32B layer H2D");
+    if (i + 1 < cfg_.num_layers_to_run) {
+      stage_layer(i + 1, nxt_s);
+    }
+
+    const std::uint8_t *base = gpu_slots[cur_s].data();
+    const auto *input_ln =
+        reinterpret_cast<const __nv_bfloat16 *>(base + off.input_ln);
+    const auto *post_attn_ln =
+        reinterpret_cast<const __nv_bfloat16 *>(base + off.post_attn_ln);
+    const auto *q_norm =
+        reinterpret_cast<const __nv_bfloat16 *>(base + off.q_norm);
+    const auto *k_norm =
+        reinterpret_cast<const __nv_bfloat16 *>(base + off.k_norm);
+
+    // Pre-attention RMSNorm + Q, K, V
+    gpu::rms_norm(stream, x.data(), input_ln, norm_buf.data(), seq_len, hidden,
+                  cfg_.rms_norm_eps);
+    linear_nvfp4_bf16(cur_s, 0, norm_buf.data(), q_buf.data());
+    linear_nvfp4_bf16(cur_s, 1, norm_buf.data(), k_buf.data());
+    linear_nvfp4_bf16(cur_s, 2, norm_buf.data(), v_buf.data());
+
+    // Per-head QK-norm + Split-Half 1D RoPE + Causal 8:1 GQA Attention
+    gpu::flash_attention_d128_qk_rope(
+        q_buf.data(), k_buf.data(), v_buf.data(), q_norm, k_norm,
+        rope_cos.data(), rope_sin.data(), cfg_.rms_norm_eps,
+        gpu::RopeLayout::SPLIT_HALF, nullptr, attn_out_buf.data(), attn_ws, 1,
+        seq_len, kv_len, cfg_.num_heads, cfg_.num_kv_heads,
+        gpu::GateMode::NONE, /*causal=*/true, stream);
+
+    // Output projection + residual
+    linear_nvfp4_bf16(cur_s, 3, attn_out_buf.data(), o_buf.data());
+    gpu::residual_add(stream, x.data(), o_buf.data(),
+                      static_cast<std::size_t>(seq_len) * hidden);
+
+    // Post-attention RMSNorm + SwiGLU MLP + residual
+    gpu::rms_norm(stream, x.data(), post_attn_ln, norm_buf.data(), seq_len,
+                  hidden, cfg_.rms_norm_eps);
+    linear_nvfp4_bf16(cur_s, 4, norm_buf.data(), mlp_gate_buf.data());
+    linear_nvfp4_bf16(cur_s, 5, norm_buf.data(), mlp_up_buf.data());
+    gpu::swiglu_split(stream, mlp_gate_buf.data(), mlp_up_buf.data(),
+                      mlp_act_buf.data(), seq_len, inter);
+    linear_nvfp4_bf16(cur_s, 6, mlp_act_buf.data(), o_buf.data());
+    gpu::residual_add(stream, x.data(), o_buf.data(),
+                      static_cast<std::size_t>(seq_len) * hidden);
+
+    compute_done[cur_s].record(stream);
+  }
+
+  if (next_tap < num_taps && cfg_.tap_layers[next_tap] == cfg_.num_layers_to_run) {
+    record_tap(next_tap++);
+  }
+  if (next_tap != num_taps) {
+    throw std::runtime_error(
+        "Qwen3VLEncoder did not collect all configured layer taps");
+  }
+
+  copy_stream.synchronize();
+  gpu::check_cuda(cudaStreamSynchronize(stream), "Sync Qwen3-VL-32B encode");
+  return taps_out;
+}
+
+gpu::DeviceBuffer<__nv_bfloat16>
 Qwen3VLEncoder::encode(cudaStream_t stream,
                        std::span<const std::int32_t> token_ids,
                        int strip_prefix, int valid_len) {
+  if (is_nvfp4_streaming_) {
+    return encode_nvfp4_streaming(stream, token_ids, strip_prefix, valid_len);
+  }
   gpu::DeviceGuard guard(dev_);
   const int seq_len = static_cast<int>(token_ids.size());
   if (seq_len <= 0) {

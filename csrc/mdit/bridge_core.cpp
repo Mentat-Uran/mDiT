@@ -47,6 +47,11 @@ std::int32_t query_device_arch(std::int32_t device_id) {
       mdit::gpu::query_device_arch(mdit::gpu::device_from_ordinal(device_id)));
 }
 
+bool query_device_kernel_timeout(std::int32_t device_id) {
+  return mdit::gpu::device_has_kernel_timeout(
+      mdit::gpu::device_from_ordinal(device_id));
+}
+
 Nvfp4QuantOut quantize_fp8_to_nvfp4(std::int32_t device_id,
                                     rust::Slice<const std::uint8_t> fp8_bytes,
                                     float weight_scale, std::int32_t rows,

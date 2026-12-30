@@ -32,6 +32,7 @@ struct TensorMeta {
 class SafeTensorsFile {
 public:
   explicit SafeTensorsFile(const std::string &path);
+  SafeTensorsFile(const std::string &path, bool map_file);
   ~SafeTensorsFile();
 
   SafeTensorsFile(const SafeTensorsFile &) = delete;
@@ -40,9 +41,15 @@ public:
   SafeTensorsFile &operator=(SafeTensorsFile &&other) noexcept;
 
   const std::string &path() const { return path_; }
+  bool is_mapped() const noexcept { return mapped_ != nullptr; }
   bool has(const std::string &name) const;
   const TensorMeta &meta(const std::string &name) const;
   std::span<const std::byte> data(const std::string &name) const;
+  // Read tensor bytes directly into `dst` (works for both mapped and non-mapped
+  // files; non-mapped mode avoids bloating process Working Set on 20+ GB files).
+  void read_into(const std::string &name, void *dst, std::size_t nbytes) const;
+  void read_slice_into(const std::string &name, std::size_t byte_offset,
+                       void *dst, std::size_t nbytes) const;
   std::vector<std::string> keys() const;
   const std::unordered_map<std::string, std::string> &metadata() const {
     return metadata_;
@@ -132,7 +139,11 @@ load_half_tensor_u16(DeviceId dev, cudaStream_t stream,
                      const SafeTensorsFile &st, const std::string &key,
                      gpu::HalfDType dtype);
 
-// Load a 2D BF16 linear weight [out, in] and merge any matching LoRAs on GPU.
+// Load a 2D floating-point (BF16/F16/F32) linear weight [out, in] and merge any
+// matching floating-point LoRAs in FP32 before converting to BF16.
+// Policy: in-weight LoRA merging is ONLY permitted for unquantized floating-point
+// weights; quantized weights (NVFP4 / INT8 / FP8) must keep exact base weights
+// and apply LoRAs via a runtime bypass (`Nvfp4Lora*` or `Bf16LoraPatch`).
 gpu::DeviceBuffer<__nv_bfloat16>
 load_bf16_linear_with_loras(DeviceId dev, cublasHandle_t blas,
                             cudaStream_t stream, const SafeTensorsFile &st,
@@ -141,13 +152,44 @@ load_bf16_linear_with_loras(DeviceId dev, cublasHandle_t blas,
                             WeightLoadScratch &scratch);
 
 // Load a ComfyUI NVFP4 linear layer (base_key + ".weight", ".weight_scale",
-// ".weight_scale_2"), merge any matching LoRAs on GPU, and prepare into
-// arch-specific optimal MMA layout.
+// ".weight_scale_2") bit-exact without re-quantization and prepare into
+// arch-specific optimal MMA layout. LoRAs are never merged into NVFP4 weights;
+// use `load_nvfp4_lora_*` runtime bypasses instead.
 gpu::Nvfp4PreparedWeight
-load_nvfp4_linear(DeviceId dev, cublasHandle_t blas, cudaStream_t stream,
-                  const SafeTensorsFile &st, const std::string &base_key,
-                  const LoraIndex *loras, gpu::Nvfp4LinearMode act_mode,
+load_nvfp4_linear(DeviceId dev, cudaStream_t stream, const SafeTensorsFile &st,
+                  const std::string &base_key, gpu::Nvfp4LinearMode act_mode,
                   WeightLoadScratch &scratch);
+
+// Exact BF16 runtime LoRA bypass patch for quantized linear layers (e.g. INT8
+// ConvRot256 in MiniMax H3 / MOSS-Image), supporting optional output-channel
+// slicing (`row_offset`, `out_slice`) for fused projections such as QKV.
+struct Bf16LoraPatch {
+  gpu::DeviceBuffer<__nv_bfloat16> a; // [cap_rank, in_features] BF16
+  gpu::DeviceBuffer<__nv_bfloat16> b; // [out_slice, cap_rank] BF16
+  int rank = 0;                       // active rank (0 = inactive)
+  int cap_rank = 0;                   // allocated capacity rank
+  int row_offset = 0;                 // output channel start offset
+  int out_slice = 0;                  // output channel count (0 -> full out_f)
+  float scale = 0.0F;
+
+  std::size_t allocated_bytes() const noexcept { return a.bytes() + b.bytes(); }
+};
+
+bool has_active_bf16_loras(const std::vector<Bf16LoraPatch> &patches) noexcept;
+
+// Load all matching LoRA entries for `base_key` onto GPU as exact BF16 patches.
+std::vector<Bf16LoraPatch>
+load_bf16_lora_patches(DeviceId dev, cudaStream_t stream,
+                       const LoraIndex *loras, const std::string &base_key,
+                       int in_features, int out_features, int row_offset = 0);
+
+// Apply exact BF16 runtime LoRA patches in-place onto `y_io[rows, out_f]`:
+//   y_io[:, row_offset : row_offset + out_slice] += scale * (x_in @ A^T) @ B^T
+// `lora_mid` must hold at least `rows * max_rank` BF16 elements.
+void apply_bf16_loras(cublasHandle_t blas, cudaStream_t stream,
+                      const std::vector<Bf16LoraPatch> &patches,
+                      const __nv_bfloat16 *x_in, __nv_bfloat16 *y_io,
+                      __nv_bfloat16 *lora_mid, int rows, int in_f, int out_f);
 
 // Independent W4A8 NVFP4 LoRA bypass for a single projection:
 //   y += (x_fp8 @ A_nvfp4^T)_fp8 @ B_nvfp4^T

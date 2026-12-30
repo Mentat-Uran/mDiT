@@ -202,26 +202,64 @@ __global__ void quantize_f32_to_nvfp4_kernel(
   }
 }
 
-__global__ void dequantize_nvfp4_to_f32_kernel(
-    const std::uint8_t *__restrict__ src_packed,
-    const std::uint8_t *__restrict__ src_scales, float scale_2,
-    float *__restrict__ dst_f32, std::size_t num_blocks) {
+__global__ void dequantize_comfy_nvfp4_to_bf16_kernel(
+    const std::uint8_t *__restrict__ src_packed_hi_first,
+    const std::uint8_t *__restrict__ src_scales_blocked, float scale_2,
+    __nv_bfloat16 *__restrict__ dst_bf16, int rows, int cols_blocks,
+    int n_col_blocks) {
+  const std::size_t num_blocks =
+      static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols_blocks);
   const std::size_t block_idx =
       static_cast<std::size_t>(blockIdx.x) * THREADS + threadIdx.x;
   if (block_idx >= num_blocks) {
     return;
   }
 
-  const float eff_scale = decode_e4m3_scale(src_scales[block_idx]) * scale_2;
-  const std::uint8_t *in = src_packed + block_idx * (NVFP4_BLOCK_SIZE / 2);
-  float *out = dst_f32 + block_idx * NVFP4_BLOCK_SIZE;
+  const int r = static_cast<int>(block_idx / static_cast<std::size_t>(cols_blocks));
+  const int c = static_cast<int>(block_idx % static_cast<std::size_t>(cols_blocks));
+  const int rb = r >> 7;
+  const int r_in = r & 127;
+  const int r_grp = r_in >> 5;
+  const int r_mod = r_in & 31;
+  const int cb = c >> 2;
+  const int c_in = c & 3;
+  const std::size_t scale_off =
+      (static_cast<std::size_t>(rb) * static_cast<std::size_t>(n_col_blocks) +
+       static_cast<std::size_t>(cb)) *
+          512U +
+      static_cast<std::size_t>(r_mod) * 16U +
+      static_cast<std::size_t>(r_grp) * 4U + static_cast<std::size_t>(c_in);
+
+  const float eff_scale = decode_e4m3_scale(src_scales_blocked[scale_off]) * scale_2;
+  const std::uint8_t *in =
+      src_packed_hi_first + block_idx * (NVFP4_BLOCK_SIZE / 2);
+  __nv_bfloat16 *out = dst_bf16 + block_idx * NVFP4_BLOCK_SIZE;
 
 #pragma unroll
   for (int p = 0; p < NVFP4_BLOCK_SIZE / 2; ++p) {
     const std::uint8_t byte = in[p];
-    out[2 * p + 0] = dequantize_fp4_e2m1(byte & 0xFU) * eff_scale;
-    out[2 * p + 1] = dequantize_fp4_e2m1((byte >> 4) & 0xFU) * eff_scale;
+    // ComfyUI comfy_kitchen hi_first=True: high nibble is even element, low nibble is odd.
+    out[2 * p + 0] =
+        __float2bfloat16(dequantize_fp4_e2m1((byte >> 4) & 0xFU) * eff_scale);
+    out[2 * p + 1] =
+        __float2bfloat16(dequantize_fp4_e2m1(byte & 0xFU) * eff_scale);
   }
+}
+
+__global__ void mul_rowwise_bf16_kernel(
+    const __nv_bfloat16 *__restrict__ x,
+    const __nv_bfloat16 *__restrict__ scale, __nv_bfloat16 *__restrict__ out,
+    int rows, int cols) {
+  const std::size_t total =
+      static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols);
+  const std::size_t idx =
+      static_cast<std::size_t>(blockIdx.x) * THREADS + threadIdx.x;
+  if (idx >= total) {
+    return;
+  }
+  const int c = static_cast<int>(idx % static_cast<std::size_t>(cols));
+  out[idx] = __float2bfloat16(__bfloat162float(x[idx]) *
+                              __bfloat162float(scale[c]));
 }
 
 __global__ void dequantize_fp8_to_f32_kernel(
@@ -566,18 +604,36 @@ void quantize_f32_to_nvfp4(cudaStream_t stream, const float *src_f32,
   check_cuda(cudaGetLastError(), "Launch quantize_f32_to_nvfp4_kernel");
 }
 
-void dequantize_nvfp4_to_f32(cudaStream_t stream,
-                             const std::uint8_t *src_packed,
-                             const std::uint8_t *src_scales_e4m3,
-                             float scale_2, float *dst_f32, int rows,
-                             int cols) {
+void dequantize_comfy_nvfp4_to_bf16(cudaStream_t stream,
+                                    const std::uint8_t *src_packed_hi_first,
+                                    const std::uint8_t *src_scales_blocked,
+                                    float scale_2, __nv_bfloat16 *dst_bf16,
+                                    int rows, int cols) {
   validate_nvfp4_shape(rows, cols);
+  const int cols_blocks = cols / NVFP4_BLOCK_SIZE;
+  const int n_col_blocks = (cols_blocks + 3) / 4;
   const std::size_t num_blocks =
-      static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / NVFP4_BLOCK_SIZE);
+      static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols_blocks);
   const int grid = static_cast<int>((num_blocks + THREADS - 1) / THREADS);
-  dequantize_nvfp4_to_f32_kernel<<<grid, THREADS, 0, stream>>>(
-      src_packed, src_scales_e4m3, scale_2, dst_f32, num_blocks);
-  check_cuda(cudaGetLastError(), "Launch dequantize_nvfp4_to_f32_kernel");
+  dequantize_comfy_nvfp4_to_bf16_kernel<<<grid, THREADS, 0, stream>>>(
+      src_packed_hi_first, src_scales_blocked, scale_2, dst_bf16, rows,
+      cols_blocks, n_col_blocks);
+  check_cuda(cudaGetLastError(),
+             "Launch dequantize_comfy_nvfp4_to_bf16_kernel");
+}
+
+void mul_rowwise_bf16(cudaStream_t stream, const __nv_bfloat16 *x_bf16,
+                      const __nv_bfloat16 *scale_bf16, __nv_bfloat16 *out_bf16,
+                      int rows, int cols) {
+  const std::size_t total =
+      static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols);
+  if (total == 0) {
+    return;
+  }
+  const int grid = static_cast<int>((total + THREADS - 1) / THREADS);
+  mul_rowwise_bf16_kernel<<<grid, THREADS, 0, stream>>>(x_bf16, scale_bf16,
+                                                        out_bf16, rows, cols);
+  check_cuda(cudaGetLastError(), "Launch mul_rowwise_bf16_kernel");
 }
 
 void dequantize_fp8_to_f32(cudaStream_t stream, const std::uint8_t *src_fp8,

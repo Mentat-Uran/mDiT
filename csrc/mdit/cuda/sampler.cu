@@ -160,6 +160,27 @@ __global__ void er_sde_cfg_step_f32_kernel(
   x[idx] = x_next;
 }
 
+__global__ void res_multistep_flow_step_f32_kernel(
+    float *__restrict__ x, const float *__restrict__ vel,
+    float *__restrict__ old_denoised, std::size_t count, float sigma, float c_x,
+    float c_d0, float c_dold, bool has_old) {
+  const std::size_t idx =
+      static_cast<std::size_t>(blockIdx.x) * THREADS + threadIdx.x;
+  if (idx >= count) {
+    return;
+  }
+  const float xi = x[idx];
+  const float d0 = xi + sigma * vel[idx];
+  if (c_x == 0.0F) {
+    x[idx] = d0;
+  } else if (!has_old) {
+    x[idx] = c_x * xi + (1.0F - c_x) * d0;
+  } else {
+    x[idx] = c_x * xi + c_d0 * d0 + c_dold * old_denoised[idx];
+  }
+  old_denoised[idx] = d0;
+}
+
 } // namespace
 
 void fill_seeded_normal(cudaStream_t stream, float *output,
@@ -229,6 +250,16 @@ void er_sde_cfg_step(cudaStream_t stream, float *x, const float *v_cond,
       cfg_scale, is_final, stage_used, c_x, c_d0, c_d1, inv_dl1, c_d2,
       inv_dl2_half, c_noise);
   check_cuda(cudaPeekAtLastError(), "Launch er_sde_cfg_step_f32_kernel");
+}
+
+void res_multistep_flow_step(cudaStream_t stream, float *x, const float *vel,
+                             float *old_denoised, std::size_t count,
+                             float sigma, float c_x, float c_d0, float c_dold,
+                             bool has_old) {
+  const int grid = static_cast<int>((count + THREADS - 1) / THREADS);
+  res_multistep_flow_step_f32_kernel<<<grid, THREADS, 0, stream>>>(
+      x, vel, old_denoised, count, sigma, c_x, c_d0, c_dold, has_old);
+  check_cuda(cudaPeekAtLastError(), "Launch res_multistep_flow_step_f32_kernel");
 }
 
 } // namespace mdit::gpu

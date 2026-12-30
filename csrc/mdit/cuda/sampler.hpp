@@ -47,4 +47,15 @@ void er_sde_cfg_step(cudaStream_t stream, float *x, const float *v_cond,
                          float c_d1, float inv_dl1, float c_d2,
                          float inv_dl2_half, float c_noise);
 
+// Deterministic 2nd-order exponential Adams-Bashforth (`res_multistep`) step
+// for Rectified Flow with raw velocity `v = data - noise` (`denoised = x + sigma * v`):
+//   is_final (c_x == 0): x = d0
+//   !has_old:            x = c_x * x + (1 - c_x) * d0
+//   has_old:             x = c_x * x + c_d0 * d0 + c_dold * old_denoised
+// Updates `old_denoised = d0` in-place.
+void res_multistep_flow_step(cudaStream_t stream, float *x, const float *vel,
+                             float *old_denoised, std::size_t count,
+                             float sigma, float c_x, float c_d0, float c_dold,
+                             bool has_old);
+
 } // namespace mdit::gpu

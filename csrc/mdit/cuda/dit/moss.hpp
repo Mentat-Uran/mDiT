@@ -23,4 +23,8 @@ void situ_split(cudaStream_t stream, const __nv_bfloat16 *hidden,
                      const __nv_bfloat16 *gate, __nv_bfloat16 *out, int rows,
                      int ffn_dim);
 
+// Elementwise SiTU activation on concatenated [rows, 2 * ffn_dim] ([hidden | gate]) -> [rows, ffn_dim] BF16.
+void situ_concat(cudaStream_t stream, const __nv_bfloat16 *up_gate,
+                 __nv_bfloat16 *out, int rows, int ffn_dim);
+
 } // namespace mdit::gpu

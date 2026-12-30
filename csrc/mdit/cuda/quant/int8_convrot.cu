@@ -154,6 +154,8 @@ enum class ConvRotPreOp : int {
   SITU_CONCAT = 2,
   RMSNORM_ADD1 = 3,
   SWIGLU_SPLIT = 4,
+  RMSNORM_WEIGHTED = 5,
+  SWIGLU_CONCAT = 6,
 };
 
 // Generic 1-CTA-per-row fused PreOp + ConvRot256 + row-wise INT8 quantizer.
@@ -215,7 +217,8 @@ __global__ void fused_convrot256_quant_i8_kernel(
       s_row[c0 + 7] = f3.y;
     }
   } else if constexpr (PREOP == ConvRotPreOp::RMSNORM_ADALN ||
-                       PREOP == ConvRotPreOp::RMSNORM_ADD1) {
+                       PREOP == ConvRotPreOp::RMSNORM_ADD1 ||
+                       PREOP == ConvRotPreOp::RMSNORM_WEIGHTED) {
     const auto *src =
         reinterpret_cast<const uint4 *>(x + static_cast<std::size_t>(row) * cols);
     const int cols_v8 = cols >> 3;
@@ -270,6 +273,8 @@ __global__ void fused_convrot256_quant_i8_kernel(
       float v = s_row[c] * inv_rms;
       if constexpr (PREOP == ConvRotPreOp::RMSNORM_ADD1) {
         v *= (1.0F + __bfloat162float(norm_w[c]));
+      } else if constexpr (PREOP == ConvRotPreOp::RMSNORM_WEIGHTED) {
+        v *= __bfloat162float(norm_w[c]);
       } else {
         const float nw = __bfloat162float(norm_w[c]);
         const float sc = __bfloat162float(mod_scale[c]);
@@ -321,12 +326,21 @@ __global__ void fused_convrot256_quant_i8_kernel(
       s_row[c0 + 6] = eval_situ(h3.x, g3.x);
       s_row[c0 + 7] = eval_situ(h3.y, g3.y);
     }
-  } else if constexpr (PREOP == ConvRotPreOp::SWIGLU_SPLIT) {
-    // x = gate [rows, cols], x2 = up [rows, cols]
-    const auto *g_src =
-        reinterpret_cast<const uint4 *>(x + static_cast<std::size_t>(row) * cols);
-    const auto *u_src = reinterpret_cast<const uint4 *>(
-        x2 + static_cast<std::size_t>(row) * cols);
+  } else if constexpr (PREOP == ConvRotPreOp::SWIGLU_SPLIT ||
+                       PREOP == ConvRotPreOp::SWIGLU_CONCAT) {
+    // SWIGLU_SPLIT: x = gate [rows, cols], x2 = up [rows, cols]
+    // SWIGLU_CONCAT: x = [gate | up] [rows, 2 * cols]
+    const __nv_bfloat16 *g_row =
+        (PREOP == ConvRotPreOp::SWIGLU_CONCAT)
+            ? (x + static_cast<std::size_t>(row) *
+                       static_cast<std::size_t>(cols) * 2U)
+            : (x + static_cast<std::size_t>(row) * cols);
+    const __nv_bfloat16 *u_row =
+        (PREOP == ConvRotPreOp::SWIGLU_CONCAT)
+            ? (g_row + cols)
+            : (x2 + static_cast<std::size_t>(row) * cols);
+    const auto *g_src = reinterpret_cast<const uint4 *>(g_row);
+    const auto *u_src = reinterpret_cast<const uint4 *>(u_row);
     const int cols_v8 = cols >> 3;
     auto eval_swiglu = [](float g, float u) -> float {
       return (g / (1.0F + __expf(-g))) * u;
@@ -466,7 +480,8 @@ __global__ void fast_convrot256_quant_i8_kernel(
       vals[g][6] = f3.x; vals[g][7] = f3.y;
     }
   } else if constexpr (PREOP == ConvRotPreOp::RMSNORM_ADALN ||
-                       PREOP == ConvRotPreOp::RMSNORM_ADD1) {
+                       PREOP == ConvRotPreOp::RMSNORM_ADD1 ||
+                       PREOP == ConvRotPreOp::RMSNORM_WEIGHTED) {
     const auto *src_v8 = reinterpret_cast<const uint4 *>(
         x + static_cast<std::size_t>(row) * COLS);
     float sq = 0.0F;
@@ -514,7 +529,10 @@ __global__ void fast_convrot256_quant_i8_kernel(
     __syncthreads();
     const float inv_rms = s_scalar;
     const auto *nw_v8 = reinterpret_cast<const uint4 *>(norm_w);
-    if constexpr (PREOP == ConvRotPreOp::RMSNORM_ADD1) {
+    if constexpr (PREOP == ConvRotPreOp::RMSNORM_ADD1 ||
+                  PREOP == ConvRotPreOp::RMSNORM_WEIGHTED) {
+      constexpr float ADD_BIAS =
+          (PREOP == ConvRotPreOp::RMSNORM_ADD1) ? 1.0F : 0.0F;
       #pragma unroll
       for (int g = 0; g < G_PER_WARP; ++g) {
         const int idx = (warp + g * WARPS) * 32 + lane;
@@ -527,14 +545,14 @@ __global__ void fast_convrot256_quant_i8_kernel(
             *reinterpret_cast<const __nv_bfloat162 *>(&rn.z));
         const float2 n3 = __bfloat1622float2(
             *reinterpret_cast<const __nv_bfloat162 *>(&rn.w));
-        vals[g][0] *= inv_rms * (1.0F + n0.x);
-        vals[g][1] *= inv_rms * (1.0F + n0.y);
-        vals[g][2] *= inv_rms * (1.0F + n1.x);
-        vals[g][3] *= inv_rms * (1.0F + n1.y);
-        vals[g][4] *= inv_rms * (1.0F + n2.x);
-        vals[g][5] *= inv_rms * (1.0F + n2.y);
-        vals[g][6] *= inv_rms * (1.0F + n3.x);
-        vals[g][7] *= inv_rms * (1.0F + n3.y);
+        vals[g][0] *= inv_rms * (ADD_BIAS + n0.x);
+        vals[g][1] *= inv_rms * (ADD_BIAS + n0.y);
+        vals[g][2] *= inv_rms * (ADD_BIAS + n1.x);
+        vals[g][3] *= inv_rms * (ADD_BIAS + n1.y);
+        vals[g][4] *= inv_rms * (ADD_BIAS + n2.x);
+        vals[g][5] *= inv_rms * (ADD_BIAS + n2.y);
+        vals[g][6] *= inv_rms * (ADD_BIAS + n3.x);
+        vals[g][7] *= inv_rms * (ADD_BIAS + n3.y);
       }
     } else {
       const auto *sc_v8 = reinterpret_cast<const uint4 *>(mod_scale);
@@ -597,11 +615,19 @@ __global__ void fast_convrot256_quant_i8_kernel(
       vals[g][4] = eval_situ(h2.x, g2.x); vals[g][5] = eval_situ(h2.y, g2.y);
       vals[g][6] = eval_situ(h3.x, g3.x); vals[g][7] = eval_situ(h3.y, g3.y);
     }
-  } else if constexpr (PREOP == ConvRotPreOp::SWIGLU_SPLIT) {
-    const auto *g_src = reinterpret_cast<const uint4 *>(
-        x + static_cast<std::size_t>(row) * COLS);
-    const auto *u_src = reinterpret_cast<const uint4 *>(
-        x2 + static_cast<std::size_t>(row) * COLS);
+  } else if constexpr (PREOP == ConvRotPreOp::SWIGLU_SPLIT ||
+                       PREOP == ConvRotPreOp::SWIGLU_CONCAT) {
+    const __nv_bfloat16 *g_row =
+        (PREOP == ConvRotPreOp::SWIGLU_CONCAT)
+            ? (x + static_cast<std::size_t>(row) *
+                       static_cast<std::size_t>(COLS) * 2U)
+            : (x + static_cast<std::size_t>(row) * COLS);
+    const __nv_bfloat16 *u_row =
+        (PREOP == ConvRotPreOp::SWIGLU_CONCAT)
+            ? (g_row + COLS)
+            : (x2 + static_cast<std::size_t>(row) * COLS);
+    const auto *g_src = reinterpret_cast<const uint4 *>(g_row);
+    const auto *u_src = reinterpret_cast<const uint4 *>(u_row);
     auto eval_swiglu = [](float g, float u) -> float {
       return (g / (1.0F + __expf(-g))) * u;
     };
@@ -672,6 +698,157 @@ __global__ void fast_convrot256_quant_i8_kernel(
   }
 }
 
+// Pure-register 3-segment weighted RMSNorm + AdaLN + ConvRot256 + INT8 quant
+// for MiniMax H3 DiT (`COLS == 5376`: WARPS=7, G_PER_WARP=3, 224 threads/CTA).
+template <int WARPS, int G_PER_WARP>
+__global__ void fast_rmsnorm_adaln_3seg_convrot256_quant_i8_kernel(
+    const __nv_bfloat16 *__restrict__ x,
+    const __nv_bfloat16 *__restrict__ norm_w,
+    const __nv_bfloat16 *__restrict__ mod_3seg, std::int8_t *__restrict__ out,
+    float *__restrict__ row_scales, int rows, float eps, int seg1, int seg2,
+    int sub_offset, int row_offset) {
+  constexpr int COLS = WARPS * G_PER_WARP * 256;
+  constexpr int THREADS = WARPS * 32;
+  __shared__ float s_warp_red[WARPS];
+  __shared__ float s_scalar;
+
+  const int row = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+
+  std::int8_t *out_row = out + static_cast<std::size_t>(row) * COLS;
+  if (row >= rows) {
+    auto *dst_v16 = reinterpret_cast<uint4 *>(out_row);
+    constexpr int COLS_V16 = COLS >> 4;
+    for (int i = tid; i < COLS_V16; i += THREADS) {
+      dst_v16[i] = make_uint4(0U, 0U, 0U, 0U);
+    }
+    if (tid == 0) {
+      row_scales[row] = 0.0F;
+    }
+    return;
+  }
+
+  float vals[G_PER_WARP][8];
+  const auto *src_v8 =
+      reinterpret_cast<const uint4 *>(x + static_cast<std::size_t>(row) * COLS);
+  float sq = 0.0F;
+  #pragma unroll
+  for (int g = 0; g < G_PER_WARP; ++g) {
+    const int idx = (warp + g * WARPS) * 32 + lane;
+    const uint4 raw = src_v8[idx];
+    const float2 f0 = __bfloat1622float2(
+        *reinterpret_cast<const __nv_bfloat162 *>(&raw.x));
+    const float2 f1 = __bfloat1622float2(
+        *reinterpret_cast<const __nv_bfloat162 *>(&raw.y));
+    const float2 f2 = __bfloat1622float2(
+        *reinterpret_cast<const __nv_bfloat162 *>(&raw.z));
+    const float2 f3 = __bfloat1622float2(
+        *reinterpret_cast<const __nv_bfloat162 *>(&raw.w));
+    vals[g][0] = f0.x; vals[g][1] = f0.y;
+    vals[g][2] = f1.x; vals[g][3] = f1.y;
+    vals[g][4] = f2.x; vals[g][5] = f2.y;
+    vals[g][6] = f3.x; vals[g][7] = f3.y;
+    sq = __fmaf_rn(f0.x, f0.x,
+                   __fmaf_rn(f0.y, f0.y,
+                             __fmaf_rn(f1.x, f1.x,
+                                       __fmaf_rn(f1.y, f1.y, sq))));
+    sq = __fmaf_rn(f2.x, f2.x,
+                   __fmaf_rn(f2.y, f2.y,
+                             __fmaf_rn(f3.x, f3.x,
+                                       __fmaf_rn(f3.y, f3.y, sq))));
+  }
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    sq += __shfl_xor_sync(0xFFFFFFFFU, sq, off);
+  }
+  if (lane == 0) {
+    s_warp_red[warp] = sq;
+  }
+  __syncthreads();
+  if (tid == 0) {
+    float total = 0.0F;
+    #pragma unroll
+    for (int w = 0; w < WARPS; ++w) {
+      total += s_warp_red[w];
+    }
+    s_scalar = rsqrtf(total / static_cast<float>(COLS) + eps);
+  }
+  __syncthreads();
+
+  const float inv_rms = s_scalar;
+  const int g_row = row_offset + row;
+  const int seg = (g_row < seg1) ? 0 : ((g_row < seg2) ? 1 : 2);
+  const __nv_bfloat16 *mod_shift =
+      mod_3seg + static_cast<std::size_t>(seg) * (6U * COLS) + sub_offset;
+  const __nv_bfloat16 *mod_scale = mod_shift + COLS;
+
+  const auto *nw_v8 = reinterpret_cast<const uint4 *>(norm_w);
+  const auto *sc_v8 = reinterpret_cast<const uint4 *>(mod_scale);
+  const auto *sh_v8 = reinterpret_cast<const uint4 *>(mod_shift);
+  #pragma unroll
+  for (int g = 0; g < G_PER_WARP; ++g) {
+    const int idx = (warp + g * WARPS) * 32 + lane;
+    const uint4 rn = __ldg(nw_v8 + idx);
+    const uint4 rsc = __ldg(sc_v8 + idx);
+    const uint4 rsh = __ldg(sh_v8 + idx);
+    auto apply2 = [&](float &a, float &b, std::uint32_t wn, std::uint32_t ws,
+                      std::uint32_t wsh) {
+      const float2 nw = __bfloat1622float2(
+          *reinterpret_cast<const __nv_bfloat162 *>(&wn));
+      const float2 sc = __bfloat1622float2(
+          *reinterpret_cast<const __nv_bfloat162 *>(&ws));
+      const float2 sh = __bfloat1622float2(
+          *reinterpret_cast<const __nv_bfloat162 *>(&wsh));
+      a = __fmaf_rn(a * inv_rms * nw.x, 1.0F + sc.x, sh.x);
+      b = __fmaf_rn(b * inv_rms * nw.y, 1.0F + sc.y, sh.y);
+    };
+    apply2(vals[g][0], vals[g][1], rn.x, rsc.x, rsh.x);
+    apply2(vals[g][2], vals[g][3], rn.y, rsc.y, rsh.y);
+    apply2(vals[g][4], vals[g][5], rn.z, rsc.z, rsh.z);
+    apply2(vals[g][6], vals[g][7], rn.w, rsc.w, rsh.w);
+  }
+
+  float amax = 0.0F;
+  #pragma unroll
+  for (int g = 0; g < G_PER_WARP; ++g) {
+    amax = fmaxf(amax, convrot256_regs_inplace(vals[g]));
+  }
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFU, amax, off));
+  }
+  if (lane == 0) {
+    s_warp_red[warp] = amax;
+  }
+  __syncthreads();
+  if (tid == 0) {
+    float row_max = 0.0F;
+    #pragma unroll
+    for (int w = 0; w < WARPS; ++w) {
+      row_max = fmaxf(row_max, s_warp_red[w]);
+    }
+    const float sc = fmaxf(row_max * (1.0F / 127.0F), 1.0e-30F);
+    row_scales[row] = sc;
+    s_scalar = 1.0F / sc;
+  }
+  __syncthreads();
+
+  const float inv_sc = s_scalar;
+  auto *dst_v8 = reinterpret_cast<uint2 *>(out_row);
+  #pragma unroll
+  for (int g = 0; g < G_PER_WARP; ++g) {
+    const int idx = (warp + g * WARPS) * 32 + lane;
+    uint2 pack;
+    pack.x = pack_s8x4_clamp(vals[g][0] * inv_sc, vals[g][1] * inv_sc,
+                             vals[g][2] * inv_sc, vals[g][3] * inv_sc);
+    pack.y = pack_s8x4_clamp(vals[g][4] * inv_sc, vals[g][5] * inv_sc,
+                             vals[g][6] * inv_sc, vals[g][7] * inv_sc);
+    dst_v8[idx] = pack;
+  }
+}
+
 template <ConvRotPreOp PREOP>
 void launch_convrot_quant(cudaStream_t stream, const __nv_bfloat16 *x,
                           const __nv_bfloat16 *x2, const __nv_bfloat16 *norm_w,
@@ -679,15 +856,23 @@ void launch_convrot_quant(cudaStream_t stream, const __nv_bfloat16 *x,
                           const __nv_bfloat16 *mod_shift, std::int8_t *out_i8,
                           float *out_row_scales, int rows, int cols, float eps,
                           int padded_rows) {
-  if (cols <= 0 || (cols & 255) != 0 || cols > 12288) {
+  if (cols <= 0 || (cols & 255) != 0 || cols > 16384) {
     throw std::invalid_argument(
-        "ConvRot256 quant requires 0 < cols <= 12288 divisible by 256");
+        "ConvRot256 quant requires 0 < cols <= 16384 divisible by 256");
   }
   const int launch_rows = (padded_rows > rows) ? padded_rows : rows;
   if (launch_rows <= 0) {
     return;
   }
-  // Zero-dynamic-SMEM pure-register fast paths for exact MOSS-Image / Qwen3.5 widths.
+  // Zero-dynamic-SMEM pure-register fast paths for exact MOSS-Image / Qwen3.5 /
+  // MiniMax H3 (DiT & Video VAE) column widths.
+  if (cols == 2048) {
+    fast_convrot256_quant_i8_kernel<PREOP, 8, 1>
+        <<<launch_rows, 256, 0, stream>>>(x, x2, norm_w, mod_scale, mod_shift,
+                                          out_i8, out_row_scales, rows, eps);
+    check_cuda(cudaPeekAtLastError(), "Launch fast_convrot256_quant_i8 (2048)");
+    return;
+  }
   if (cols == 3072) {
     fast_convrot256_quant_i8_kernel<PREOP, 6, 2>
         <<<launch_rows, 192, 0, stream>>>(x, x2, norm_w, mod_scale, mod_shift,
@@ -702,6 +887,20 @@ void launch_convrot_quant(cudaStream_t stream, const __nv_bfloat16 *x,
     check_cuda(cudaPeekAtLastError(), "Launch fast_convrot256_quant_i8 (4096)");
     return;
   }
+  if (cols == 5376) {
+    fast_convrot256_quant_i8_kernel<PREOP, 7, 3>
+        <<<launch_rows, 224, 0, stream>>>(x, x2, norm_w, mod_scale, mod_shift,
+                                          out_i8, out_row_scales, rows, eps);
+    check_cuda(cudaPeekAtLastError(), "Launch fast_convrot256_quant_i8 (5376)");
+    return;
+  }
+  if (cols == 7168) {
+    fast_convrot256_quant_i8_kernel<PREOP, 14, 2>
+        <<<launch_rows, 448, 0, stream>>>(x, x2, norm_w, mod_scale, mod_shift,
+                                          out_i8, out_row_scales, rows, eps);
+    check_cuda(cudaPeekAtLastError(), "Launch fast_convrot256_quant_i8 (7168)");
+    return;
+  }
   if (cols == 8192) {
     fast_convrot256_quant_i8_kernel<PREOP, 16, 2>
         <<<launch_rows, 512, 0, stream>>>(x, x2, norm_w, mod_scale, mod_shift,
@@ -714,6 +913,13 @@ void launch_convrot_quant(cudaStream_t stream, const __nv_bfloat16 *x,
         <<<launch_rows, 512, 0, stream>>>(x, x2, norm_w, mod_scale, mod_shift,
                                           out_i8, out_row_scales, rows, eps);
     check_cuda(cudaPeekAtLastError(), "Launch fast_convrot256_quant_i8 (12288)");
+    return;
+  }
+  if (cols == 14336) {
+    fast_convrot256_quant_i8_kernel<PREOP, 28, 2>
+        <<<launch_rows, 896, 0, stream>>>(x, x2, norm_w, mod_scale, mod_shift,
+                                          out_i8, out_row_scales, rows, eps);
+    check_cuda(cudaPeekAtLastError(), "Launch fast_convrot256_quant_i8 (14336)");
     return;
   }
   const std::size_t smem_bytes = static_cast<std::size_t>(cols) * sizeof(float);
@@ -1296,14 +1502,16 @@ __global__ __launch_bounds__(128, 3) void int8_gemm_32x128x64_kernel(
 // - Double-buffered fragments with ldmatrix + cp.async interleaved inside MMAs
 // - 100% coalesced 128B (uint4) SMEM-staged bit-exact FP32 epilogue
 // Beats raw cuBLAS INT8 on SM86 across all MOSS-Image DiT shapes (183–220 TOPS).
-template <bool HAS_BIAS, bool HAS_RESIDUAL, bool HAS_RES_GATE>
+template <bool HAS_BIAS, bool HAS_RESIDUAL, bool HAS_RES_GATE,
+          bool HAS_3SEG_GATE = false>
 __global__ __launch_bounds__(256, 1) void int8_gemm_256x128x64_kernel(
     const std::int8_t *__restrict__ A, const float *__restrict__ A_scales,
     const std::int8_t *__restrict__ W, const float *__restrict__ W_scales,
     const __nv_bfloat16 *__restrict__ bias,
     const __nv_bfloat16 *__restrict__ residual,
     const __nv_bfloat16 *__restrict__ res_gate,
-    __nv_bfloat16 *__restrict__ Out, int M, int N, int K) {
+    __nv_bfloat16 *__restrict__ Out, int M, int N, int K, int seg1 = 0,
+    int seg2 = 0, int gate_offset = 0, int row_offset = 0) {
   constexpr int BM = 256;
   constexpr int BN = 128;
   constexpr int BK = 64;
@@ -1599,7 +1807,7 @@ __global__ __launch_bounds__(256, 1) void int8_gemm_256x128x64_kernel(
     auto *s_as = sOut + 128 * STRIDE;
     auto *s_ws = s_as + BM;
     auto *s_bias = s_ws + BN;
-    auto *s_gate = s_bias + BN;
+    auto *s_gate = HAS_3SEG_GATE ? s_bias : (s_bias + BN);
     s_as[tid] = (block_m + tid < M) ? A_scales[block_m + tid] : 0.0F;
     if (tid < BN) {
       const int gn = block_n + tid;
@@ -1607,7 +1815,15 @@ __global__ __launch_bounds__(256, 1) void int8_gemm_256x128x64_kernel(
       if constexpr (HAS_BIAS) {
         s_bias[tid] = __bfloat162float(bias[gn]);
       }
-      if constexpr (HAS_RES_GATE) {
+      if constexpr (HAS_3SEG_GATE) {
+        const std::size_t mod_stride = 6U * static_cast<std::size_t>(N);
+        s_gate[0 * BN + tid] =
+            __bfloat162float(res_gate[0U * mod_stride + gate_offset + gn]);
+        s_gate[1 * BN + tid] =
+            __bfloat162float(res_gate[1U * mod_stride + gate_offset + gn]);
+        s_gate[2 * BN + tid] =
+            __bfloat162float(res_gate[2U * mod_stride + gate_offset + gn]);
+      } else if constexpr (HAS_RES_GATE) {
         s_gate[tid] = __bfloat162float(res_gate[gn]);
       }
     }
@@ -1619,7 +1835,7 @@ __global__ __launch_bounds__(256, 1) void int8_gemm_256x128x64_kernel(
     const int ln_store = (tid & 15) << 3;
     const int gn_store = block_n + ln_store;
     float gt_r[8];
-    if constexpr (HAS_RES_GATE) {
+    if constexpr (HAS_RES_GATE && !HAS_3SEG_GATE) {
       #pragma unroll
       for (int j = 0; j < 8; ++j) {
         gt_r[j] = s_gate[ln_store + j];
@@ -1693,15 +1909,21 @@ __global__ __launch_bounds__(256, 1) void int8_gemm_256x128x64_kernel(
             }
             return *reinterpret_cast<const std::uint32_t *>(&o);
           };
+          const float *gt = gt_r;
+          if constexpr (HAS_3SEG_GATE) {
+            const int g_row = row_offset + gm;
+            const int seg = (g_row < seg1) ? 0 : ((g_row < seg2) ? 1 : 2);
+            gt = s_gate + seg * BN + ln_store;
+          }
           uint4 out_v;
-          out_v.x = fma2(v0.x, v0.y, HAS_RES_GATE ? gt_r[0] : 1.0F,
-                         HAS_RES_GATE ? gt_r[1] : 1.0F, r_vec[i].x);
-          out_v.y = fma2(v0.z, v0.w, HAS_RES_GATE ? gt_r[2] : 1.0F,
-                         HAS_RES_GATE ? gt_r[3] : 1.0F, r_vec[i].y);
-          out_v.z = fma2(v1.x, v1.y, HAS_RES_GATE ? gt_r[4] : 1.0F,
-                         HAS_RES_GATE ? gt_r[5] : 1.0F, r_vec[i].z);
-          out_v.w = fma2(v1.z, v1.w, HAS_RES_GATE ? gt_r[6] : 1.0F,
-                         HAS_RES_GATE ? gt_r[7] : 1.0F, r_vec[i].w);
+          out_v.x = fma2(v0.x, v0.y, HAS_RES_GATE ? gt[0] : 1.0F,
+                         HAS_RES_GATE ? gt[1] : 1.0F, r_vec[i].x);
+          out_v.y = fma2(v0.z, v0.w, HAS_RES_GATE ? gt[2] : 1.0F,
+                         HAS_RES_GATE ? gt[3] : 1.0F, r_vec[i].y);
+          out_v.z = fma2(v1.x, v1.y, HAS_RES_GATE ? gt[4] : 1.0F,
+                         HAS_RES_GATE ? gt[5] : 1.0F, r_vec[i].z);
+          out_v.w = fma2(v1.z, v1.w, HAS_RES_GATE ? gt[6] : 1.0F,
+                         HAS_RES_GATE ? gt[7] : 1.0F, r_vec[i].w);
           *reinterpret_cast<uint4 *>(
               Out + static_cast<std::size_t>(gm) * N + gn_store) = out_v;
         }
@@ -1727,7 +1949,8 @@ void dispatch_int8_gemm(cudaStream_t stream, const std::int8_t *a_i8,
     const int num_n = n / 128;
     fn<<<num_m * num_n, 256, SMEM_BYTES, stream>>>(a_i8, a_scales, w_i8,
                                                    w_scales, bias, residual,
-                                                   res_gate, out_bf16, m, n, k);
+                                                   res_gate, out_bf16, m, n, k,
+                                                   0, 0, 0, 0);
     check_cuda(cudaPeekAtLastError(), "Launch int8_gemm_256x128x64_kernel");
   } else if (m >= 96 && (n & 127) == 0) {
     constexpr auto fn =
@@ -1790,6 +2013,52 @@ void convrot256_host_inplace(float *data, int rows, int cols) {
   }
 }
 
+void fused_rmsnorm_adaln_3seg_convrot256_quant(
+    cudaStream_t stream, const __nv_bfloat16 *x_bf16,
+    const __nv_bfloat16 *norm_w, const __nv_bfloat16 *mod_3seg,
+    std::int8_t *out_i8, float *out_row_scales, int rows, int cols, float eps,
+    int seg1, int seg2, int sub_offset, int row_offset, int padded_rows) {
+  const int launch_rows = (padded_rows > rows) ? padded_rows : rows;
+  if (launch_rows <= 0) {
+    return;
+  }
+  if (cols != 5376) {
+    throw std::invalid_argument(
+        "fused_rmsnorm_adaln_3seg_convrot256_quant requires cols == 5376");
+  }
+  fast_rmsnorm_adaln_3seg_convrot256_quant_i8_kernel<7, 3>
+      <<<launch_rows, 224, 0, stream>>>(x_bf16, norm_w, mod_3seg, out_i8,
+                                        out_row_scales, rows, eps, seg1, seg2,
+                                        sub_offset, row_offset);
+  check_cuda(cudaPeekAtLastError(),
+             "Launch fast_rmsnorm_adaln_3seg_convrot256_quant_i8");
+}
+
+void int8_gemm_3seg_gated_residual(
+    cudaStream_t stream, const std::int8_t *a_i8, const float *a_scales,
+    const std::int8_t *w_i8, const float *w_scales, __nv_bfloat16 *residual_io,
+    const __nv_bfloat16 *mod_3seg, int seg1, int seg2, int gate_offset,
+    int row_offset, int m, int n, int k) {
+  if (m <= 0 || n <= 0 || k <= 0) {
+    return;
+  }
+  if ((k & 63) != 0 || (n & 127) != 0) {
+    throw std::invalid_argument(
+        "int8_gemm_3seg_gated_residual requires K % 64 == 0 and N % 128 == 0");
+  }
+  constexpr int SMEM_BYTES = 72 * 1024;
+  constexpr auto fn =
+      int8_gemm_256x128x64_kernel<false, true, true, true>;
+  ensure_dynamic_shared_int8<fn, SMEM_BYTES>();
+  const int num_m = (m + 255) / 256;
+  const int num_n = n / 128;
+  fn<<<num_m * num_n, 256, SMEM_BYTES, stream>>>(
+      a_i8, a_scales, w_i8, w_scales, nullptr, residual_io, mod_3seg,
+      residual_io, m, n, k, seg1, seg2, gate_offset, row_offset);
+  check_cuda(cudaPeekAtLastError(),
+             "Launch int8_gemm_256x128x64_kernel (3seg gated residual)");
+}
+
 void convrot256_quant_rows(cudaStream_t stream, const __nv_bfloat16 *x_bf16,
                               std::int8_t *out_i8, float *out_row_scales,
                               int rows, int cols, int padded_rows) {
@@ -1797,6 +2066,15 @@ void convrot256_quant_rows(cudaStream_t stream, const __nv_bfloat16 *x_bf16,
                                            nullptr, nullptr, out_i8,
                                            out_row_scales, rows, cols, 0.0F,
                                            padded_rows);
+}
+
+void fused_rmsnorm_convrot256_quant(
+    cudaStream_t stream, const __nv_bfloat16 *x_bf16,
+    const __nv_bfloat16 *norm_w, std::int8_t *out_i8, float *out_row_scales,
+    int rows, int cols, float eps, int padded_rows) {
+  launch_convrot_quant<ConvRotPreOp::RMSNORM_WEIGHTED>(
+      stream, x_bf16, nullptr, norm_w, nullptr, nullptr, out_i8, out_row_scales,
+      rows, cols, eps, padded_rows);
 }
 
 void fused_rmsnorm_adaln_convrot256_quant(
@@ -1836,6 +2114,15 @@ void fused_swiglu_split_convrot256_quant(
       out_row_scales, rows, cols, 0.0F, padded_rows);
 }
 
+void fused_swiglu_concat_convrot256_quant(
+    cudaStream_t stream, const __nv_bfloat16 *gate_up_bf16,
+    std::int8_t *out_i8, float *out_row_scales, int rows, int ffn_dim,
+    int padded_rows) {
+  launch_convrot_quant<ConvRotPreOp::SWIGLU_CONCAT>(
+      stream, gate_up_bf16, nullptr, nullptr, nullptr, nullptr, out_i8,
+      out_row_scales, rows, ffn_dim, 0.0F, padded_rows);
+}
+
 void unpack_w4a8_asym_to_i8(cudaStream_t stream, const std::int8_t *qdata,
                             const std::uint8_t *s_rel_fp8,
                             const float *codebook16, std::int8_t *out_i8, int n,
@@ -1851,120 +2138,6 @@ void unpack_w4a8_asym_to_i8(cudaStream_t stream, const std::int8_t *qdata,
   unpack_w4a8_asym_to_i8_kernel<<<blocks, threads, 0, stream>>>(
       qdata, s_rel_fp8, codebook16, out_i8, n, groups);
   check_cuda(cudaPeekAtLastError(), "Launch unpack_w4a8_asym_to_i8_kernel");
-}
-
-namespace {
-
-__global__ void dequant_i8_rowwise_to_f32_kernel(
-    const std::int8_t *__restrict__ w_i8, const float *__restrict__ w_scale,
-    float *__restrict__ out_f32, int n, int k) {
-  const int row = static_cast<int>(blockIdx.x);
-  if (row >= n) {
-    return;
-  }
-  const float sc = w_scale[row];
-  const int vec4 = k >> 2;
-  const auto *src = reinterpret_cast<const char4 *>(
-      w_i8 + static_cast<std::size_t>(row) * k);
-  auto *dst = reinterpret_cast<float4 *>(
-      out_f32 + static_cast<std::size_t>(row) * k);
-  for (int i = static_cast<int>(threadIdx.x); i < vec4; i += 256) {
-    const char4 v = src[i];
-    dst[i] = make_float4(static_cast<float>(v.x) * sc,
-                         static_cast<float>(v.y) * sc,
-                         static_cast<float>(v.z) * sc,
-                         static_cast<float>(v.w) * sc);
-  }
-}
-
-__global__ void quant_f32_rowwise_to_i8_kernel(
-    const float *__restrict__ in_f32, std::int8_t *__restrict__ out_i8,
-    float *__restrict__ out_scale, int n, int k) {
-  __shared__ float s_warp_max[8];
-  __shared__ float s_inv_sc;
-
-  const int row = static_cast<int>(blockIdx.x);
-  if (row >= n) {
-    return;
-  }
-  const int tid = static_cast<int>(threadIdx.x);
-  const int warp = tid >> 5;
-  const int lane = tid & 31;
-  const int vec4 = k >> 2;
-
-  const auto *src = reinterpret_cast<const float4 *>(
-      in_f32 + static_cast<std::size_t>(row) * k);
-  float amax = 0.0F;
-  for (int i = tid; i < vec4; i += 256) {
-    const float4 v = src[i];
-    amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)),
-                             fmaxf(fabsf(v.z), fabsf(v.w))));
-  }
-  #pragma unroll
-  for (int off = 16; off > 0; off >>= 1) {
-    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFU, amax, off));
-  }
-  if (lane == 0) {
-    s_warp_max[warp] = amax;
-  }
-  __syncthreads();
-  if (tid == 0) {
-    float row_max = 0.0F;
-    #pragma unroll
-    for (int w = 0; w < 8; ++w) {
-      row_max = fmaxf(row_max, s_warp_max[w]);
-    }
-    const float sc = fmaxf(row_max * (1.0F / 127.0F), 1.0e-30F);
-    out_scale[row] = sc;
-    s_inv_sc = 1.0F / sc;
-  }
-  __syncthreads();
-
-  const float inv_sc = s_inv_sc;
-  auto *dst = reinterpret_cast<std::uint32_t *>(
-      out_i8 + static_cast<std::size_t>(row) * k);
-  for (int i = tid; i < vec4; i += 256) {
-    const float4 v = src[i];
-    const int i0 = max(-127, min(127, __float2int_rn(v.x * inv_sc)));
-    const int i1 = max(-127, min(127, __float2int_rn(v.y * inv_sc)));
-    const int i2 = max(-127, min(127, __float2int_rn(v.z * inv_sc)));
-    const int i3 = max(-127, min(127, __float2int_rn(v.w * inv_sc)));
-    dst[i] = (static_cast<std::uint32_t>(i0) & 0xFFU) |
-             ((static_cast<std::uint32_t>(i1) & 0xFFU) << 8) |
-             ((static_cast<std::uint32_t>(i2) & 0xFFU) << 16) |
-             ((static_cast<std::uint32_t>(i3) & 0xFFU) << 24);
-  }
-}
-
-} // namespace
-
-void dequant_i8_rowwise(cudaStream_t stream, const std::int8_t *w_i8,
-                               const float *w_scale, float *out_f32, int n,
-                               int k) {
-  if (n <= 0 || k <= 0) {
-    return;
-  }
-  if ((k & 3) != 0) {
-    throw std::invalid_argument(
-        "dequant_i8_rowwise requires K % 4 == 0");
-  }
-  dequant_i8_rowwise_to_f32_kernel<<<n, 256, 0, stream>>>(w_i8, w_scale,
-                                                          out_f32, n, k);
-  check_cuda(cudaPeekAtLastError(), "Launch dequant_i8_rowwise_to_f32_kernel");
-}
-
-void quant_rowwise_to_i8(cudaStream_t stream, const float *in_f32,
-                             std::int8_t *out_i8, float *out_scale, int n,
-                             int k) {
-  if (n <= 0 || k <= 0) {
-    return;
-  }
-  if ((k & 3) != 0) {
-    throw std::invalid_argument("quant_rowwise_to_i8 requires K % 4 == 0");
-  }
-  quant_f32_rowwise_to_i8_kernel<<<n, 256, 0, stream>>>(in_f32, out_i8,
-                                                        out_scale, n, k);
-  check_cuda(cudaPeekAtLastError(), "Launch quant_f32_rowwise_to_i8_kernel");
 }
 
 void int8_gemm(cudaStream_t stream, const std::int8_t *a_i8,

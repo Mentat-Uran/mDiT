@@ -420,8 +420,8 @@ I2IResult I2IRecipe::generate(const I2IRequest &req,
     const double sigma_slg_end =
         percent_to_sigma_discrete_flow(req.shift, req.slg_end_percent);
 
-    const bool has_kernel_timeout = gpu::device_has_kernel_timeout(dev_);
-    bool use_graph = req.use_cuda_graph && (req.steps >= 2);
+    const bool use_graph = req.use_cuda_graph && (req.steps >= 2) &&
+                           !gpu::device_has_kernel_timeout(dev_);
 
     const models::MossRefKV *ref_kv_ptr =
         (ref_kv.ref_tokens > 0) ? &ref_kv : nullptr;
@@ -594,12 +594,6 @@ I2IResult I2IRecipe::generate(const I2IRequest &req,
 
       stream_.synchronize();
       const double step_ms = elapsed_ms(ts0, Clock::now());
-      if (warmup_step && use_graph && has_kernel_timeout) {
-        const double single_graph_ms = use_cfg ? (step_ms * 0.5) : step_ms;
-        if (single_graph_ms >= gpu::KERNEL_TIMEOUT_CUDA_GRAPH_MAX_MS) {
-          use_graph = false;
-        }
-      }
       const double prog =
           0.13 + 0.79 * (static_cast<double>(s + 1) /
                          static_cast<double>(req.steps));

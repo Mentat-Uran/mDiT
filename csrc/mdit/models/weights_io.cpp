@@ -277,11 +277,55 @@ void apply_lora_entries_to_f32(DeviceId dev, cublasHandle_t blas,
 
 } // namespace
 
+namespace {
+
+void read_file_exact_at(
+#ifdef _WIN32
+    void *file_handle,
+#else
+    int fd,
+#endif
+    std::size_t file_offset, void *dst, std::size_t nbytes,
+    const std::string &path) {
+  auto *out = static_cast<std::byte *>(dst);
+  std::size_t done = 0;
+  while (done < nbytes) {
+    const std::size_t off = file_offset + done;
+    const std::size_t rem = nbytes - done;
+#ifdef _WIN32
+    const DWORD chunk =
+        static_cast<DWORD>(std::min<std::size_t>(rem, 64ULL * 1024ULL * 1024ULL));
+    OVERLAPPED ov{};
+    ov.Offset = static_cast<DWORD>(off & 0xFFFFFFFFULL);
+    ov.OffsetHigh = static_cast<DWORD>(off >> 32);
+    DWORD got = 0;
+    if (!ReadFile(static_cast<HANDLE>(file_handle), out + done, chunk, &got,
+                  &ov) ||
+        got == 0) {
+      throw std::runtime_error("ReadFile failed for SafeTensors file: " + path);
+    }
+    done += static_cast<std::size_t>(got);
+#else
+    const ssize_t got = ::pread(fd, out + done, rem, static_cast<off_t>(off));
+    if (got <= 0) {
+      throw std::runtime_error("pread failed for SafeTensors file: " + path);
+    }
+    done += static_cast<std::size_t>(got);
+#endif
+  }
+}
+
+} // namespace
+
 // ============================================================================
 // SafeTensorsFile
 // ============================================================================
 
-SafeTensorsFile::SafeTensorsFile(const std::string &path) : path_(path) {
+SafeTensorsFile::SafeTensorsFile(const std::string &path)
+    : SafeTensorsFile(path, true) {}
+
+SafeTensorsFile::SafeTensorsFile(const std::string &path, bool map_file)
+    : path_(path) {
 #ifdef _WIN32
   const std::wstring wpath = utf8_to_wide(path);
   HANDLE fh = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
@@ -295,20 +339,22 @@ SafeTensorsFile::SafeTensorsFile(const std::string &path) : path_(path) {
     throw std::runtime_error("Invalid SafeTensors file size: " + path);
   }
   file_size_ = static_cast<std::size_t>(fsz.QuadPart);
-  HANDLE mh = CreateFileMappingW(fh, nullptr, PAGE_READONLY, 0, 0, nullptr);
-  if (mh == nullptr) {
-    CloseHandle(fh);
-    throw std::runtime_error("CreateFileMappingW failed for: " + path);
-  }
-  void *view = MapViewOfFile(mh, FILE_MAP_READ, 0, 0, 0);
-  if (view == nullptr) {
-    CloseHandle(mh);
-    CloseHandle(fh);
-    throw std::runtime_error("MapViewOfFile failed for: " + path);
-  }
   file_handle_ = fh;
-  map_handle_ = mh;
-  mapped_ = static_cast<const std::byte *>(view);
+  if (map_file) {
+    HANDLE mh = CreateFileMappingW(fh, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (mh == nullptr) {
+      close();
+      throw std::runtime_error("CreateFileMappingW failed for: " + path);
+    }
+    void *view = MapViewOfFile(mh, FILE_MAP_READ, 0, 0, 0);
+    if (view == nullptr) {
+      CloseHandle(mh);
+      close();
+      throw std::runtime_error("MapViewOfFile failed for: " + path);
+    }
+    map_handle_ = mh;
+    mapped_ = static_cast<const std::byte *>(view);
+  }
 #else
   fd_ = ::open(path.c_str(), O_RDONLY);
   if (fd_ < 0) {
@@ -321,24 +367,48 @@ SafeTensorsFile::SafeTensorsFile(const std::string &path) : path_(path) {
     throw std::runtime_error("Invalid SafeTensors file size: " + path);
   }
   file_size_ = static_cast<std::size_t>(st.st_size);
-  void *view = ::mmap(nullptr, file_size_, PROT_READ, MAP_PRIVATE, fd_, 0);
-  if (view == MAP_FAILED) {
-    ::close(fd_);
-    fd_ = -1;
-    throw std::runtime_error("mmap failed for: " + path);
+  if (map_file) {
+    void *view = ::mmap(nullptr, file_size_, PROT_READ, MAP_PRIVATE, fd_, 0);
+    if (view == MAP_FAILED) {
+      ::close(fd_);
+      fd_ = -1;
+      throw std::runtime_error("mmap failed for: " + path);
+    }
+    mapped_ = static_cast<const std::byte *>(view);
   }
-  mapped_ = static_cast<const std::byte *>(view);
 #endif
 
   std::uint64_t header_len = 0;
-  std::memcpy(&header_len, mapped_, sizeof(header_len));
+  if (mapped_ != nullptr) {
+    std::memcpy(&header_len, mapped_, sizeof(header_len));
+  } else {
+    read_file_exact_at(
+#ifdef _WIN32
+        file_handle_,
+#else
+        fd_,
+#endif
+        0U, &header_len, sizeof(header_len), path_);
+  }
   if (header_len + 8U > file_size_) {
     close();
     throw std::runtime_error("Corrupt SafeTensors header length in: " + path);
   }
   data_base_ = 8U + static_cast<std::size_t>(header_len);
-  parse_header(reinterpret_cast<const char *>(mapped_ + 8U),
-               static_cast<std::size_t>(header_len));
+  if (mapped_ != nullptr) {
+    parse_header(reinterpret_cast<const char *>(mapped_ + 8U),
+                 static_cast<std::size_t>(header_len));
+  } else {
+    std::string hdr(static_cast<std::size_t>(header_len), '\0');
+    read_file_exact_at(
+#ifdef _WIN32
+        file_handle_,
+#else
+        fd_,
+#endif
+        8U, hdr.data(), hdr.size(), path_);
+    parse_header(hdr.data(), hdr.size());
+  }
 }
 
 SafeTensorsFile::~SafeTensorsFile() { close(); }
@@ -514,8 +584,41 @@ const TensorMeta &SafeTensorsFile::meta(const std::string &name) const {
 }
 
 std::span<const std::byte> SafeTensorsFile::data(const std::string &name) const {
+  if (mapped_ == nullptr) {
+    throw std::runtime_error("SafeTensorsFile::data() called on non-mapped file " +
+                             path_ + " (use read_into instead)");
+  }
   const TensorMeta &tm = meta(name);
   return {mapped_ + data_base_ + tm.data_offset, tm.nbytes};
+}
+
+void SafeTensorsFile::read_into(const std::string &name, void *dst,
+                                std::size_t nbytes) const {
+  read_slice_into(name, 0U, dst, nbytes);
+}
+
+void SafeTensorsFile::read_slice_into(const std::string &name,
+                                      std::size_t byte_offset, void *dst,
+                                      std::size_t nbytes) const {
+  const TensorMeta &tm = meta(name);
+  if (byte_offset > tm.nbytes || nbytes > tm.nbytes - byte_offset) {
+    throw std::runtime_error("SafeTensorsFile::read_slice_into out-of-bounds for " +
+                             name + " in " + path_);
+  }
+  if (nbytes == 0) {
+    return;
+  }
+  if (mapped_ != nullptr) {
+    std::memcpy(dst, mapped_ + data_base_ + tm.data_offset + byte_offset, nbytes);
+  } else {
+    read_file_exact_at(
+#ifdef _WIN32
+        file_handle_,
+#else
+        fd_,
+#endif
+        data_base_ + tm.data_offset + byte_offset, dst, nbytes, path_);
+  }
 }
 
 std::vector<std::string> SafeTensorsFile::keys() const {
@@ -529,25 +632,27 @@ std::vector<std::string> SafeTensorsFile::keys() const {
 
 float SafeTensorsFile::read_scalar_f32(const std::string &name) const {
   const TensorMeta &tm = meta(name);
-  const auto bytes = data(name);
-  if (tm.dtype == TensorDType::F32 && bytes.size() >= 4) {
+  std::byte raw[8]{};
+  const std::size_t want = std::min<std::size_t>(tm.nbytes, sizeof(raw));
+  read_into(name, raw, want);
+  if (tm.dtype == TensorDType::F32 && want >= 4) {
     float v = 0.0F;
-    std::memcpy(&v, bytes.data(), sizeof(v));
+    std::memcpy(&v, raw, sizeof(v));
     return v;
   }
-  if (tm.dtype == TensorDType::BF16 && bytes.size() >= 2) {
+  if (tm.dtype == TensorDType::BF16 && want >= 2) {
     std::uint16_t b = 0;
-    std::memcpy(&b, bytes.data(), sizeof(b));
+    std::memcpy(&b, raw, sizeof(b));
     return bf16_bits_to_float(b);
   }
-  if (tm.dtype == TensorDType::F16 && bytes.size() >= 2) {
+  if (tm.dtype == TensorDType::F16 && want >= 2) {
     std::uint16_t h = 0;
-    std::memcpy(&h, bytes.data(), sizeof(h));
+    std::memcpy(&h, raw, sizeof(h));
     return f16_bits_to_float(h);
   }
-  if (tm.dtype == TensorDType::F64 && bytes.size() >= 8) {
+  if (tm.dtype == TensorDType::F64 && want >= 8) {
     double d = 0.0;
-    std::memcpy(&d, bytes.data(), sizeof(d));
+    std::memcpy(&d, raw, sizeof(d));
     return static_cast<float>(d);
   }
   throw std::runtime_error("Unsupported scalar dtype for tensor " + name);
@@ -633,26 +738,41 @@ gpu::DeviceBuffer<__nv_bfloat16>
 load_bf16_tensor(DeviceId dev, cudaStream_t stream, const SafeTensorsFile &st,
                  const std::string &key) {
   const TensorMeta &tm = st.meta(key);
-  const auto bytes = st.data(key);
+  std::vector<std::byte> raw_buf;
+  const std::byte *src_ptr = nullptr;
+  std::size_t src_bytes = tm.nbytes;
+  if (st.is_mapped()) {
+    const auto bytes = st.data(key);
+    src_ptr = bytes.data();
+    src_bytes = bytes.size();
+  } else {
+    raw_buf.resize(tm.nbytes);
+    st.read_into(key, raw_buf.data(), tm.nbytes);
+    src_ptr = raw_buf.data();
+  }
   std::size_t elems = 1;
   for (std::int64_t d : tm.shape) {
     elems *= static_cast<std::size_t>(d);
   }
   gpu::DeviceBuffer<__nv_bfloat16> out(dev, elems);
   if (tm.dtype == TensorDType::BF16) {
-    gpu::check_cuda(cudaMemcpyAsync(out.data(), bytes.data(), bytes.size(),
+    gpu::check_cuda(cudaMemcpyAsync(out.data(), src_ptr, src_bytes,
                                     cudaMemcpyHostToDevice, stream),
                     "Upload BF16 tensor " + key);
+    if (!st.is_mapped()) {
+      gpu::check_cuda(cudaStreamSynchronize(stream),
+                      "Sync non-mapped BF16 upload " + key);
+    }
     return out;
   }
   std::vector<std::uint16_t> host_bf16(elems);
   if (tm.dtype == TensorDType::F32) {
-    const auto *src = reinterpret_cast<const float *>(bytes.data());
+    const auto *src = reinterpret_cast<const float *>(src_ptr);
     for (std::size_t i = 0; i < elems; ++i) {
       host_bf16[i] = float_to_bf16_bits(src[i]);
     }
   } else if (tm.dtype == TensorDType::F16) {
-    const auto *src = reinterpret_cast<const std::uint16_t *>(bytes.data());
+    const auto *src = reinterpret_cast<const std::uint16_t *>(src_ptr);
     for (std::size_t i = 0; i < elems; ++i) {
       host_bf16[i] = float_to_bf16_bits(f16_bits_to_float(src[i]));
     }
@@ -672,7 +792,15 @@ std::vector<std::uint16_t> read_tensor_as_half_u16(const SafeTensorsFile &st,
                                                    const std::string &key,
                                                    gpu::HalfDType dtype) {
   const TensorMeta &tm = st.meta(key);
-  const auto bytes = st.data(key);
+  std::vector<std::byte> raw_buf;
+  const std::byte *src_ptr = nullptr;
+  if (st.is_mapped()) {
+    src_ptr = st.data(key).data();
+  } else {
+    raw_buf.resize(tm.nbytes);
+    st.read_into(key, raw_buf.data(), tm.nbytes);
+    src_ptr = raw_buf.data();
+  }
   std::size_t elems = 1;
   for (std::int64_t d : tm.shape) {
     elems *= static_cast<std::size_t>(d);
@@ -681,24 +809,24 @@ std::vector<std::uint16_t> read_tensor_as_half_u16(const SafeTensorsFile &st,
   const bool want_fp16 = (dtype == gpu::HalfDType::FP16);
   if ((!want_fp16 && tm.dtype == TensorDType::BF16) ||
       (want_fp16 && tm.dtype == TensorDType::F16)) {
-    std::memcpy(out.data(), bytes.data(), elems * sizeof(std::uint16_t));
+    std::memcpy(out.data(), src_ptr, elems * sizeof(std::uint16_t));
     return out;
   }
   auto encode = [want_fp16](float v) noexcept -> std::uint16_t {
     return want_fp16 ? float_to_f16_bits(v) : float_to_bf16_bits(v);
   };
   if (tm.dtype == TensorDType::F32) {
-    const auto *src = reinterpret_cast<const float *>(bytes.data());
+    const auto *src = reinterpret_cast<const float *>(src_ptr);
     for (std::size_t i = 0; i < elems; ++i) {
       out[i] = encode(src[i]);
     }
   } else if (tm.dtype == TensorDType::BF16) {
-    const auto *src = reinterpret_cast<const std::uint16_t *>(bytes.data());
+    const auto *src = reinterpret_cast<const std::uint16_t *>(src_ptr);
     for (std::size_t i = 0; i < elems; ++i) {
       out[i] = encode(bf16_bits_to_float(src[i]));
     }
   } else if (tm.dtype == TensorDType::F16) {
-    const auto *src = reinterpret_cast<const std::uint16_t *>(bytes.data());
+    const auto *src = reinterpret_cast<const std::uint16_t *>(src_ptr);
     for (std::size_t i = 0; i < elems; ++i) {
       out[i] = encode(f16_bits_to_float(src[i]));
     }
@@ -750,6 +878,12 @@ load_bf16_linear_with_loras(DeviceId dev, cublasHandle_t blas,
     return w_bf16;
   }
   const TensorMeta &tm = st.meta(wkey);
+  if (tm.dtype != TensorDType::BF16 && tm.dtype != TensorDType::F16 &&
+      tm.dtype != TensorDType::F32) {
+    throw std::runtime_error(
+        "In-weight LoRA merging is only permitted for floating-point weights: " +
+        wkey);
+  }
   const int out_f = static_cast<int>(tm.shape[0]);
   const int in_f = static_cast<int>(tm.shape[1]);
   const std::size_t elems =
@@ -763,9 +897,8 @@ load_bf16_linear_with_loras(DeviceId dev, cublasHandle_t blas,
 }
 
 gpu::Nvfp4PreparedWeight
-load_nvfp4_linear(DeviceId dev, cublasHandle_t blas, cudaStream_t stream,
-                  const SafeTensorsFile &st, const std::string &base_key,
-                  const LoraIndex *loras, gpu::Nvfp4LinearMode act_mode,
+load_nvfp4_linear(DeviceId dev, cudaStream_t stream, const SafeTensorsFile &st,
+                  const std::string &base_key, gpu::Nvfp4LinearMode act_mode,
                   WeightLoadScratch &scratch) {
   const std::string wkey = base_key + ".weight";
   const std::string skey = base_key + ".weight_scale";
@@ -799,33 +932,88 @@ load_nvfp4_linear(DeviceId dev, cublasHandle_t blas, cudaStream_t stream,
   gpu::unblock_comfy_scales_e4m3(stream, scratch.u8_tmp.data(),
                                  scales_buf.data(), out_f, in_f / 16);
 
-  float final_scale_2 = scale_2;
-  const auto *entries = (loras != nullptr) ? loras->find(base_key) : nullptr;
-  if (entries != nullptr && !entries->empty()) {
-    const std::size_t elems =
-        static_cast<std::size_t>(out_f) * static_cast<std::size_t>(in_f);
-    ensure_buf(scratch.f32_w, dev, elems);
-    ensure_buf(scratch.d_scale_2, dev, 1);
-    if (scratch.pinned_scale_2.size() < 1) {
-      scratch.pinned_scale_2 = gpu::PinnedBuffer<float>(1);
-    }
-    gpu::dequantize_nvfp4_to_f32(stream, packed_buf.data(), scales_buf.data(),
-                                 scale_2, scratch.f32_w.data(), out_f, in_f);
-    apply_lora_entries_to_f32(dev, blas, stream, scratch.f32_w.data(), out_f,
-                              in_f, *entries, scratch);
-    gpu::quantize_f32_to_nvfp4(stream, scratch.f32_w.data(), packed_buf.data(),
-                               scales_buf.data(), scratch.d_scale_2.data(),
-                               out_f, in_f);
-    gpu::check_cuda(cudaMemcpyAsync(scratch.pinned_scale_2.data(),
-                                    scratch.d_scale_2.data(), sizeof(float),
-                                    cudaMemcpyDeviceToHost, stream),
-                    "Copy re-quantized scale_2");
-    gpu::check_cuda(cudaStreamSynchronize(stream), "Sync re-quantized scale_2");
-    final_scale_2 = scratch.pinned_scale_2.data()[0];
-  }
-
   return gpu::prepare_nvfp4_weight(dev, stream, act_mode, packed_buf,
-                                   scales_buf, final_scale_2, in_f, out_f);
+                                   scales_buf, scale_2, in_f, out_f);
+}
+
+bool has_active_bf16_loras(const std::vector<Bf16LoraPatch> &patches) noexcept {
+  for (const auto &lp : patches) {
+    if (lp.rank > 0 && lp.scale != 0.0F) {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::vector<Bf16LoraPatch>
+load_bf16_lora_patches(DeviceId dev, cudaStream_t stream,
+                       const LoraIndex *loras, const std::string &base_key,
+                       int in_features, int out_features, int row_offset) {
+  std::vector<Bf16LoraPatch> out;
+  if (loras == nullptr) {
+    return out;
+  }
+  const auto *entries = loras->find(base_key);
+  if (entries == nullptr || entries->empty()) {
+    return out;
+  }
+  out.reserve(entries->size());
+  for (const LoraEntry &e : *entries) {
+    const auto &a_meta = e.file->meta(e.a_key);
+    const auto &b_meta = e.file->meta(e.b_key);
+    if (a_meta.shape.size() != 2 || b_meta.shape.size() != 2 ||
+        static_cast<int>(a_meta.shape[0]) != e.rank ||
+        static_cast<int>(a_meta.shape[1]) != in_features ||
+        static_cast<int>(b_meta.shape[1]) != e.rank ||
+        static_cast<int>(b_meta.shape[0]) <= 0 ||
+        row_offset < 0 ||
+        row_offset + static_cast<int>(b_meta.shape[0]) > out_features) {
+      throw std::runtime_error("LoRA dimensions incompatible with " + base_key);
+    }
+    Bf16LoraPatch lp;
+    lp.rank = e.rank;
+    lp.cap_rank = e.rank;
+    lp.row_offset = row_offset;
+    lp.out_slice = static_cast<int>(b_meta.shape[0]);
+    lp.scale = e.scale;
+    lp.a = load_bf16_tensor(dev, stream, *e.file, e.a_key);
+    lp.b = load_bf16_tensor(dev, stream, *e.file, e.b_key);
+    out.push_back(std::move(lp));
+  }
+  return out;
+}
+
+void apply_bf16_loras(cublasHandle_t blas, cudaStream_t stream,
+                      const std::vector<Bf16LoraPatch> &patches,
+                      const __nv_bfloat16 *x_in, __nv_bfloat16 *y_io,
+                      __nv_bfloat16 *lora_mid, int rows, int in_f, int out_f) {
+  if (!has_active_bf16_loras(patches) || rows <= 0) {
+    return;
+  }
+  gpu::check_cublas(cublasSetStream(blas, stream),
+                    "Set cuBLAS stream for BF16 runtime LoRA");
+  const float one = 1.0F;
+  const float zero = 0.0F;
+  for (const auto &lp : patches) {
+    if (lp.rank <= 0 || lp.scale == 0.0F) {
+      continue;
+    }
+    const int slice = (lp.out_slice > 0) ? lp.out_slice : out_f;
+    gpu::check_cublas(
+        cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, lp.rank, rows, in_f, &one,
+                     lp.a.data(), CUDA_R_16BF, in_f, x_in, CUDA_R_16BF, in_f,
+                     &zero, lora_mid, CUDA_R_16BF, lp.rank, CUBLAS_COMPUTE_32F,
+                     CUBLAS_GEMM_DEFAULT),
+        "BF16 runtime LoRA A GEMM");
+    const float alpha = lp.scale;
+    gpu::check_cublas(
+        cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, slice, rows, lp.rank,
+                     &alpha, lp.b.data(), CUDA_R_16BF, lp.rank, lora_mid,
+                     CUDA_R_16BF, lp.rank, &one, y_io + lp.row_offset,
+                     CUDA_R_16BF, out_f, CUBLAS_COMPUTE_32F,
+                     CUBLAS_GEMM_DEFAULT),
+        "BF16 runtime LoRA B GEMM");
+  }
 }
 
 namespace {

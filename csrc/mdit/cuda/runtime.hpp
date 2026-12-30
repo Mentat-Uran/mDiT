@@ -436,12 +436,9 @@ private:
   cudaGraphExec_t exec_;
 };
 
-// Maximum single-graph execution duration (ms) permitted when the GPU runs
-// under a display kernel-execution watchdog (e.g. Windows WDDM 2s TDR).
-constexpr double KERNEL_TIMEOUT_CUDA_GRAPH_MAX_MS = 1000.0;
-
 // True when `device` has a kernel-execution timeout watchdog enabled (Windows
 // WDDM TDR or display-attached X11 GPU); false on headless Linux and TCC mode.
+// CUDA Graphs are unconditionally disabled whenever this is true.
 inline bool device_has_kernel_timeout(DeviceId device) {
   int has_timeout = 0;
   check_cuda(cudaDeviceGetAttribute(&has_timeout, cudaDevAttrKernelExecTimeout,

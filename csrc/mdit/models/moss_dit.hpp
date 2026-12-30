@@ -90,6 +90,12 @@ struct MossDiTWorkspace {
   gpu::DeviceBuffer<__nv_bfloat16> mod6;     // [18432] = 6 x 3072
   gpu::DeviceBuffer<__nv_bfloat16> head_mod; // [6144]  = 2 x 3072
 
+  // Exact BF16 runtime LoRA scratch (allocated only when LoRAs are loaded;
+  // 0 bytes when no LoRAs are active, 100% CUDA Graph safe).
+  gpu::DeviceBuffer<__nv_bfloat16> lora_x;   // [max_total_rows, max(D, F)]
+  gpu::DeviceBuffer<__nv_bfloat16> lora_mid; // [max_total_rows, max_lora_rank]
+  gpu::DeviceBuffer<__nv_bfloat16> lora_out; // [max_total_rows, D]
+
   std::size_t total_bytes = 0;
 };
 
@@ -136,7 +142,7 @@ public:
 
   const MossDiTConfig &config() const { return cfg_; }
   std::size_t weight_bytes() const { return total_weight_bytes_; }
-  std::size_t merged_lora_patches() const { return merged_lora_patches_; }
+  std::size_t lora_patch_count() const { return lora_patch_count_; }
 
 private:
   struct Int8ConvRotLinear {
@@ -175,6 +181,12 @@ private:
     Int8ConvRotLinear o;           // [3072, 3072]
     Int8ConvRotLinear ffn_up_gate; // [16384, 3072]
     Int8ConvRotLinear ffn_down;    // [3072, 8192]
+
+    // Exact BF16 runtime LoRA bypasses (never merged/re-quantized into INT8).
+    std::vector<Bf16LoraPatch> qkv_loras;
+    std::vector<Bf16LoraPatch> o_loras;
+    std::vector<Bf16LoraPatch> ffn_up_gate_loras;
+    std::vector<Bf16LoraPatch> ffn_down_loras;
   };
 
   MossDiTWorkspace allocate_workspace_tokens(int max_total_tokens,
@@ -182,11 +194,22 @@ private:
                                              int max_ref_tokens,
                                              int max_batch_size = 1) const;
 
+  void run_dit_block_o_and_ffn(cublasHandle_t blas, cudaStream_t stream,
+                               const DiTBlockWeights &blk,
+                               MossDiTWorkspace &ws, const __nv_bfloat16 *gate1,
+                               const __nv_bfloat16 *shift2,
+                               const __nv_bfloat16 *scale2,
+                               const __nv_bfloat16 *gate2, int rows,
+                               int padded_rows) const;
+
   DeviceId dev_;
   MossDiTConfig cfg_;
   gpu::GpuArch arch_;
   std::size_t total_weight_bytes_ = 0;
-  std::size_t merged_lora_patches_ = 0;
+  std::size_t lora_patch_count_ = 0;
+  int max_lora_rank_ = 0;
+  bool has_ffn_down_lora_ = false;
+  bool has_residual_lora_ = false;
 
   // Non-layer BF16 projections & modulations
   gpu::DeviceBuffer<__nv_bfloat16> video_embedder_w_;

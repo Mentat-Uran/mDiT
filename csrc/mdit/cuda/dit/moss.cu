@@ -95,6 +95,28 @@ __global__ void situ_split_bf16_kernel(const __nv_bfloat16 *__restrict__ hidden,
   out[idx] = __float2bfloat16(y);
 }
 
+__global__ void situ_concat_bf16_kernel(
+    const __nv_bfloat16 *__restrict__ up_gate, __nv_bfloat16 *__restrict__ out,
+    int rows, int ffn_dim) {
+  const std::size_t total =
+      static_cast<std::size_t>(rows) * static_cast<std::size_t>(ffn_dim);
+  const std::size_t idx =
+      static_cast<std::size_t>(blockIdx.x) * THREADS + threadIdx.x;
+  if (idx >= total) {
+    return;
+  }
+  const int r = static_cast<int>(idx / static_cast<std::size_t>(ffn_dim));
+  const int c = static_cast<int>(idx % static_cast<std::size_t>(ffn_dim));
+  const __nv_bfloat16 *row_ptr =
+      up_gate +
+      static_cast<std::size_t>(r) * static_cast<std::size_t>(2 * ffn_dim);
+  const float h = __bfloat162float(row_ptr[c]);
+  const float g = __bfloat162float(row_ptr[c + ffn_dim]);
+  const float sig = 1.0F / (1.0F + __expf(-g));
+  const float y = (4.0F * tanhf(g * 0.25F) * sig) * (25.0F * tanhf(h * 0.04F));
+  out[idx] = __float2bfloat16(y);
+}
+
 } // namespace
 
 void build_moss_rope_tables(cudaStream_t stream, float *cos_out, float *sin_out,
@@ -129,6 +151,19 @@ void situ_split(cudaStream_t stream, const __nv_bfloat16 *hidden,
   situ_split_bf16_kernel<<<grid, THREADS, 0, stream>>>(hidden, gate, out,
                                                        total);
   check_cuda(cudaPeekAtLastError(), "Launch situ_split_bf16_kernel");
+}
+
+void situ_concat(cudaStream_t stream, const __nv_bfloat16 *up_gate,
+                 __nv_bfloat16 *out, int rows, int ffn_dim) {
+  const std::size_t total =
+      static_cast<std::size_t>(rows) * static_cast<std::size_t>(ffn_dim);
+  if (total == 0) {
+    return;
+  }
+  const int grid = static_cast<int>((total + THREADS - 1) / THREADS);
+  situ_concat_bf16_kernel<<<grid, THREADS, 0, stream>>>(up_gate, out, rows,
+                                                        ffn_dim);
+  check_cuda(cudaPeekAtLastError(), "Launch situ_concat_bf16_kernel");
 }
 
 } // namespace mdit::gpu

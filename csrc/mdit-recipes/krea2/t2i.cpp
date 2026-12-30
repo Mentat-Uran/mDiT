@@ -282,8 +282,8 @@ T2IResult T2IRecipe::generate(const T2IRequest &req,
       }
     };
 
-    const bool has_kernel_timeout = gpu::device_has_kernel_timeout(dev_);
-    bool use_graph = req.use_cuda_graph && (req.steps >= 2);
+    const bool use_graph = req.use_cuda_graph && (req.steps >= 2) &&
+                           !gpu::device_has_kernel_timeout(dev_);
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t graph_exec = nullptr;
     struct GraphGuard {
@@ -337,10 +337,6 @@ T2IResult T2IRecipe::generate(const T2IRequest &req,
 
         check_cancel(stream_, is_cancelled, "after denoise step");
         const double step_ms = elapsed_ms(t_step0, Clock::now());
-        if (warmup_step && use_graph && has_kernel_timeout &&
-            step_ms >= gpu::KERNEL_TIMEOUT_CUDA_GRAPH_MAX_MS) {
-          use_graph = false;
-        }
         const double frac =
             0.06 + 0.86 * static_cast<double>(step + 1) /
                        static_cast<double>(req.steps);

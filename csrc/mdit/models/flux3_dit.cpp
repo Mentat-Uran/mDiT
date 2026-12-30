@@ -94,21 +94,18 @@ Flux3DiT::BlockWeights Flux3DiT::load_block(cublasHandle_t blas,
     constexpr gpu::Nvfp4LinearMode out_mode = gpu::Nvfp4LinearMode::W4A8;
     const int H = cfg_.hidden_size;
     const int M = cfg_.mlp_hidden_dim;
-    blk.w_q = load_nvfp4_linear(dev_, blas, stream, st, prefix + ".q_proj",
-                                nullptr, main_mode, scratch);
-    blk.w_k = load_nvfp4_linear(dev_, blas, stream, st, prefix + ".k_proj",
-                                nullptr, main_mode, scratch);
-    blk.w_v = load_nvfp4_linear(dev_, blas, stream, st, prefix + ".v_proj",
-                                nullptr, main_mode, scratch);
-    blk.w_mlp_in = load_nvfp4_linear(dev_, blas, stream, st,
-                                     prefix + ".mlp_in", nullptr, main_mode,
-                                     scratch);
-    blk.w_attn_out = load_nvfp4_linear(dev_, blas, stream, st,
-                                       prefix + ".attn_out", nullptr, out_mode,
-                                       scratch);
-    blk.w_mlp_out = load_nvfp4_linear(dev_, blas, stream, st,
-                                      prefix + ".mlp_out", nullptr, out_mode,
-                                      scratch);
+    blk.w_q = load_nvfp4_linear(dev_, stream, st, prefix + ".q_proj", main_mode,
+                                scratch);
+    blk.w_k = load_nvfp4_linear(dev_, stream, st, prefix + ".k_proj", main_mode,
+                                scratch);
+    blk.w_v = load_nvfp4_linear(dev_, stream, st, prefix + ".v_proj", main_mode,
+                                scratch);
+    blk.w_mlp_in = load_nvfp4_linear(dev_, stream, st, prefix + ".mlp_in",
+                                     main_mode, scratch);
+    blk.w_attn_out = load_nvfp4_linear(dev_, stream, st, prefix + ".attn_out",
+                                       out_mode, scratch);
+    blk.w_mlp_out = load_nvfp4_linear(dev_, stream, st, prefix + ".mlp_out",
+                                      out_mode, scratch);
 
     // Independent balanced LoRA bypasses matched to each base layer's mode
     // so LoRA-B fuses directly into the Base GEMM K-loop (zero RMW HBM traffic).

@@ -30,6 +30,23 @@ struct Qwen3VLConfig {
   bool load_lm_head = false; // If true, preload final_norm + tied lm_head on GPU
   std::vector<int> tap_layers = {2,  5,  8,  11, 14, 17,
                                  20, 23, 26, 29, 32, 35};
+
+  static Qwen3VLConfig qwen3vl_32b_minimax_h3() {
+    Qwen3VLConfig cfg;
+    cfg.vocab_size = 151936;
+    cfg.hidden_size = 5120;
+    cfg.intermediate_size = 25600;
+    cfg.num_layers_to_run = 50;
+    cfg.total_layers = 50;
+    cfg.num_heads = 64;
+    cfg.num_kv_heads = 8;
+    cfg.head_dim = 128;
+    cfg.rms_norm_eps = 1.0e-6F;
+    cfg.rope_theta = 5000000.0F;
+    cfg.load_lm_head = false;
+    cfg.tap_layers = {50};
+    return cfg;
+  }
 };
 
 class Qwen3VLEncoder {
@@ -92,10 +109,15 @@ private:
 
   LayerWeights load_layer(cudaStream_t stream, int layer_idx,
                           WeightLoadScratch &scratch);
+  gpu::DeviceBuffer<__nv_bfloat16>
+  encode_nvfp4_streaming(cudaStream_t stream,
+                         std::span<const std::int32_t> token_ids,
+                         int strip_prefix, int valid_len);
 
   DeviceId dev_;
   Qwen3VLConfig cfg_;
   SafeTensorsFile st_; // kept open for CPU-mmap embed_tokens lookup
+  bool is_nvfp4_streaming_ = false;
   std::vector<LayerWeights> layers_;
   std::vector<LayerWeights> extra_layers_; // lazily cached tail layers for generate()
   gpu::DeviceBuffer<__nv_bfloat16> final_norm_; // [2560]

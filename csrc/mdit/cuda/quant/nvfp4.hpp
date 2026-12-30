@@ -56,11 +56,19 @@ void quantize_f32_to_nvfp4(cudaStream_t stream, const float *src_f32,
                            std::uint8_t *dst_scales_e4m3, float *d_scale_2,
                            int rows, int cols);
 
-// Dequantize row-major NVFP4 -> FP32 [rows, cols].
-void dequantize_nvfp4_to_f32(cudaStream_t stream,
-                             const std::uint8_t *src_packed,
-                             const std::uint8_t *src_scales_e4m3,
-                             float scale_2, float *dst_f32, int rows, int cols);
+// Fused dequantize directly from on-disk ComfyUI NVFP4 (hi_first nibbles +
+// 128x4 blocked E4M3 scales + scalar scale_2) -> row-major BF16 [rows, cols].
+void dequantize_comfy_nvfp4_to_bf16(cudaStream_t stream,
+                                    const std::uint8_t *src_packed_hi_first,
+                                    const std::uint8_t *src_scales_blocked,
+                                    float scale_2, __nv_bfloat16 *dst_bf16,
+                                    int rows, int cols);
+
+// Row-wise channel multiply (AWQ pre_quant_scale):
+//   out[r, c] = x[r, c] * scale[c]  (in-place safe when out == x).
+void mul_rowwise_bf16(cudaStream_t stream, const __nv_bfloat16 *x_bf16,
+                      const __nv_bfloat16 *scale_bf16, __nv_bfloat16 *out_bf16,
+                      int rows, int cols);
 
 // Dequantize FP8 E4M3 (per-tensor scale) -> FP32 [rows, cols].
 void dequantize_fp8_to_f32(cudaStream_t stream, const std::uint8_t *src_fp8,

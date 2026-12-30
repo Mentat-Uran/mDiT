@@ -25,6 +25,7 @@ namespace mdit::ffi {
 
 std::int32_t cuda_device_count();
 std::int32_t query_device_arch(std::int32_t device_id);
+bool query_device_kernel_timeout(std::int32_t device_id);
 
 Nvfp4QuantOut quantize_fp8_to_nvfp4(std::int32_t device_id,
                                     rust::Slice<const std::uint8_t> fp8_bytes,

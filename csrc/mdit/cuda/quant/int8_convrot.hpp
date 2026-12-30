@@ -17,11 +17,18 @@ namespace mdit::gpu {
 void convrot256_host_inplace(float *data, int rows, int cols);
 
 // Standalone ConvRot256 + per-row dynamic INT8 quantization on BF16 [rows, cols].
-// `cols` must be a positive multiple of 256 (<= 12288).
+// `cols` must be a positive multiple of 256 (<= 16384).
 // If `padded_rows > rows`, rows [rows..padded_rows) are zero-filled.
 void convrot256_quant_rows(cudaStream_t stream, const __nv_bfloat16 *x_bf16,
                               std::int8_t *out_i8, float *out_row_scales,
                               int rows, int cols, int padded_rows);
+
+// Fused standard weighted RMSNorm (norm_w * rmsnorm(x)) + ConvRot256 +
+// row-wise INT8 quantization (used by MiniMax H3 Video VAE / Sol-H3-VAE).
+void fused_rmsnorm_convrot256_quant(
+    cudaStream_t stream, const __nv_bfloat16 *x_bf16,
+    const __nv_bfloat16 *norm_w, std::int8_t *out_i8, float *out_row_scales,
+    int rows, int cols, float eps, int padded_rows);
 
 // Fused weighted RMSNorm + AdaLN + ConvRot256 + row-wise INT8 quantization:
 //   h = RMSNorm(x, norm_w, eps) * (1 + mod_scale) + mod_shift
@@ -56,6 +63,13 @@ void fused_swiglu_split_convrot256_quant(
     const __nv_bfloat16 *up_bf16, std::int8_t *out_i8, float *out_row_scales,
     int rows, int cols, int padded_rows);
 
+// Fused concatenated SwiGLU (silu(gate) * up on [rows, 2*ffn_dim] [gate | up])
+// + ConvRot256 + row-wise INT8 quant (used by MiniMax H3 DiT & Video VAE).
+void fused_swiglu_concat_convrot256_quant(
+    cudaStream_t stream, const __nv_bfloat16 *gate_up_bf16,
+    std::int8_t *out_i8, float *out_row_scales, int rows, int ffn_dim,
+    int padded_rows);
+
 // Decode ComfyUI `asym_w4a8_int8` (group_size=16, 16-entry FP32 codebook,
 // F8_E4M3 s_rel [N, K/16], nibble-packed int8 qdata [N, K/2]) -> INT8 [N, K].
 void unpack_w4a8_asym_to_i8(cudaStream_t stream, const std::int8_t *qdata,
@@ -63,18 +77,24 @@ void unpack_w4a8_asym_to_i8(cudaStream_t stream, const std::int8_t *qdata,
                             const float *codebook16, std::int8_t *out_i8, int n,
                             int k);
 
-// Row-wise INT8 dequantize -> FP32 (for load-time ConvRot256 LoRA merge):
-//   out_f32[r, c] = float(w_i8[r, c]) * w_scale[r]   (K % 4 == 0).
-void dequant_i8_rowwise(cudaStream_t stream, const std::int8_t *w_i8,
-                               const float *w_scale, float *out_f32, int n,
-                               int k);
+// Fused 3-segment weighted RMSNorm + AdaLN + ConvRot256 + row-wise INT8 quant
+// (MiniMax H3 DiT, `cols == 5376`). Segment index per global row `g = row_offset + r`:
+//   seg = (g < seg1) ? 0 : ((g < seg2) ? 1 : 2)
+//   shift = mod_3seg + seg * (6 * cols) + sub_offset; scale = shift + cols.
+void fused_rmsnorm_adaln_3seg_convrot256_quant(
+    cudaStream_t stream, const __nv_bfloat16 *x_bf16,
+    const __nv_bfloat16 *norm_w, const __nv_bfloat16 *mod_3seg,
+    std::int8_t *out_i8, float *out_row_scales, int rows, int cols, float eps,
+    int seg1, int seg2, int sub_offset, int row_offset, int padded_rows);
 
-// Row-wise symmetric FP32 -> INT8 quantize (range [-127, 127], K % 4 == 0):
-//   out_scale[r] = max(amax(in_f32[r, :]) / 127.0F, 1e-30F)
-//   out_i8[r, c] = clamp(-127, 127, rint(in_f32[r, c] / out_scale[r]))
-void quant_rowwise_to_i8(cudaStream_t stream, const float *in_f32,
-                             std::int8_t *out_i8, float *out_scale, int n,
-                             int k);
+// W8A8-INT8 Tensor Core GEMM with fused 3-segment gated residual add
+// (MiniMax H3 DiT out_proj / fc2, `residual_io` updated in-place):
+//   residual_io[r, c] += gemm_val * mod_3seg[seg * 6 * n + gate_offset + c]
+void int8_gemm_3seg_gated_residual(
+    cudaStream_t stream, const std::int8_t *a_i8, const float *a_scales,
+    const std::int8_t *w_i8, const float *w_scales, __nv_bfloat16 *residual_io,
+    const __nv_bfloat16 *mod_3seg, int seg1, int seg2, int gate_offset,
+    int row_offset, int m, int n, int k);
 
 // W8A8-INT8 Tensor Core GEMM (m16n8k32.s8.s8.s32, SM80+):
 //   out_bf16[m, n] = (A_i8[m,:] . W_i8[n,:]) * (a_scales[m] * w_scales[n])
