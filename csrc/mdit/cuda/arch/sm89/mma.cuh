@@ -1,6 +1,6 @@
 #pragma once
 
-#include "cuda/mma_sm80.cuh"
+#include "cuda/arch/sm80/mma.cuh"
 
 #include <cuda_fp16.h>
 

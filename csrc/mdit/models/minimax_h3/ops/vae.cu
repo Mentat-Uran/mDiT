@@ -1,5 +1,5 @@
 #include "models/minimax_h3/ops/vae.hpp"
-#include "cuda/mma_sm80.cuh"
+#include "cuda/arch/sm80/mma.cuh"
 #include "cuda/runtime.hpp"
 
 #include <cub/block/block_reduce.cuh>

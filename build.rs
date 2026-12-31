@@ -51,6 +51,9 @@ fn collect_cuda_archs() -> String {
         }
     }
     let mut archs = Vec::new();
+    if env::var_os("CARGO_FEATURE_SM80").is_some() {
+        archs.push("80-real");
+    }
     if env::var_os("CARGO_FEATURE_SM86").is_some() {
         archs.push("86-real");
     }
@@ -61,6 +64,7 @@ fn collect_cuda_archs() -> String {
         archs.push("120a-real");
     }
     if archs.is_empty() {
+        archs.push("80-real");
         archs.push("86-real");
         archs.push("89-real");
         archs.push("120a-real");
@@ -496,19 +500,20 @@ fn main() {
         }
         _ => manifest_dir.join("target"),
     };
-    let profile = env::var("PROFILE").unwrap_or_else(|_| "release".to_string());
     let arch_key: String = cuda_archs
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect();
+    // CMake always builds C++/CUDA in Release mode, so share one cache across
+    // Cargo debug (`cargo check`/`test`/`rust-analyzer`) and `--release`.
     let cmake_build_dir = target_dir
         .join("cmake-cache")
-        .join(format!("{target}_{profile}_{arch_key}"));
+        .join(format!("{target}_{arch_key}"));
     let use_ninja = has_ninja(&target);
 
     let sig_path = cmake_build_dir.join(".mdit-cmake-sig");
     let expected_sig = format!(
-        "src={}\narchs={}\ncuda={}\nninja={}\nmsvc={}\nvslang=1033\n",
+        "src={}\narchs={}\ncuda={}\nninja={}\nmsvc={}\nvslang=1033\nper_arch_objs=1\n",
         csrc_dir.display(),
         cuda_archs,
         cuda_root.display(),
@@ -601,6 +606,7 @@ fn main() {
         .include(&csrc_dir)
         .include(csrc_dir.join("mdit"))
         .include(&cuda_include)
+        .define("MDIT_HAS_SM80", if env::var_os("CARGO_FEATURE_SM80").is_some() { "1" } else { "0" })
         .define("MDIT_HAS_SM86", if env::var_os("CARGO_FEATURE_SM86").is_some() { "1" } else { "0" })
         .define("MDIT_HAS_SM89", if env::var_os("CARGO_FEATURE_SM89").is_some() { "1" } else { "0" })
         .define("MDIT_HAS_SM120", if env::var_os("CARGO_FEATURE_SM120").is_some() { "1" } else { "0" });

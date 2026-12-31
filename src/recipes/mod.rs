@@ -297,6 +297,18 @@ pub fn arch_precision_labels(device_arch: i32) -> ArchPrecisionLabels {
             flux3_dit_short: "Mixed BF16 + W4A8-FP8 NVFP4 + CUDA Graph",
             flux3_dit_detail: "Official BFL Mixed BF16 + SM89 W4A8-FP8 NVFP4",
         }
+    } else if device_arch == 80 {
+        ArchPrecisionLabels {
+            nvfp4_smooth: "W4A8-INT8",
+            nvfp4_sensitive: "W4A8-INT8",
+            fp8_te: "W8A16 (FP8->BF16 TC)",
+            attention: "Full-INT8 SageAttention (kv>=256) / BF16 FA2",
+            krea2_dit_short: "W4A8-INT8 + SageAttn + CUDA Graph",
+            krea2_dit_smooth_detail: "SM80 NVFP4 W4A8-INT8 Tensor Core",
+            krea2_dit_sens_detail: "attn.gate / attn.wo / mlp.down (W4A8-INT8)",
+            flux3_dit_short: "Mixed BF16 + W4A8-INT8 NVFP4 + SageAttn + CUDA Graph",
+            flux3_dit_detail: "Official BFL Mixed BF16 + SM80 W4A8-INT8 NVFP4",
+        }
     } else {
         ArchPrecisionLabels {
             nvfp4_smooth: "W4A8-INT8",

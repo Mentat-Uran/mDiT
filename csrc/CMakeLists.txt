@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 
 if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-    set(CMAKE_CUDA_ARCHITECTURES "86-real;89-real;120a-real")
+    set(CMAKE_CUDA_ARCHITECTURES "80-real;86-real;89-real;120a-real")
 endif()
 if(NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL")
@@ -15,17 +15,27 @@ set(CMAKE_CUDA_STANDARD 20)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 set(CMAKE_CUDA_EXTENSIONS OFF)
 
+set(MDIT_HAS_SM80 0)
 set(MDIT_HAS_SM86 0)
 set(MDIT_HAS_SM89 0)
 set(MDIT_HAS_SM120 0)
+set(MDIT_SM80_FAMILY_ARCHS "")
+set(MDIT_SM89_ARCHS "")
+set(MDIT_SM120_ARCHS "")
 foreach(_arch IN LISTS CMAKE_CUDA_ARCHITECTURES)
     string(REGEX MATCH "^[0-9]+" _arch_num "${_arch}")
-    if(_arch_num STREQUAL "86")
+    if(_arch_num STREQUAL "80")
+        set(MDIT_HAS_SM80 1)
+        list(APPEND MDIT_SM80_FAMILY_ARCHS "${_arch}")
+    elseif(_arch_num STREQUAL "86")
         set(MDIT_HAS_SM86 1)
+        list(APPEND MDIT_SM80_FAMILY_ARCHS "${_arch}")
     elseif(_arch_num STREQUAL "89")
         set(MDIT_HAS_SM89 1)
+        list(APPEND MDIT_SM89_ARCHS "${_arch}")
     elseif(_arch_num STREQUAL "120")
         set(MDIT_HAS_SM120 1)
+        list(APPEND MDIT_SM120_ARCHS "${_arch}")
     endif()
 endforeach()
 
@@ -39,16 +49,22 @@ file(GLOB_RECURSE MDIT_CORE_SOURCES CONFIGURE_DEPENDS
 # cxx bridge sources are compiled by cxx-build with generated headers in OUT_DIR
 list(FILTER MDIT_CORE_SOURCES EXCLUDE REGEX "/bridge_.*\\.cpp$")
 list(FILTER MDIT_CORE_SOURCES EXCLUDE REGEX "/bindings\\.cpp$")
-if(NOT MDIT_HAS_SM86)
-    list(FILTER MDIT_CORE_SOURCES EXCLUDE REGEX "/cuda/arch/sm86/")
-endif()
-if(NOT MDIT_HAS_SM89)
-    list(FILTER MDIT_CORE_SOURCES EXCLUDE REGEX "/cuda/arch/sm89/")
-endif()
-if(NOT MDIT_HAS_SM120)
-    list(FILTER MDIT_CORE_SOURCES EXCLUDE REGEX "/cuda/arch/sm120/")
-endif()
+
+# Split arch-specific CUDA kernels into dedicated OBJECT libraries so each
+# `cuda/arch/smXX/` TU compiles ONLY for its own GPU architecture(s) instead of
+# compiling dead cubins for every enabled architecture.
+set(MDIT_ARCH_SM80_SOURCES ${MDIT_CORE_SOURCES})
+list(FILTER MDIT_ARCH_SM80_SOURCES INCLUDE REGEX "/cuda/arch/sm80/")
+set(MDIT_ARCH_SM89_SOURCES ${MDIT_CORE_SOURCES})
+list(FILTER MDIT_ARCH_SM89_SOURCES INCLUDE REGEX "/cuda/arch/sm89/")
+set(MDIT_ARCH_SM120_SOURCES ${MDIT_CORE_SOURCES})
+list(FILTER MDIT_ARCH_SM120_SOURCES INCLUDE REGEX "/cuda/arch/sm120/")
+
+list(FILTER MDIT_CORE_SOURCES EXCLUDE REGEX "/cuda/arch/(sm80|sm89|sm120)/")
 list(SORT MDIT_CORE_SOURCES)
+list(SORT MDIT_ARCH_SM80_SOURCES)
+list(SORT MDIT_ARCH_SM89_SOURCES)
+list(SORT MDIT_ARCH_SM120_SOURCES)
 
 function(mdit_configure_target tgt)
     target_include_directories(${tgt} PUBLIC
@@ -56,6 +72,7 @@ function(mdit_configure_target tgt)
         "${CMAKE_CURRENT_SOURCE_DIR}/mdit"
     )
     target_compile_definitions(${tgt} PUBLIC
+        MDIT_HAS_SM80=${MDIT_HAS_SM80}
         MDIT_HAS_SM86=${MDIT_HAS_SM86}
         MDIT_HAS_SM89=${MDIT_HAS_SM89}
         MDIT_HAS_SM120=${MDIT_HAS_SM120}
@@ -63,7 +80,7 @@ function(mdit_configure_target tgt)
         $<$<PLATFORM_ID:Windows>:WIN32_LEAN_AND_MEAN>
     )
     target_compile_options(${tgt} PRIVATE
-        $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>
+        $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo;--threads=0>
     )
     if(MSVC)
         target_compile_options(${tgt} PRIVATE
@@ -80,7 +97,27 @@ function(mdit_configure_target tgt)
     endif()
 endfunction()
 
-add_library(mdit_core STATIC ${MDIT_CORE_SOURCES})
+set(MDIT_ARCH_OBJECTS "")
+if((MDIT_HAS_SM80 OR MDIT_HAS_SM86) AND MDIT_ARCH_SM80_SOURCES)
+    add_library(mdit_arch_sm80 OBJECT ${MDIT_ARCH_SM80_SOURCES})
+    set_target_properties(mdit_arch_sm80 PROPERTIES CUDA_ARCHITECTURES "${MDIT_SM80_FAMILY_ARCHS}")
+    mdit_configure_target(mdit_arch_sm80)
+    list(APPEND MDIT_ARCH_OBJECTS $<TARGET_OBJECTS:mdit_arch_sm80>)
+endif()
+if(MDIT_HAS_SM89 AND MDIT_ARCH_SM89_SOURCES)
+    add_library(mdit_arch_sm89 OBJECT ${MDIT_ARCH_SM89_SOURCES})
+    set_target_properties(mdit_arch_sm89 PROPERTIES CUDA_ARCHITECTURES "${MDIT_SM89_ARCHS}")
+    mdit_configure_target(mdit_arch_sm89)
+    list(APPEND MDIT_ARCH_OBJECTS $<TARGET_OBJECTS:mdit_arch_sm89>)
+endif()
+if(MDIT_HAS_SM120 AND MDIT_ARCH_SM120_SOURCES)
+    add_library(mdit_arch_sm120 OBJECT ${MDIT_ARCH_SM120_SOURCES})
+    set_target_properties(mdit_arch_sm120 PROPERTIES CUDA_ARCHITECTURES "${MDIT_SM120_ARCHS}")
+    mdit_configure_target(mdit_arch_sm120)
+    list(APPEND MDIT_ARCH_OBJECTS $<TARGET_OBJECTS:mdit_arch_sm120>)
+endif()
+
+add_library(mdit_core STATIC ${MDIT_CORE_SOURCES} ${MDIT_ARCH_OBJECTS})
 mdit_configure_target(mdit_core)
 
 add_library(mdit_recipe_krea2 STATIC

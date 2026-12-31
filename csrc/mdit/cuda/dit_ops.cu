@@ -1,5 +1,5 @@
 #include "cuda/dit_ops.hpp"
-#include "cuda/mma_sm80.cuh"
+#include "cuda/arch/sm80/mma.cuh"
 #include "cuda/quant/device.cuh"
 #include "cuda/runtime.hpp"
 
