@@ -1,4 +1,5 @@
-#include "cuda/arch/sm86/mma.cuh"
+#include "cuda/arch/sm80/mma.cuh"
+#include "cuda/autotune.hpp"
 #include "cuda/quant/nvfp4.hpp"
 #include "cuda/quant/nvfp4_linear.hpp"
 #include "cuda/runtime.hpp"
@@ -13,7 +14,7 @@
 #include <utility>
 
 namespace mdit::gpu {
-namespace sm86 {
+namespace sm80 {
 
 // ============================================================================
 // 1. SM86 Zero-SMEM-B NVFP4 W4A8-INT8 Tensor Core GEMM & Fused LoRA-B
@@ -34,7 +35,7 @@ __device__ __forceinline__ int swizzle_i8_chunk(int row, int chunk) {
 template <auto KernelFn> void ensure_max_smem_carveout() {
   static std::atomic<int> configured_mask{0};
   int device = 0;
-  check_cuda(cudaGetDevice(&device), "Query CUDA device for SM86 SMEM");
+  check_cuda(cudaGetDevice(&device), "Query CUDA device for SM80 SMEM");
   const int bit = 1 << device;
   if ((configured_mask.load(std::memory_order_relaxed) & bit) != 0) {
     return;
@@ -42,7 +43,26 @@ template <auto KernelFn> void ensure_max_smem_carveout() {
   check_cuda(cudaFuncSetAttribute(
                  KernelFn, cudaFuncAttributePreferredSharedMemoryCarveout,
                  cudaSharedmemCarveoutMaxShared),
-             "Configure SM86 max shared memory carveout");
+             "Configure SM80 max shared memory carveout");
+  configured_mask.fetch_or(bit, std::memory_order_relaxed);
+}
+
+template <auto KernelFn, int SMEM_BYTES> void ensure_dynamic_smem() {
+  static std::atomic<int> configured_mask{0};
+  int device = 0;
+  check_cuda(cudaGetDevice(&device), "Query CUDA device for SM80 dynamic SMEM");
+  const int bit = 1 << device;
+  if ((configured_mask.load(std::memory_order_relaxed) & bit) != 0) {
+    return;
+  }
+  check_cuda(cudaFuncSetAttribute(
+                 KernelFn, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                 SMEM_BYTES),
+             "Configure SM80 max dynamic shared memory size");
+  check_cuda(cudaFuncSetAttribute(
+                 KernelFn, cudaFuncAttributePreferredSharedMemoryCarveout,
+                 cudaSharedmemCarveoutMaxShared),
+             "Configure SM80 max shared memory carveout");
   configured_mask.fetch_or(bit, std::memory_order_relaxed);
 }
 
@@ -212,30 +232,49 @@ constexpr int REP_WARP_M_TILES = REP_BM / 16; // 8 (128 rows)
 constexpr int REP_WARP_N_TILES = 2;           // 2 (16 cols/warp)
 constexpr int REP_CTA_GROUP_M = 8;
 
+template <typename Fn>
+inline void dispatch_cta_group_m(int cg, Fn &&fn) {
+  if (cg <= 1) {
+    fn.template operator()<1>();
+  } else if (cg <= 4) {
+    fn.template operator()<4>();
+  } else if (cg <= 8) {
+    fn.template operator()<8>();
+  } else {
+    fn.template operator()<16>();
+  }
+}
+
 template <int CTA_GROUP_M>
 __device__ __forceinline__ void
 compute_cta_tile_bn128(int linear_cta, int rows, int out_features, int &block_m,
                        int &block_n) {
   const int tiles_m = (rows + 127) >> 7;
   const int tiles_n = out_features >> 7;
-  const int group_size = CTA_GROUP_M * tiles_n;
-  const int group_id = linear_cta / group_size;
-  const int first_tile_m = group_id * CTA_GROUP_M;
-  const int group_m = min(tiles_m - first_tile_m, CTA_GROUP_M);
-  const int in_group = linear_cta % group_size;
-  block_m = (first_tile_m + (in_group % group_m)) << 7;
-  block_n = (in_group / group_m) << 7;
+  if constexpr (CTA_GROUP_M <= 1) {
+    const int tm = linear_cta / tiles_n;
+    block_m = tm << 7;
+    block_n = (linear_cta - tm * tiles_n) << 7;
+  } else {
+    const int group_size = CTA_GROUP_M * tiles_n;
+    const int group_id = linear_cta / group_size;
+    const int first_tile_m = group_id * CTA_GROUP_M;
+    const int group_m = min(tiles_m - first_tile_m, CTA_GROUP_M);
+    const int in_group = linear_cta % group_size;
+    block_m = (first_tile_m + (in_group % group_m)) << 7;
+    block_n = (in_group / group_m) << 7;
+  }
 }
 
 // ============================================================================
-// 2a. Primary High-Throughput SM86 W4A8-INT8 GEMM:
+// 2a. Primary High-Throughput SM80/SM86 W4A8-INT8 GEMM:
 //     BM=128, BN=128, BK=128 (1M x 8N = 256 threads, 2 CTAs/SM = 16 warps/SM,
-//     48 KiB static 3-stage SMEM, 128 regs/thread, 0 local spills).
-//     Doubles BN (halving A traffic from L2: 78% -> 52% SOL) while keeping
-//     8x M-tile reuse and 2 CTAs/SM async barrier overlap by promoting each
-//     M-tile at k=128 (eliminating the 64-reg INT32 accumulator array).
+//     128 regs/thread, 0 local spills).
+//     - SM86 (100 KiB SMEM/SM): STAGES=3 (48 KiB/CTA -> 96 KiB for 2 CTAs/SM)
+//     - SM80 (164 KiB SMEM/SM): STAGES=4 (64 KiB/CTA -> 128 KiB for 2 CTAs/SM)
 // ============================================================================
-template <bool HAS_BIAS, bool ACCUMULATE, bool FULL_M>
+template <bool HAS_BIAS, bool ACCUMULATE, bool FULL_M,
+          int CTA_GROUP_M = REP_CTA_GROUP_M, int STAGES = 3>
 __global__ __launch_bounds__(256, 2) void nvfp4_w4a8_bk128_kernel(
     const std::int8_t *__restrict__ x_i8,
     const float *__restrict__ x_row_scales,
@@ -243,18 +282,29 @@ __global__ __launch_bounds__(256, 2) void nvfp4_w4a8_bk128_kernel(
     const float *__restrict__ repacked_smax,
     const __nv_bfloat16 *__restrict__ bias, __nv_bfloat16 *__restrict__ y,
     int rows, int in_features, int out_features) {
+  static_assert(STAGES == 3 || STAGES == 4, "STAGES must be 3 or 4");
+#if defined(__CUDA_ARCH__)
+  constexpr bool kEnableStage =
+      (STAGES == 4) ? (__CUDA_ARCH__ == 800) : (__CUDA_ARCH__ != 800);
+#else
+  constexpr bool kEnableStage = true;
+#endif
+  if constexpr (!kEnableStage) {
+    return;
+  } else {
   constexpr int BM = 128;
   constexpr int BK = 128;
   constexpr std::uint32_t STAGE_BYTES = BM * 8U * sizeof(uint4); // 16384 B
   constexpr std::uint32_t MT_BYTES = 16U * 8U * sizeof(uint4);   // 2048 B
   constexpr std::uint32_t LOAD_ROW_STRIDE_BYTES = 32U * 8U * sizeof(uint4);
 
-  __shared__ alignas(16) uint4 s_a[3][BM][8];
+  extern __shared__ uint4 s_a_raw[];
+  auto s_a = reinterpret_cast<uint4(*)[BM][8]>(s_a_raw);
 
   int block_m = 0;
   int block_n = 0;
-  compute_cta_tile_bn128<REP_CTA_GROUP_M>(static_cast<int>(blockIdx.x), rows,
-                                          out_features, block_m, block_n);
+  compute_cta_tile_bn128<CTA_GROUP_M>(static_cast<int>(blockIdx.x), rows,
+                                      out_features, block_m, block_n);
 
   const int num_k128 = in_features >> 7;
   const int warp_nt_base =
@@ -318,6 +368,11 @@ __global__ __launch_bounds__(256, 2) void nvfp4_w4a8_bk128_kernel(
   if (1 < num_k128) {
     issue_a(STAGE_BYTES, BK);
   }
+  if constexpr (STAGES == 4) {
+    if (2 < num_k128) {
+      issue_a(2U * STAGE_BYTES, 2 * BK);
+    }
+  }
 
   uint4 w_cur0, w_cur1;
   uint2 m_cur0, m_cur1;
@@ -347,10 +402,20 @@ __global__ __launch_bounds__(256, 2) void nvfp4_w4a8_bk128_kernel(
   };
   load_b(0);
 
-  if (1 < num_k128) {
-    cp_async_wait<1>();
+  if constexpr (STAGES == 4) {
+    if (2 < num_k128) {
+      cp_async_wait<2>();
+    } else if (1 < num_k128) {
+      cp_async_wait<1>();
+    } else {
+      cp_async_wait<0>();
+    }
   } else {
-    cp_async_wait<0>();
+    if (1 < num_k128) {
+      cp_async_wait<1>();
+    } else {
+      cp_async_wait<0>();
+    }
   }
   __syncthreads();
 
@@ -358,12 +423,21 @@ __global__ __launch_bounds__(256, 2) void nvfp4_w4a8_bk128_kernel(
 #pragma unroll 1
   for (int g = 0; g < num_k128; ++g) {
     const bool has_next = (g + 1) < num_k128;
-    const std::uint32_t st_nxt1 =
-        (st_cur == 2U * STAGE_BYTES) ? 0U : (st_cur + STAGE_BYTES);
-    const std::uint32_t st_nxt2 =
-        (st_nxt1 == 2U * STAGE_BYTES) ? 0U : (st_nxt1 + STAGE_BYTES);
-    if (g + 2 < num_k128) {
-      issue_a(st_nxt2, (g + 2) * BK);
+    std::uint32_t st_nxt1;
+    std::uint32_t st_wr;
+    if constexpr (STAGES == 4) {
+      constexpr std::uint32_t RING_MASK = 4U * STAGE_BYTES - 1U;
+      st_nxt1 = (st_cur + STAGE_BYTES) & RING_MASK;
+      st_wr = (st_cur + 3U * STAGE_BYTES) & RING_MASK;
+      if (g + 3 < num_k128) {
+        issue_a(st_wr, (g + 3) * BK);
+      }
+    } else {
+      st_nxt1 = (st_cur == 2U * STAGE_BYTES) ? 0U : (st_cur + STAGE_BYTES);
+      st_wr = (st_nxt1 == 2U * STAGE_BYTES) ? 0U : (st_nxt1 + STAGE_BYTES);
+      if (g + 2 < num_k128) {
+        issue_a(st_wr, (g + 2) * BK);
+      }
     }
 
     std::uint32_t b[4][2][2];
@@ -472,10 +546,20 @@ __global__ __launch_bounds__(256, 2) void nvfp4_w4a8_bk128_kernel(
 
     if (has_next) {
       load_b(g + 1);
-      if (g + 2 < num_k128) {
-        cp_async_wait<1>();
+      if constexpr (STAGES == 4) {
+        if (g + 3 < num_k128) {
+          cp_async_wait<2>();
+        } else if (g + 2 < num_k128) {
+          cp_async_wait<1>();
+        } else {
+          cp_async_wait<0>();
+        }
       } else {
-        cp_async_wait<0>();
+        if (g + 2 < num_k128) {
+          cp_async_wait<1>();
+        } else {
+          cp_async_wait<0>();
+        }
       }
       st_cur = st_nxt1;
       __syncthreads();
@@ -488,8 +572,7 @@ __global__ __launch_bounds__(256, 2) void nvfp4_w4a8_bk128_kernel(
   asm volatile("" : "+r"(cta_id) :: "memory");
   int ep_bm = 0;
   int ep_bn = 0;
-  compute_cta_tile_bn128<REP_CTA_GROUP_M>(cta_id, rows, out_features, ep_bm,
-                                          ep_bn);
+  compute_cta_tile_bn128<CTA_GROUP_M>(cta_id, rows, out_features, ep_bm, ep_bn);
 
   const int tid = static_cast<int>(threadIdx.x);
   const int warp_n = tid >> 5;
@@ -613,6 +696,7 @@ __global__ __launch_bounds__(256, 2) void nvfp4_w4a8_bk128_kernel(
       }
     }
   }
+  }
 }
 
 // ============================================================================
@@ -622,7 +706,7 @@ __global__ __launch_bounds__(256, 2) void nvfp4_w4a8_bk128_kernel(
 //       phase 1: base weight K-loop  (X_i8 @ W_base^T) -> accumulate into acc
 //     Single BF16 write to HBM (zero RMW), full FP32 LoRA rescaling.
 // ============================================================================
-template <bool FULL_M>
+template <bool FULL_M, int STAGES = 3, int CTA_GROUP_M = REP_CTA_GROUP_M>
 __global__ __launch_bounds__(256, 2) void nvfp4_w4a8_bk128_lora_kernel(
     const std::int8_t *__restrict__ x_i8,
     const float *__restrict__ x_row_scales,
@@ -632,13 +716,24 @@ __global__ __launch_bounds__(256, 2) void nvfp4_w4a8_bk128_lora_kernel(
     const uint4 *__restrict__ b_packed, const uint2 *__restrict__ b_mult,
     const float *__restrict__ b_smax, __nv_bfloat16 *__restrict__ y, int rows,
     int in_features, int lora_rank, int out_features) {
+  static_assert(STAGES == 3 || STAGES == 4, "STAGES must be 3 or 4");
+#if defined(__CUDA_ARCH__)
+  constexpr bool kEnableStage =
+      (STAGES == 4) ? (__CUDA_ARCH__ == 800) : (__CUDA_ARCH__ != 800);
+#else
+  constexpr bool kEnableStage = true;
+#endif
+  if constexpr (!kEnableStage) {
+    return;
+  } else {
   constexpr int BM = 128;
   constexpr int BK = 128;
   constexpr std::uint32_t STAGE_BYTES = BM * 8U * sizeof(uint4); // 16384 B
   constexpr std::uint32_t MT_BYTES = 16U * 8U * sizeof(uint4);   // 2048 B
   constexpr std::uint32_t LOAD_ROW_STRIDE_BYTES = 32U * 8U * sizeof(uint4);
 
-  __shared__ alignas(16) uint4 s_a[3][BM][8];
+  extern __shared__ uint4 s_a_raw[];
+  auto s_a = reinterpret_cast<uint4(*)[BM][8]>(s_a_raw);
 
   float acc[8][2][4];
 #pragma unroll
@@ -654,8 +749,8 @@ __global__ __launch_bounds__(256, 2) void nvfp4_w4a8_bk128_lora_kernel(
 
   int block_m = 0;
   int block_n = 0;
-  compute_cta_tile_bn128<REP_CTA_GROUP_M>(static_cast<int>(blockIdx.x), rows,
-                                          out_features, block_m, block_n);
+  compute_cta_tile_bn128<CTA_GROUP_M>(static_cast<int>(blockIdx.x), rows,
+                                      out_features, block_m, block_n);
   const int warp_nt_base =
       (block_n >> 3) + (static_cast<int>(threadIdx.x) >> 5) * 2;
   const int ld_a_r = static_cast<int>(threadIdx.x) & 15;
@@ -719,6 +814,11 @@ __global__ __launch_bounds__(256, 2) void nvfp4_w4a8_bk128_lora_kernel(
     if (1 < num_k128) {
       issue_a(STAGE_BYTES, BK);
     }
+    if constexpr (STAGES == 4) {
+      if (2 < num_k128) {
+        issue_a(2U * STAGE_BYTES, 2 * BK);
+      }
+    }
 
     uint4 w_cur0, w_cur1;
     uint2 m_cur0, m_cur1;
@@ -740,10 +840,20 @@ __global__ __launch_bounds__(256, 2) void nvfp4_w4a8_bk128_lora_kernel(
     };
     load_b(0);
 
-    if (1 < num_k128) {
-      cp_async_wait<1>();
+    if constexpr (STAGES == 4) {
+      if (2 < num_k128) {
+        cp_async_wait<2>();
+      } else if (1 < num_k128) {
+        cp_async_wait<1>();
+      } else {
+        cp_async_wait<0>();
+      }
     } else {
-      cp_async_wait<0>();
+      if (1 < num_k128) {
+        cp_async_wait<1>();
+      } else {
+        cp_async_wait<0>();
+      }
     }
     __syncthreads();
 
@@ -751,12 +861,21 @@ __global__ __launch_bounds__(256, 2) void nvfp4_w4a8_bk128_lora_kernel(
 #pragma unroll 1
     for (int g = 0; g < num_k128; ++g) {
       const bool has_next = (g + 1) < num_k128;
-      const std::uint32_t st_nxt1 =
-          (st_cur == 2U * STAGE_BYTES) ? 0U : (st_cur + STAGE_BYTES);
-      const std::uint32_t st_nxt2 =
-          (st_nxt1 == 2U * STAGE_BYTES) ? 0U : (st_nxt1 + STAGE_BYTES);
-      if (g + 2 < num_k128) {
-        issue_a(st_nxt2, (g + 2) * BK);
+      std::uint32_t st_nxt1;
+      std::uint32_t st_wr;
+      if constexpr (STAGES == 4) {
+        constexpr std::uint32_t RING_MASK = 4U * STAGE_BYTES - 1U;
+        st_nxt1 = (st_cur + STAGE_BYTES) & RING_MASK;
+        st_wr = (st_cur + 3U * STAGE_BYTES) & RING_MASK;
+        if (g + 3 < num_k128) {
+          issue_a(st_wr, (g + 3) * BK);
+        }
+      } else {
+        st_nxt1 = (st_cur == 2U * STAGE_BYTES) ? 0U : (st_cur + STAGE_BYTES);
+        st_wr = (st_nxt1 == 2U * STAGE_BYTES) ? 0U : (st_nxt1 + STAGE_BYTES);
+        if (g + 2 < num_k128) {
+          issue_a(st_wr, (g + 2) * BK);
+        }
       }
 
       std::uint32_t b[4][2][2];
@@ -863,10 +982,20 @@ __global__ __launch_bounds__(256, 2) void nvfp4_w4a8_bk128_lora_kernel(
 
       if (has_next) {
         load_b(g + 1);
-        if (g + 2 < num_k128) {
-          cp_async_wait<1>();
+        if constexpr (STAGES == 4) {
+          if (g + 3 < num_k128) {
+            cp_async_wait<2>();
+          } else if (g + 2 < num_k128) {
+            cp_async_wait<1>();
+          } else {
+            cp_async_wait<0>();
+          }
         } else {
-          cp_async_wait<0>();
+          if (g + 2 < num_k128) {
+            cp_async_wait<1>();
+          } else {
+            cp_async_wait<0>();
+          }
         }
         st_cur = st_nxt1;
         __syncthreads();
@@ -902,8 +1031,7 @@ __global__ __launch_bounds__(256, 2) void nvfp4_w4a8_bk128_lora_kernel(
   asm volatile("" : "+r"(cta_id) :: "memory");
   int ep_bm = 0;
   int ep_bn = 0;
-  compute_cta_tile_bn128<REP_CTA_GROUP_M>(cta_id, rows, out_features, ep_bm,
-                                          ep_bn);
+  compute_cta_tile_bn128<CTA_GROUP_M>(cta_id, rows, out_features, ep_bm, ep_bn);
   const int tid = static_cast<int>(threadIdx.x);
   const int warp_n = tid >> 5;
   const int lane_id = tid & 31;
@@ -972,6 +1100,7 @@ __global__ __launch_bounds__(256, 2) void nvfp4_w4a8_bk128_lora_kernel(
             __floats2bfloat162_rn(acc[mt][1][2] * rs1, acc[mt][1][3] * rs1);
       }
     }
+  }
   }
 }
 
@@ -1755,14 +1884,27 @@ constexpr int W8A16_WARP_M_TILES = (W8A16_BM / 2) / 16; // 2 (32 rows)
 constexpr int W8A16_WARP_N_TILES = (W8A16_BN / 4) / 8;  // 4 (32 cols)
 constexpr int W8A16_K_TILES = W8A16_BK / 16;            // 4
 
+// SM86 (100 KiB/SM): STAGES=2 (32 KiB static SMEM -> 64 KiB for 2 CTAs/SM).
+// SM80 (164 KiB/SM): STAGES=3 (48 KiB static SMEM -> 96 KiB for 2 CTAs/SM,
+//   single __syncthreads() per K-tile + 96 KiB L1 remaining).
+template <int STAGES = 2>
 __global__ __launch_bounds__(W8A16_THREADS, 2) void fp8_w8a16_kernel(
     const __nv_bfloat16 *__restrict__ x_bf16,
     const std::uint8_t *__restrict__ w_fp8, float w_scale_x256,
     __nv_bfloat16 *__restrict__ y, int rows, int in_features,
     int out_features) {
-  // 32 KiB static SMEM: s_a (16 KiB) + s_b (16 KiB).
-  __shared__ alignas(16) uint4 s_a[2][W8A16_BM][8];
-  __shared__ alignas(16) uint4 s_b[2][W8A16_BN][4];
+  static_assert(STAGES == 2 || STAGES == 3, "STAGES must be 2 or 3");
+#if defined(__CUDA_ARCH__)
+  constexpr bool kEnableStage =
+      (STAGES == 3) ? (__CUDA_ARCH__ == 800) : (__CUDA_ARCH__ != 800);
+#else
+  constexpr bool kEnableStage = true;
+#endif
+  if constexpr (!kEnableStage) {
+    return;
+  } else {
+  __shared__ alignas(16) uint4 s_a[STAGES][W8A16_BM][8];
+  __shared__ alignas(16) uint4 s_b[STAGES][W8A16_BN][4];
 
   const int tiles_n = (out_features + W8A16_BN - 1) / W8A16_BN;
   const int tile_n = static_cast<int>(blockIdx.x) % tiles_n;
@@ -1832,16 +1974,33 @@ __global__ __launch_bounds__(W8A16_THREADS, 2) void fp8_w8a16_kernel(
 
   const int num_k_tiles = in_features / W8A16_BK;
   issue_stage_load(0, 0);
-
-  for (int kt = 0; kt < num_k_tiles; ++kt) {
-    const int cur = kt & 1;
-    if (kt + 1 < num_k_tiles) {
-      issue_stage_load(cur ^ 1, (kt + 1) * W8A16_BK);
+  if constexpr (STAGES == 3) {
+    if (1 < num_k_tiles) {
+      issue_stage_load(1, W8A16_BK);
       cp_async_wait<1>();
     } else {
       cp_async_wait<0>();
     }
     __syncthreads();
+  }
+
+  for (int kt = 0; kt < num_k_tiles; ++kt) {
+    int cur;
+    if constexpr (STAGES == 3) {
+      cur = kt % 3;
+      if (kt + 2 < num_k_tiles) {
+        issue_stage_load((kt + 2) % 3, (kt + 2) * W8A16_BK);
+      }
+    } else {
+      cur = kt & 1;
+      if (kt + 1 < num_k_tiles) {
+        issue_stage_load(cur ^ 1, (kt + 1) * W8A16_BK);
+        cp_async_wait<1>();
+      } else {
+        cp_async_wait<0>();
+      }
+      __syncthreads();
+    }
 
 #pragma unroll
     for (int ks = 0; ks < W8A16_K_TILES; ++ks) {
@@ -1873,7 +2032,18 @@ __global__ __launch_bounds__(W8A16_THREADS, 2) void fp8_w8a16_kernel(
         }
       }
     }
-    __syncthreads();
+    if constexpr (STAGES == 3) {
+      if (kt + 1 < num_k_tiles) {
+        if (kt + 2 < num_k_tiles) {
+          cp_async_wait<1>();
+        } else {
+          cp_async_wait<0>();
+        }
+        __syncthreads();
+      }
+    } else {
+      __syncthreads();
+    }
   }
 
 #pragma unroll
@@ -1900,9 +2070,10 @@ __global__ __launch_bounds__(W8A16_THREADS, 2) void fp8_w8a16_kernel(
       }
     }
   }
+  }
 }
 
-struct Sm86RepackedW4A8 {
+struct Sm80RepackedW4A8 {
   DeviceBuffer<uint4> packed_w; // [N/8, ceil(K/128), 32]
   DeviceBuffer<uint2> mult_u8;  // [N/8, ceil(K/128), 8]
   DeviceBuffer<float> smax_f32; // [N/8, ceil(K/256), 8]
@@ -1912,170 +2083,225 @@ struct Sm86RepackedW4A8 {
   }
 };
 
-} // namespace sm86
-
-using namespace sm86;
-
-template <>
-ActFormat Nvfp4ArchOps<GpuArch::SM86>::act_format(Nvfp4LinearMode mode) {
-  if (mode == Nvfp4LinearMode::W4A8) {
-    return ActFormat::INT8;
+template <auto KernelFn, int SMEM_BYTES> void configure_bk128_smem() {
+  if constexpr (SMEM_BYTES > 48 * 1024) {
+    ensure_dynamic_smem<KernelFn, SMEM_BYTES>();
+  } else {
+    ensure_max_smem_carveout<KernelFn>();
   }
-  throw std::invalid_argument(
-      "SM 86 (Ampere) does not support native W4A4 FP4 Tensor Cores; use W4A8.");
 }
 
-template <>
-Nvfp4PreparedWeight Nvfp4ArchOps<GpuArch::SM86>::prepare_weight(
-    DeviceId device, cudaStream_t stream, Nvfp4LinearMode mode,
-    DeviceBuffer<std::uint8_t> &packed, DeviceBuffer<std::uint8_t> &scales_e4m3,
-    float scale_2, int in_features, int out_features) {
-  (void)act_format(mode);
-  const std::size_t n_tiles = static_cast<std::size_t>(out_features / 8);
-  const std::size_t k128_groups =
-      static_cast<std::size_t>((in_features + 127) / 128);
-  const std::size_t k256_groups =
-      static_cast<std::size_t>((in_features + 255) / 256);
+template <GpuArch ARCH> struct Sm80Nvfp4Impl {
+  static constexpr int BK128_STAGES = (ARCH == GpuArch::SM80) ? 4 : 3;
+  static constexpr int BK128_SMEM_BYTES =
+      BK128_STAGES * 128 * 8 * static_cast<int>(sizeof(uint4));
+  static constexpr int W8A16_STAGES = (ARCH == GpuArch::SM80) ? 3 : 2;
 
-  auto rep = std::make_unique<Sm86RepackedW4A8>();
-  rep->packed_w = DeviceBuffer<uint4>(device, n_tiles * k128_groups * 32);
-  rep->mult_u8 = DeviceBuffer<uint2>(device, n_tiles * k128_groups * 8);
-  rep->smax_f32 = DeviceBuffer<float>(device, n_tiles * k256_groups * 8);
+  static ActFormat act_format(Nvfp4LinearMode mode) {
+    if (mode == Nvfp4LinearMode::W4A8) {
+      return ActFormat::INT8;
+    }
+    throw std::invalid_argument(
+        "SM 80/86 (Ampere) does not support native W4A4 FP4 Tensor Cores; use "
+        "W4A8.");
+  }
 
-  const int total_warps =
-      static_cast<int>(n_tiles) * static_cast<int>(k128_groups);
-  constexpr int WARPS_PER_CTA = 8;
-  const int grid = (total_warps + WARPS_PER_CTA - 1) / WARPS_PER_CTA;
-  repack_nvfp4_w4a8_kernel<<<grid, WARPS_PER_CTA * 32, 0, stream>>>(
-      packed.data(), scales_e4m3.data(), scale_2, rep->packed_w.data(),
-      rep->mult_u8.data(), rep->smax_f32.data(), in_features, out_features);
-  check_cuda(cudaPeekAtLastError(), "Launch repack_nvfp4_w4a8_kernel");
-  check_cuda(cudaStreamSynchronize(stream),
-             "Sync repack_nvfp4_w4a8_kernel");
+  static Nvfp4PreparedWeight
+  prepare_weight(DeviceId device, cudaStream_t stream, Nvfp4LinearMode mode,
+                 DeviceBuffer<std::uint8_t> &packed,
+                 DeviceBuffer<std::uint8_t> &scales_e4m3, float scale_2,
+                 int in_features, int out_features) {
+    (void)act_format(mode);
+    const std::size_t n_tiles = static_cast<std::size_t>(out_features / 8);
+    const std::size_t k128_groups =
+        static_cast<std::size_t>((in_features + 127) / 128);
+    const std::size_t k256_groups =
+        static_cast<std::size_t>((in_features + 255) / 256);
 
-  packed.reset();
-  scales_e4m3.reset();
+    auto rep = std::make_unique<Sm80RepackedW4A8>();
+    rep->packed_w = DeviceBuffer<uint4>(device, n_tiles * k128_groups * 32);
+    rep->mult_u8 = DeviceBuffer<uint2>(device, n_tiles * k128_groups * 8);
+    rep->smax_f32 = DeviceBuffer<float>(device, n_tiles * k256_groups * 8);
 
-  const std::size_t total_bytes = rep->bytes();
-  return Nvfp4PreparedWeight::make(std::move(rep), total_bytes);
-}
+    const int total_warps =
+        static_cast<int>(n_tiles) * static_cast<int>(k128_groups);
+    constexpr int WARPS_PER_CTA = 8;
+    const int grid = (total_warps + WARPS_PER_CTA - 1) / WARPS_PER_CTA;
+    repack_nvfp4_w4a8_kernel<<<grid, WARPS_PER_CTA * 32, 0, stream>>>(
+        packed.data(), scales_e4m3.data(), scale_2, rep->packed_w.data(),
+        rep->mult_u8.data(), rep->smax_f32.data(), in_features, out_features);
+    check_cuda(cudaPeekAtLastError(), "Launch repack_nvfp4_w4a8_kernel");
+    check_cuda(cudaStreamSynchronize(stream), "Sync repack_nvfp4_w4a8_kernel");
 
-template <>
-void Nvfp4ArchOps<GpuArch::SM86>::linear_prequantized(
-    cudaStream_t stream, Nvfp4LinearMode mode, QuantizedActView x_act,
-    const Nvfp4PreparedWeight &weights, const __nv_bfloat16 *bias,
-    __nv_bfloat16 *output, int rows, int in_features, int out_features) {
-  (void)act_format(mode);
-  const auto &rep = *static_cast<const Sm86RepackedW4A8 *>(weights.payload());
-  const auto *x_i8 = static_cast<const std::int8_t *>(x_act.data);
-  const int tiles_m = (rows + 127) / 128;
-  const bool has_bias = bias != nullptr;
-  const bool use_bk128 = ((in_features % 128) == 0) &&
-                         ((out_features % 128) == 0) &&
-                         (tiles_m * (out_features / 128) >= 136);
+    packed.reset();
+    scales_e4m3.reset();
 
-  if (use_bk128) {
-    const dim3 grid(
-        static_cast<unsigned int>(tiles_m * (out_features / 128)));
-    const dim3 block(256);
-    const bool full_m = ((rows & 127) == 0) || x_act.row_padded_128;
-    if (has_bias && full_m) {
-      constexpr auto fn = nvfp4_w4a8_bk128_kernel<true, false, true>;
+    const std::size_t total_bytes = rep->bytes();
+    return Nvfp4PreparedWeight::make(std::move(rep), total_bytes);
+  }
+
+  static void linear_prequantized(cudaStream_t stream, Nvfp4LinearMode mode,
+                                  QuantizedActView x_act,
+                                  const Nvfp4PreparedWeight &weights,
+                                  const __nv_bfloat16 *bias,
+                                  __nv_bfloat16 *output, int rows,
+                                  int in_features, int out_features) {
+    (void)act_format(mode);
+    const auto &rep = *static_cast<const Sm80RepackedW4A8 *>(weights.payload());
+    const auto *x_i8 = static_cast<const std::int8_t *>(x_act.data);
+    const int tiles_m = (rows + 127) / 128;
+    const bool has_bias = bias != nullptr;
+    const int sm_threshold = current_device_profile().sm_count * 2;
+    const bool use_bk128 = ((in_features % 128) == 0) &&
+                           ((out_features % 128) == 0) &&
+                           (tiles_m * (out_features / 128) >= sm_threshold);
+
+    if (use_bk128) {
+      const int cg128 = static_cast<int>(
+          autotune_select_nvfp4_gemm(AutotuneOp::NVFP4_W4A8_BK128, rows,
+                                     out_features, in_features, 0U, stream)
+              .cta_group_m);
+      const dim3 grid(
+          static_cast<unsigned int>(tiles_m * (out_features / 128)));
+      const dim3 block(256);
+      const bool full_m = ((rows & 127) == 0) || x_act.row_padded_128;
+      dispatch_cta_group_m(cg128, [&]<int CG>() {
+        if (has_bias && full_m) {
+          constexpr auto fn =
+              nvfp4_w4a8_bk128_kernel<true, false, true, CG, BK128_STAGES>;
+          configure_bk128_smem<fn, BK128_SMEM_BYTES>();
+          fn<<<grid, block, BK128_SMEM_BYTES, stream>>>(
+              x_i8, x_act.row_scales, rep.packed_w.data(), rep.mult_u8.data(),
+              rep.smax_f32.data(), bias, output, rows, in_features,
+              out_features);
+        } else if (!has_bias && full_m) {
+          constexpr auto fn =
+              nvfp4_w4a8_bk128_kernel<false, false, true, CG, BK128_STAGES>;
+          configure_bk128_smem<fn, BK128_SMEM_BYTES>();
+          fn<<<grid, block, BK128_SMEM_BYTES, stream>>>(
+              x_i8, x_act.row_scales, rep.packed_w.data(), rep.mult_u8.data(),
+              rep.smax_f32.data(), nullptr, output, rows, in_features,
+              out_features);
+        } else if (has_bias) {
+          constexpr auto fn =
+              nvfp4_w4a8_bk128_kernel<true, false, false, CG, BK128_STAGES>;
+          configure_bk128_smem<fn, BK128_SMEM_BYTES>();
+          fn<<<grid, block, BK128_SMEM_BYTES, stream>>>(
+              x_i8, x_act.row_scales, rep.packed_w.data(), rep.mult_u8.data(),
+              rep.smax_f32.data(), bias, output, rows, in_features,
+              out_features);
+        } else {
+          constexpr auto fn =
+              nvfp4_w4a8_bk128_kernel<false, false, false, CG, BK128_STAGES>;
+          configure_bk128_smem<fn, BK128_SMEM_BYTES>();
+          fn<<<grid, block, BK128_SMEM_BYTES, stream>>>(
+              x_i8, x_act.row_scales, rep.packed_w.data(), rep.mult_u8.data(),
+              rep.smax_f32.data(), nullptr, output, rows, in_features,
+              out_features);
+        }
+      });
+      check_cuda(cudaPeekAtLastError(), "Launch nvfp4_w4a8_bk128_kernel");
+      return;
+    }
+
+    const int tiles_n = (out_features + REP_BN - 1) / REP_BN;
+    const dim3 grid(static_cast<unsigned int>(tiles_m * tiles_n));
+    const dim3 block(REP_THREADS);
+    const bool full_k256_n64 =
+        ((in_features % 256) == 0) && ((out_features % REP_BN) == 0);
+
+    if (has_bias && full_k256_n64) {
+      constexpr auto fn = nvfp4_w4a8_repacked_gemm_kernel<true, true, false>;
       ensure_max_smem_carveout<fn>();
       fn<<<grid, block, 0, stream>>>(
           x_i8, x_act.row_scales, rep.packed_w.data(), rep.mult_u8.data(),
           rep.smax_f32.data(), bias, output, rows, in_features, out_features);
-    } else if (!has_bias && full_m) {
-      constexpr auto fn = nvfp4_w4a8_bk128_kernel<false, false, true>;
+    } else if (!has_bias && full_k256_n64) {
+      constexpr auto fn = nvfp4_w4a8_repacked_gemm_kernel<false, true, false>;
       ensure_max_smem_carveout<fn>();
       fn<<<grid, block, 0, stream>>>(
           x_i8, x_act.row_scales, rep.packed_w.data(), rep.mult_u8.data(),
           rep.smax_f32.data(), nullptr, output, rows, in_features,
           out_features);
     } else if (has_bias) {
-      constexpr auto fn = nvfp4_w4a8_bk128_kernel<true, false, false>;
+      constexpr auto fn = nvfp4_w4a8_repacked_gemm_kernel<true, false, false>;
       ensure_max_smem_carveout<fn>();
       fn<<<grid, block, 0, stream>>>(
           x_i8, x_act.row_scales, rep.packed_w.data(), rep.mult_u8.data(),
           rep.smax_f32.data(), bias, output, rows, in_features, out_features);
     } else {
-      constexpr auto fn = nvfp4_w4a8_bk128_kernel<false, false, false>;
+      constexpr auto fn = nvfp4_w4a8_repacked_gemm_kernel<false, false, false>;
       ensure_max_smem_carveout<fn>();
       fn<<<grid, block, 0, stream>>>(
           x_i8, x_act.row_scales, rep.packed_w.data(), rep.mult_u8.data(),
           rep.smax_f32.data(), nullptr, output, rows, in_features,
           out_features);
     }
-    check_cuda(cudaPeekAtLastError(),
-               "Launch nvfp4_w4a8_bk128_kernel");
-    return;
+    check_cuda(cudaPeekAtLastError(), "Launch nvfp4_w4a8_repacked_gemm_kernel");
   }
 
-  const int tiles_n = (out_features + REP_BN - 1) / REP_BN;
-  const dim3 grid(static_cast<unsigned int>(tiles_m * tiles_n));
-  const dim3 block(REP_THREADS);
-  const bool full_k256_n64 =
-      ((in_features % 256) == 0) && ((out_features % REP_BN) == 0);
+  static void linear_prequantized_add(cudaStream_t stream, Nvfp4LinearMode mode,
+                                      QuantizedActView x_act,
+                                      const Nvfp4PreparedWeight &weights,
+                                      __nv_bfloat16 *output, int rows,
+                                      int in_features, int out_features) {
+    (void)act_format(mode);
+    const auto &rep = *static_cast<const Sm80RepackedW4A8 *>(weights.payload());
+    const auto *x_i8 = static_cast<const std::int8_t *>(x_act.data);
+    const int tiles_m = (rows + 127) / 128;
+    const int sm_threshold = current_device_profile().sm_count * 2;
+    const bool use_bk128 = ((in_features % 128) == 0) &&
+                           ((out_features % 128) == 0) &&
+                           (tiles_m * (out_features / 128) >= sm_threshold);
 
-  if (has_bias && full_k256_n64) {
-    constexpr auto fn = nvfp4_w4a8_repacked_gemm_kernel<true, true, false>;
-    ensure_max_smem_carveout<fn>();
-    fn<<<grid, block, 0, stream>>>(
-        x_i8, x_act.row_scales, rep.packed_w.data(), rep.mult_u8.data(),
-        rep.smax_f32.data(), bias, output, rows, in_features, out_features);
-  } else if (!has_bias && full_k256_n64) {
-    constexpr auto fn =
-        nvfp4_w4a8_repacked_gemm_kernel<false, true, false>;
-    ensure_max_smem_carveout<fn>();
-    fn<<<grid, block, 0, stream>>>(
-        x_i8, x_act.row_scales, rep.packed_w.data(), rep.mult_u8.data(),
-        rep.smax_f32.data(), nullptr, output, rows, in_features, out_features);
-  } else if (has_bias) {
-    constexpr auto fn =
-        nvfp4_w4a8_repacked_gemm_kernel<true, false, false>;
-    ensure_max_smem_carveout<fn>();
-    fn<<<grid, block, 0, stream>>>(
-        x_i8, x_act.row_scales, rep.packed_w.data(), rep.mult_u8.data(),
-        rep.smax_f32.data(), bias, output, rows, in_features, out_features);
-  } else {
-    constexpr auto fn =
-        nvfp4_w4a8_repacked_gemm_kernel<false, false, false>;
-    ensure_max_smem_carveout<fn>();
-    fn<<<grid, block, 0, stream>>>(
-        x_i8, x_act.row_scales, rep.packed_w.data(), rep.mult_u8.data(),
-        rep.smax_f32.data(), nullptr, output, rows, in_features, out_features);
-  }
-  check_cuda(cudaPeekAtLastError(),
-             "Launch nvfp4_w4a8_repacked_gemm_kernel");
-}
+    if (use_bk128) {
+      const int cg128 = static_cast<int>(
+          autotune_select_nvfp4_gemm(AutotuneOp::NVFP4_W4A8_BK128, rows,
+                                     out_features, in_features, 0U, stream)
+              .cta_group_m);
+      const dim3 grid(
+          static_cast<unsigned int>(tiles_m * (out_features / 128)));
+      const dim3 block(256);
+      const bool full_m = ((rows & 127) == 0) || x_act.row_padded_128;
+      dispatch_cta_group_m(cg128, [&]<int CG>() {
+        if (full_m) {
+          constexpr auto fn =
+              nvfp4_w4a8_bk128_kernel<false, true, true, CG, BK128_STAGES>;
+          configure_bk128_smem<fn, BK128_SMEM_BYTES>();
+          fn<<<grid, block, BK128_SMEM_BYTES, stream>>>(
+              x_i8, x_act.row_scales, rep.packed_w.data(), rep.mult_u8.data(),
+              rep.smax_f32.data(), nullptr, output, rows, in_features,
+              out_features);
+        } else {
+          constexpr auto fn =
+              nvfp4_w4a8_bk128_kernel<false, true, false, CG, BK128_STAGES>;
+          configure_bk128_smem<fn, BK128_SMEM_BYTES>();
+          fn<<<grid, block, BK128_SMEM_BYTES, stream>>>(
+              x_i8, x_act.row_scales, rep.packed_w.data(), rep.mult_u8.data(),
+              rep.smax_f32.data(), nullptr, output, rows, in_features,
+              out_features);
+        }
+      });
+      check_cuda(cudaPeekAtLastError(),
+                 "Launch nvfp4_w4a8_bk128_kernel (add)");
+      return;
+    }
 
-template <>
-void Nvfp4ArchOps<GpuArch::SM86>::linear_prequantized_add(
-    cudaStream_t stream, Nvfp4LinearMode mode, QuantizedActView x_act,
-    const Nvfp4PreparedWeight &weights, __nv_bfloat16 *output, int rows,
-    int in_features, int out_features) {
-  (void)act_format(mode);
-  const auto &rep = *static_cast<const Sm86RepackedW4A8 *>(weights.payload());
-  const auto *x_i8 = static_cast<const std::int8_t *>(x_act.data);
-  const int tiles_m = (rows + 127) / 128;
-  const bool use_bk128 = ((in_features % 128) == 0) &&
-                         ((out_features % 128) == 0) &&
-                         (tiles_m * (out_features / 128) >= 136);
+    const int tiles_n = (out_features + REP_BN - 1) / REP_BN;
+    const dim3 grid(static_cast<unsigned int>(tiles_m * tiles_n));
+    const dim3 block(REP_THREADS);
+    const bool full_k256_n64 =
+        ((in_features % 256) == 0) && ((out_features % REP_BN) == 0);
 
-  if (use_bk128) {
-    const dim3 grid(
-        static_cast<unsigned int>(tiles_m * (out_features / 128)));
-    const dim3 block(256);
-    const bool full_m = ((rows & 127) == 0) || x_act.row_padded_128;
-    if (full_m) {
-      constexpr auto fn = nvfp4_w4a8_bk128_kernel<false, true, true>;
+    if (full_k256_n64) {
+      constexpr auto fn = nvfp4_w4a8_repacked_gemm_kernel<false, true, true>;
       ensure_max_smem_carveout<fn>();
       fn<<<grid, block, 0, stream>>>(
           x_i8, x_act.row_scales, rep.packed_w.data(), rep.mult_u8.data(),
           rep.smax_f32.data(), nullptr, output, rows, in_features,
           out_features);
     } else {
-      constexpr auto fn = nvfp4_w4a8_bk128_kernel<false, true, false>;
+      constexpr auto fn = nvfp4_w4a8_repacked_gemm_kernel<false, false, true>;
       ensure_max_smem_carveout<fn>();
       fn<<<grid, block, 0, stream>>>(
           x_i8, x_act.row_scales, rep.packed_w.data(), rep.mult_u8.data(),
@@ -2083,127 +2309,183 @@ void Nvfp4ArchOps<GpuArch::SM86>::linear_prequantized_add(
           out_features);
     }
     check_cuda(cudaPeekAtLastError(),
-               "Launch nvfp4_w4a8_bk128_kernel (add)");
-    return;
+               "Launch nvfp4_w4a8_repacked_gemm_kernel (add)");
   }
 
-  const int tiles_n = (out_features + REP_BN - 1) / REP_BN;
-  const dim3 grid(static_cast<unsigned int>(tiles_m * tiles_n));
-  const dim3 block(REP_THREADS);
-  const bool full_k256_n64 =
-      ((in_features % 256) == 0) && ((out_features % REP_BN) == 0);
+  static void linear_prequantized_with_lora(
+      cudaStream_t stream, Nvfp4LinearMode mode, QuantizedActView x_act,
+      const Nvfp4PreparedWeight &weights, QuantizedActView h_act,
+      const Nvfp4PreparedWeight &lora_b, int lora_rank, __nv_bfloat16 *output,
+      int rows, int in_features, int out_features) {
+    (void)act_format(mode);
+    const auto &w = *static_cast<const Sm80RepackedW4A8 *>(weights.payload());
+    const auto &b = *static_cast<const Sm80RepackedW4A8 *>(lora_b.payload());
 
-  if (full_k256_n64) {
-    constexpr auto fn = nvfp4_w4a8_repacked_gemm_kernel<false, true, true>;
-    ensure_max_smem_carveout<fn>();
-    fn<<<grid, block, 0, stream>>>(
-        x_i8, x_act.row_scales, rep.packed_w.data(), rep.mult_u8.data(),
-        rep.smax_f32.data(), nullptr, output, rows, in_features, out_features);
-  } else {
-    constexpr auto fn =
-        nvfp4_w4a8_repacked_gemm_kernel<false, false, true>;
-    ensure_max_smem_carveout<fn>();
-    fn<<<grid, block, 0, stream>>>(
-        x_i8, x_act.row_scales, rep.packed_w.data(), rep.mult_u8.data(),
-        rep.smax_f32.data(), nullptr, output, rows, in_features, out_features);
-  }
-  check_cuda(cudaPeekAtLastError(),
-             "Launch nvfp4_w4a8_repacked_gemm_kernel (add)");
-}
-
-template <>
-void Nvfp4ArchOps<GpuArch::SM86>::linear_prequantized_with_lora(
-    cudaStream_t stream, Nvfp4LinearMode mode, QuantizedActView x_act,
-    const Nvfp4PreparedWeight &weights, QuantizedActView h_act,
-    const Nvfp4PreparedWeight &lora_b, int lora_rank, __nv_bfloat16 *output,
-    int rows, int in_features, int out_features) {
-  (void)act_format(mode);
-  const auto &w = *static_cast<const Sm86RepackedW4A8 *>(weights.payload());
-  const auto &b = *static_cast<const Sm86RepackedW4A8 *>(lora_b.payload());
-
-  if ((in_features % 128) != 0 || (lora_rank % 128) != 0 ||
-      (out_features % REP_BN) != 0) {
-    linear_prequantized(stream, mode, x_act, weights, nullptr, output, rows,
-                        in_features, out_features);
-    linear_prequantized_add(stream, mode, h_act, lora_b, output, rows,
-                            lora_rank, out_features);
-    return;
-  }
-
-  const int tiles_m = (rows + 127) / 128;
-  const bool use_bk128 = ((out_features % 128) == 0) &&
-                         (tiles_m * (out_features / 128) >= 136);
-  if (use_bk128) {
-    const dim3 grid(
-        static_cast<unsigned int>(tiles_m * (out_features / 128)));
-    const dim3 block(256);
-    const bool full_m =
-        ((rows & 127) == 0) || (x_act.row_padded_128 && h_act.row_padded_128);
-    if (full_m) {
-      constexpr auto fn = nvfp4_w4a8_bk128_lora_kernel<true>;
-      ensure_max_smem_carveout<fn>();
-      fn<<<grid, block, 0, stream>>>(
-          static_cast<const std::int8_t *>(x_act.data), x_act.row_scales,
-          w.packed_w.data(), w.mult_u8.data(), w.smax_f32.data(),
-          static_cast<const std::int8_t *>(h_act.data), h_act.row_scales,
-          b.packed_w.data(), b.mult_u8.data(), b.smax_f32.data(), output, rows,
-          in_features, lora_rank, out_features);
-    } else {
-      constexpr auto fn = nvfp4_w4a8_bk128_lora_kernel<false>;
-      ensure_max_smem_carveout<fn>();
-      fn<<<grid, block, 0, stream>>>(
-          static_cast<const std::int8_t *>(x_act.data), x_act.row_scales,
-          w.packed_w.data(), w.mult_u8.data(), w.smax_f32.data(),
-          static_cast<const std::int8_t *>(h_act.data), h_act.row_scales,
-          b.packed_w.data(), b.mult_u8.data(), b.smax_f32.data(), output, rows,
-          in_features, lora_rank, out_features);
+    if ((in_features % 128) != 0 || (lora_rank % 128) != 0 ||
+        (out_features % REP_BN) != 0) {
+      linear_prequantized(stream, mode, x_act, weights, nullptr, output, rows,
+                          in_features, out_features);
+      linear_prequantized_add(stream, mode, h_act, lora_b, output, rows,
+                              lora_rank, out_features);
+      return;
     }
-    check_cuda(cudaPeekAtLastError(),
-               "Launch nvfp4_w4a8_bk128_lora_kernel");
-    return;
+
+    const int tiles_m = (rows + 127) / 128;
+    const int sm_threshold = current_device_profile().sm_count * 2;
+    const bool use_bk128 = ((out_features % 128) == 0) &&
+                           (tiles_m * (out_features / 128) >= sm_threshold);
+    if (use_bk128) {
+      const int cg128 = static_cast<int>(
+          autotune_select_nvfp4_gemm(AutotuneOp::NVFP4_W4A8_BK128, rows,
+                                     out_features, in_features, 0U, stream)
+              .cta_group_m);
+      const dim3 grid(
+          static_cast<unsigned int>(tiles_m * (out_features / 128)));
+      const dim3 block(256);
+      const bool full_m = ((rows & 127) == 0) ||
+                          (x_act.row_padded_128 && h_act.row_padded_128);
+      dispatch_cta_group_m(cg128, [&]<int CG>() {
+        if (full_m) {
+          constexpr auto fn =
+              nvfp4_w4a8_bk128_lora_kernel<true, BK128_STAGES, CG>;
+          configure_bk128_smem<fn, BK128_SMEM_BYTES>();
+          fn<<<grid, block, BK128_SMEM_BYTES, stream>>>(
+              static_cast<const std::int8_t *>(x_act.data), x_act.row_scales,
+              w.packed_w.data(), w.mult_u8.data(), w.smax_f32.data(),
+              static_cast<const std::int8_t *>(h_act.data), h_act.row_scales,
+              b.packed_w.data(), b.mult_u8.data(), b.smax_f32.data(), output,
+              rows, in_features, lora_rank, out_features);
+        } else {
+          constexpr auto fn =
+              nvfp4_w4a8_bk128_lora_kernel<false, BK128_STAGES, CG>;
+          configure_bk128_smem<fn, BK128_SMEM_BYTES>();
+          fn<<<grid, block, BK128_SMEM_BYTES, stream>>>(
+              static_cast<const std::int8_t *>(x_act.data), x_act.row_scales,
+              w.packed_w.data(), w.mult_u8.data(), w.smax_f32.data(),
+              static_cast<const std::int8_t *>(h_act.data), h_act.row_scales,
+              b.packed_w.data(), b.mult_u8.data(), b.smax_f32.data(), output,
+              rows, in_features, lora_rank, out_features);
+        }
+      });
+      check_cuda(cudaPeekAtLastError(), "Launch nvfp4_w4a8_bk128_lora_kernel");
+      return;
+    }
+
+    const int tiles_n = out_features / REP_BN;
+    const dim3 grid(static_cast<unsigned int>(tiles_m * tiles_n));
+    const dim3 block(REP_THREADS);
+    ensure_max_smem_carveout<nvfp4_w4a8_repacked_lora_kernel>();
+    nvfp4_w4a8_repacked_lora_kernel<<<grid, block, 0, stream>>>(
+        static_cast<const std::int8_t *>(x_act.data), x_act.row_scales,
+        w.packed_w.data(), w.mult_u8.data(), w.smax_f32.data(),
+        static_cast<const std::int8_t *>(h_act.data), h_act.row_scales,
+        b.packed_w.data(), b.mult_u8.data(), b.smax_f32.data(), output, rows,
+        in_features, lora_rank, out_features);
+    check_cuda(cudaPeekAtLastError(), "Launch nvfp4_w4a8_repacked_lora_kernel");
   }
 
-  const int tiles_n = out_features / REP_BN;
-  const dim3 grid(static_cast<unsigned int>(tiles_m * tiles_n));
-  const dim3 block(REP_THREADS);
-  ensure_max_smem_carveout<nvfp4_w4a8_repacked_lora_kernel>();
-  nvfp4_w4a8_repacked_lora_kernel<<<grid, block, 0, stream>>>(
-      static_cast<const std::int8_t *>(x_act.data), x_act.row_scales,
-      w.packed_w.data(), w.mult_u8.data(), w.smax_f32.data(),
-      static_cast<const std::int8_t *>(h_act.data), h_act.row_scales,
-      b.packed_w.data(), b.mult_u8.data(), b.smax_f32.data(), output, rows,
-      in_features, lora_rank, out_features);
-  check_cuda(cudaPeekAtLastError(),
-             "Launch nvfp4_w4a8_repacked_lora_kernel");
-}
-
-template <>
-void Nvfp4ArchOps<GpuArch::SM86>::linear_fp8_w8a8(
-    cudaStream_t /*stream*/, const std::uint8_t * /*x_fp8*/,
-    const float * /*x_row_scales*/, const std::uint8_t * /*w_fp8*/,
-    float /*w_scale*/, __nv_bfloat16 * /*output*/, int /*rows*/,
-    int /*in_features*/, int /*out_features*/) {
-  throw std::invalid_argument(
-      "SM 86 (Ampere) has no FP8 Tensor Cores; use linear_fp8_w8a16.");
-}
-
-template <>
-void Nvfp4ArchOps<GpuArch::SM86>::linear_fp8_w8a16(
-    cudaStream_t stream, const __nv_bfloat16 *x_bf16,
-    const std::uint8_t *w_fp8, float w_scale, __nv_bfloat16 *output, int rows,
-    int in_features, int out_features) {
-  if ((in_features % W8A16_BK) != 0 || (out_features % 16) != 0) {
+  static void linear_fp8_w8a8(cudaStream_t /*stream*/,
+                              const std::uint8_t * /*x_fp8*/,
+                              const float * /*x_row_scales*/,
+                              const std::uint8_t * /*w_fp8*/, float /*w_scale*/,
+                              __nv_bfloat16 * /*output*/, int /*rows*/,
+                              int /*in_features*/, int /*out_features*/) {
     throw std::invalid_argument(
-        "SM 86 linear_fp8_w8a16 requires K % 64 == 0 and N % 16 == 0.");
+        "SM 80/86 (Ampere) has no FP8 Tensor Cores; use linear_fp8_w8a16.");
   }
-  const int tiles_m = (rows + W8A16_BM - 1) / W8A16_BM;
-  const int tiles_n = (out_features + W8A16_BN - 1) / W8A16_BN;
-  const dim3 grid(static_cast<unsigned int>(tiles_m * tiles_n));
-  const dim3 block(W8A16_THREADS);
-  ensure_max_smem_carveout<fp8_w8a16_kernel>();
-  fp8_w8a16_kernel<<<grid, block, 0, stream>>>(
-      x_bf16, w_fp8, w_scale * 256.0F, output, rows, in_features, out_features);
-  check_cuda(cudaPeekAtLastError(), "Launch fp8_w8a16_kernel");
-}
+
+  static void linear_fp8_w8a16(cudaStream_t stream, const __nv_bfloat16 *x_bf16,
+                               const std::uint8_t *w_fp8, float w_scale,
+                               __nv_bfloat16 *output, int rows, int in_features,
+                               int out_features) {
+    if ((in_features % W8A16_BK) != 0 || (out_features % 16) != 0) {
+      throw std::invalid_argument(
+          "SM 80/86 linear_fp8_w8a16 requires K % 64 == 0 and N % 16 == 0.");
+    }
+    const int tiles_m = (rows + W8A16_BM - 1) / W8A16_BM;
+    const int tiles_n = (out_features + W8A16_BN - 1) / W8A16_BN;
+    const dim3 grid(static_cast<unsigned int>(tiles_m * tiles_n));
+    const dim3 block(W8A16_THREADS);
+    constexpr auto fn = fp8_w8a16_kernel<W8A16_STAGES>;
+    ensure_max_smem_carveout<fn>();
+    fn<<<grid, block, 0, stream>>>(x_bf16, w_fp8, w_scale * 256.0F, output,
+                                   rows, in_features, out_features);
+    check_cuda(cudaPeekAtLastError(), "Launch fp8_w8a16_kernel");
+  }
+};
+
+} // namespace sm80
+
+using namespace sm80;
+
+#define MDIT_DEFINE_SM80_NVFP4_ARCH_OPS(ARCH_ENUM)                             \
+  template <>                                                                  \
+  ActFormat Nvfp4ArchOps<ARCH_ENUM>::act_format(Nvfp4LinearMode mode) {        \
+    return Sm80Nvfp4Impl<ARCH_ENUM>::act_format(mode);                         \
+  }                                                                            \
+  template <>                                                                  \
+  Nvfp4PreparedWeight Nvfp4ArchOps<ARCH_ENUM>::prepare_weight(                 \
+      DeviceId device, cudaStream_t stream, Nvfp4LinearMode mode,              \
+      DeviceBuffer<std::uint8_t> &packed,                                      \
+      DeviceBuffer<std::uint8_t> &scales_e4m3, float scale_2, int in_features, \
+      int out_features) {                                                      \
+    return Sm80Nvfp4Impl<ARCH_ENUM>::prepare_weight(                           \
+        device, stream, mode, packed, scales_e4m3, scale_2, in_features,       \
+        out_features);                                                         \
+  }                                                                            \
+  template <>                                                                  \
+  void Nvfp4ArchOps<ARCH_ENUM>::linear_prequantized(                           \
+      cudaStream_t stream, Nvfp4LinearMode mode, QuantizedActView x_act,       \
+      const Nvfp4PreparedWeight &weights, const __nv_bfloat16 *bias,           \
+      __nv_bfloat16 *output, int rows, int in_features, int out_features) {    \
+    Sm80Nvfp4Impl<ARCH_ENUM>::linear_prequantized(                             \
+        stream, mode, x_act, weights, bias, output, rows, in_features,         \
+        out_features);                                                         \
+  }                                                                            \
+  template <>                                                                  \
+  void Nvfp4ArchOps<ARCH_ENUM>::linear_prequantized_add(                       \
+      cudaStream_t stream, Nvfp4LinearMode mode, QuantizedActView x_act,       \
+      const Nvfp4PreparedWeight &weights, __nv_bfloat16 *output, int rows,     \
+      int in_features, int out_features) {                                     \
+    Sm80Nvfp4Impl<ARCH_ENUM>::linear_prequantized_add(                         \
+        stream, mode, x_act, weights, output, rows, in_features,               \
+        out_features);                                                         \
+  }                                                                            \
+  template <>                                                                  \
+  void Nvfp4ArchOps<ARCH_ENUM>::linear_prequantized_with_lora(                 \
+      cudaStream_t stream, Nvfp4LinearMode mode, QuantizedActView x_act,       \
+      const Nvfp4PreparedWeight &weights, QuantizedActView h_act,              \
+      const Nvfp4PreparedWeight &lora_b, int lora_rank, __nv_bfloat16 *output, \
+      int rows, int in_features, int out_features) {                           \
+    Sm80Nvfp4Impl<ARCH_ENUM>::linear_prequantized_with_lora(                   \
+        stream, mode, x_act, weights, h_act, lora_b, lora_rank, output, rows,  \
+        in_features, out_features);                                            \
+  }                                                                            \
+  template <>                                                                  \
+  void Nvfp4ArchOps<ARCH_ENUM>::linear_fp8_w8a8(                               \
+      cudaStream_t stream, const std::uint8_t *x_fp8,                          \
+      const float *x_row_scales, const std::uint8_t *w_fp8, float w_scale,     \
+      __nv_bfloat16 *output, int rows, int in_features, int out_features) {    \
+    Sm80Nvfp4Impl<ARCH_ENUM>::linear_fp8_w8a8(stream, x_fp8, x_row_scales,     \
+                                              w_fp8, w_scale, output, rows,    \
+                                              in_features, out_features);      \
+  }                                                                            \
+  template <>                                                                  \
+  void Nvfp4ArchOps<ARCH_ENUM>::linear_fp8_w8a16(                              \
+      cudaStream_t stream, const __nv_bfloat16 *x_bf16,                        \
+      const std::uint8_t *w_fp8, float w_scale, __nv_bfloat16 *output,         \
+      int rows, int in_features, int out_features) {                           \
+    Sm80Nvfp4Impl<ARCH_ENUM>::linear_fp8_w8a16(                                \
+        stream, x_bf16, w_fp8, w_scale, output, rows, in_features,             \
+        out_features);                                                         \
+  }
+
+#if defined(MDIT_HAS_SM80) && MDIT_HAS_SM80
+MDIT_DEFINE_SM80_NVFP4_ARCH_OPS(GpuArch::SM80)
+#endif
+#if defined(MDIT_HAS_SM86) && MDIT_HAS_SM86
+MDIT_DEFINE_SM80_NVFP4_ARCH_OPS(GpuArch::SM86)
+#endif
+#undef MDIT_DEFINE_SM80_NVFP4_ARCH_OPS
 
 } // namespace mdit::gpu

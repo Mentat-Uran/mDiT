@@ -1,13 +1,16 @@
 #include "cuda/vae_ops.hpp"
-#include "cuda/mma_sm80.cuh"
+#include "cuda/arch/sm80/mma.cuh"
+#include "cuda/autotune.hpp"
 #include "cuda/runtime.hpp"
 
 #include <cub/block/block_reduce.cuh>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <vector>
 
 namespace mdit::gpu {
 namespace {
@@ -50,6 +53,49 @@ template <auto KernelFn> void ensure_vae_max_smem_carveout() {
                  cudaSharedmemCarveoutMaxShared),
              "Configure VAE max shared memory carveout");
   configured_mask.fetch_or(bit, std::memory_order_relaxed);
+}
+
+template <auto KernelFn, int SMEM_BYTES> void ensure_vae_dynamic_smem() {
+  static std::atomic<int> configured_mask{0};
+  int device = 0;
+  check_cuda(cudaGetDevice(&device), "Query CUDA device for VAE dynamic SMEM");
+  const int bit = 1 << device;
+  if ((configured_mask.load(std::memory_order_relaxed) & bit) != 0) {
+    return;
+  }
+  check_cuda(cudaFuncSetAttribute(
+                 KernelFn, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                 SMEM_BYTES),
+             "Configure VAE max dynamic shared memory size");
+  check_cuda(cudaFuncSetAttribute(
+                 KernelFn, cudaFuncAttributePreferredSharedMemoryCarveout,
+                 cudaSharedmemCarveoutMaxShared),
+             "Configure VAE max shared memory carveout");
+  configured_mask.fetch_or(bit, std::memory_order_relaxed);
+}
+
+template <typename Fn>
+inline void dispatch_vae_swizzle(int sw, Fn &&fn) {
+  if (sw <= 1) {
+    fn.template operator()<1>();
+  } else if (sw <= 4) {
+    fn.template operator()<4>();
+  } else if (sw <= 8) {
+    fn.template operator()<8>();
+  } else {
+    fn.template operator()<16>();
+  }
+}
+
+template <typename Fn>
+inline void dispatch_vae_stages(Fn &&fn) {
+#if defined(MDIT_HAS_SM80) && MDIT_HAS_SM80
+  if (current_device_profile().max_smem_per_mp >= 160 * 1024) {
+    fn.template operator()<4>();
+    return;
+  }
+#endif
+  fn.template operator()<3>();
 }
 
 template <typename HalfT>
@@ -458,37 +504,46 @@ __global__ void residual_add_half_kernel(HalfT *__restrict__ x,
 }
 
 // Tensor Core 2D 3x3 Implicit-GEMM Conv on NHWC HalfT (BF16 or FP16, FP32 acc).
-// Tile: BM=128 pixels, BN in {96, 128} channels, BK=32, STAGES=3 (42/48 KiB
-// SMEM/CTA -> 2 CTAs/SM with MaxShared carveout, 0 spills).
-// Uses c_blk-inner / tap-outer iteration with precomputed 9-bit spatial valid
-// masks, cp.async.ca (input) + cp.async.cg (weights), mid-step async prefetch,
-// and 1D M-grouped L2 CTA swizzling.
+// Tile: BM=128 pixels, BN in {96, 128} channels, BK=32:
+// - SM86/89/120 (100 KiB/SM): STAGES=3 (42/48 KiB -> 2 CTAs/SM <= 100 KiB)
+// - SM80        (164 KiB/SM): STAGES=4 (56/64 KiB -> 2 CTAs/SM <= 164 KiB)
 // STRIDE == 1: symmetric pad=1 (out_h = in_h, out_w = in_w).
 // STRIDE == 2: asymmetric pad=(0, 1, 0, 1) (out_h = in_h/2, out_w = in_w/2).
 // Requires in_channels % 32 == 0 and out_channels % 16 == 0.
-template <typename HalfT, bool HAS_RESIDUAL, int STRIDE, int BN>
+template <typename HalfT, bool HAS_RESIDUAL, int STRIDE, int BN,
+          int SWIZZLE_GROUP_M = 8, int STAGES = 3>
 __global__ void __launch_bounds__(256, 2) conv2d_3x3_implicit_gemm_kernel(
     const HalfT *__restrict__ input, const HalfT *__restrict__ weight_ohwi,
     const HalfT *__restrict__ bias, const HalfT *__restrict__ residual,
     HalfT *__restrict__ output, int in_height, int in_width, int in_channels,
     int out_channels) {
+  static_assert(STAGES == 3 || STAGES == 4, "STAGES must be 3 or 4");
+#if defined(__CUDA_ARCH__)
+  constexpr bool kEnableStage =
+      (STAGES == 4) ? (__CUDA_ARCH__ == 800) : (__CUDA_ARCH__ != 800);
+#else
+  constexpr bool kEnableStage = true;
+#endif
+  if constexpr (!kEnableStage) {
+    return;
+  } else {
   using HT = HalfTraits<HalfT>;
   using Vec2 = typename HT::Vec2;
 
   constexpr int BM = 128;
   constexpr int BK = 32;
-  constexpr int STAGES = 3;
   constexpr int WM_TILES = 2;
   constexpr int WN_TILES = (BN / 2) / 8; // 8 for BN=128, 6 for BN=96
   constexpr int LD_ROWS_PER_PASS = 64;
-  constexpr int SWIZZLE_GROUP_M = 8;
   constexpr std::uint32_t STAGE_A_BYTES = BM * BK * sizeof(HalfT);
   constexpr std::uint32_t STAGE_B_BYTES = BN * BK * sizeof(HalfT);
   constexpr std::uint32_t HALF_STAGE_BYTES =
       LD_ROWS_PER_PASS * BK * sizeof(HalfT);
 
-  alignas(16) __shared__ HalfT sA[STAGES][BM][BK];
-  alignas(16) __shared__ HalfT sB[STAGES][BN][BK];
+  extern __shared__ char smem_raw[];
+  auto sA = reinterpret_cast<HalfT(*)[BM][BK]>(smem_raw);
+  auto sB = reinterpret_cast<HalfT(*)[BN][BK]>(
+      smem_raw + static_cast<std::size_t>(STAGES) * STAGE_A_BYTES);
 
   const int out_height = (STRIDE == 2) ? (in_height >> 1) : in_height;
   const int out_width = (STRIDE == 2) ? (in_width >> 1) : in_width;
@@ -500,13 +555,21 @@ __global__ void __launch_bounds__(256, 2) conv2d_3x3_implicit_gemm_kernel(
   const int tiles_m = (m_total + BM - 1) >> 7;
   const int tiles_n = (out_channels + BN - 1) / BN;
   const int linear = static_cast<int>(blockIdx.x);
-  const int group_size = SWIZZLE_GROUP_M * tiles_n;
-  const int group_id = linear / group_size;
-  const int first_m = group_id * SWIZZLE_GROUP_M;
-  const int group_m = min(tiles_m - first_m, SWIZZLE_GROUP_M);
-  const int in_group = linear - group_id * group_size;
-  const int m_block = (first_m + (in_group % group_m)) << 7;
-  const int n_block = (in_group / group_m) * BN;
+  int m_block = 0;
+  int n_block = 0;
+  if constexpr (SWIZZLE_GROUP_M <= 1) {
+    const int tm = linear / tiles_n;
+    m_block = tm << 7;
+    n_block = (linear - tm * tiles_n) * BN;
+  } else {
+    const int group_size = SWIZZLE_GROUP_M * tiles_n;
+    const int group_id = linear / group_size;
+    const int first_m = group_id * SWIZZLE_GROUP_M;
+    const int group_m = min(tiles_m - first_m, SWIZZLE_GROUP_M);
+    const int in_group = linear - group_id * group_size;
+    m_block = (first_m + (in_group % group_m)) << 7;
+    n_block = (in_group / group_m) * BN;
+  }
 
   const int tid = static_cast<int>(threadIdx.x);
   const int ld_r0 = tid >> 2;
@@ -620,9 +683,12 @@ __global__ void __launch_bounds__(256, 2) conv2d_3x3_implicit_gemm_kernel(
     }
   };
 
-  // Preload stages 0 and 1 (total_k_steps = 9 * c_blocks >= 9 >= 2).
+  // Preload initial pipeline stages (total_k_steps = 9 * c_blocks >= 9).
   issue_and_advance(0U, 0U);
   issue_and_advance(STAGE_A_BYTES, STAGE_B_BYTES);
+  if constexpr (STAGES == 4) {
+    issue_and_advance(2U * STAGE_A_BYTES, 2U * STAGE_B_BYTES);
+  }
 
   float acc[WM_TILES][WN_TILES][4];
 #pragma unroll
@@ -656,13 +722,17 @@ __global__ void __launch_bounds__(256, 2) conv2d_3x3_implicit_gemm_kernel(
   const std::uint32_t sB_ldm1 =
       smem_addr_u32(&sB[0][b_row_base][(b_swiz_base ^ 2) * 8]);
 
-  cp_async_wait<1>();
+  if constexpr (STAGES == 4) {
+    cp_async_wait<2>();
+  } else {
+    cp_async_wait<1>();
+  }
   __syncthreads();
 
   std::uint32_t st_cur_a = 0U;
-  std::uint32_t st_wr_a = 2U * STAGE_A_BYTES;
+  std::uint32_t st_wr_a = static_cast<std::uint32_t>(STAGES - 1) * STAGE_A_BYTES;
   std::uint32_t st_cur_b = 0U;
-  std::uint32_t st_wr_b = 2U * STAGE_B_BYTES;
+  std::uint32_t st_wr_b = static_cast<std::uint32_t>(STAGES - 1) * STAGE_B_BYTES;
 
 #pragma unroll 1
   for (int k_step = 0; k_step < total_k_steps; ++k_step) {
@@ -700,24 +770,36 @@ __global__ void __launch_bounds__(256, 2) conv2d_3x3_implicit_gemm_kernel(
     };
 
     run_kk(sA_ldm0 + st_cur_a, sB_ldm0 + st_cur_b);
-    if (k_step + 2 < total_k_steps) {
+    if (k_step + (STAGES - 1) < total_k_steps) {
       issue_and_advance(st_wr_a, st_wr_b);
     }
     run_kk(sA_ldm1 + st_cur_a, sB_ldm1 + st_cur_b);
 
     if (k_step + 1 < total_k_steps) {
-      if (k_step + 2 < total_k_steps) {
-        cp_async_wait<1>();
+      if constexpr (STAGES == 4) {
+        if (k_step + 3 < total_k_steps) {
+          cp_async_wait<2>();
+        } else if (k_step + 2 < total_k_steps) {
+          cp_async_wait<1>();
+        } else {
+          cp_async_wait<0>();
+        }
       } else {
-        cp_async_wait<0>();
+        if (k_step + 2 < total_k_steps) {
+          cp_async_wait<1>();
+        } else {
+          cp_async_wait<0>();
+        }
       }
       __syncthreads();
       const std::uint32_t nxt_wr_a = st_cur_a;
       const std::uint32_t nxt_wr_b = st_cur_b;
-      st_cur_a =
-          (st_cur_a == 2U * STAGE_A_BYTES) ? 0U : (st_cur_a + STAGE_A_BYTES);
-      st_cur_b =
-          (st_cur_b == 2U * STAGE_B_BYTES) ? 0U : (st_cur_b + STAGE_B_BYTES);
+      constexpr std::uint32_t LAST_A =
+          static_cast<std::uint32_t>(STAGES - 1) * STAGE_A_BYTES;
+      constexpr std::uint32_t LAST_B =
+          static_cast<std::uint32_t>(STAGES - 1) * STAGE_B_BYTES;
+      st_cur_a = (st_cur_a == LAST_A) ? 0U : (st_cur_a + STAGE_A_BYTES);
+      st_cur_b = (st_cur_b == LAST_B) ? 0U : (st_cur_b + STAGE_B_BYTES);
       st_wr_a = nxt_wr_a;
       st_wr_b = nxt_wr_b;
     }
@@ -767,6 +849,7 @@ __global__ void __launch_bounds__(256, 2) conv2d_3x3_implicit_gemm_kernel(
         *reinterpret_cast<Vec2 *>(output + off1) = HT::from_float2(v2, v3);
       }
     }
+  }
   }
 }
 
@@ -1427,39 +1510,40 @@ void conv2d_3x3_nhwc(cudaStream_t stream, const HalfT *input,
     const int tiles_m = (m_total + 127) / 128;
     const bool use_bn96 = ((out_channels % 128) != 0) &&
                           (((out_channels % 96) == 0) || (out_channels <= 96));
+    const int sw = static_cast<int>(
+        autotune_select_vae_conv2d(m_total, in_channels, out_channels, 0U,
+                                   stream)
+            .swizzle_m);
+    auto launch = [&]<bool HAS_RES, int BN>(int grid) {
+      dispatch_vae_stages([&]<int ST>() {
+        constexpr int SMEM_BYTES = ST * (128 + BN) * 32 * static_cast<int>(sizeof(HalfT));
+        dispatch_vae_swizzle(sw, [&]<int SW>() {
+          constexpr auto fn =
+              conv2d_3x3_implicit_gemm_kernel<HalfT, HAS_RES, 1, BN, SW, ST>;
+          if constexpr (SMEM_BYTES > 48 * 1024) {
+            ensure_vae_dynamic_smem<fn, SMEM_BYTES>();
+          } else {
+            ensure_vae_max_smem_carveout<fn>();
+          }
+          fn<<<grid, 256, SMEM_BYTES, stream>>>(
+              input, weight_ohwi, bias, HAS_RES ? residual : nullptr, output,
+              height, width, in_channels, out_channels);
+        });
+      });
+    };
     if (use_bn96) {
       const int grid = tiles_m * ((out_channels + 95) / 96);
       if (residual != nullptr) {
-        ensure_vae_max_smem_carveout<
-            conv2d_3x3_implicit_gemm_kernel<HalfT, true, 1, 96>>();
-        conv2d_3x3_implicit_gemm_kernel<HalfT, true, 1, 96>
-            <<<grid, 256, 0, stream>>>(input, weight_ohwi, bias, residual,
-                                       output, height, width, in_channels,
-                                       out_channels);
+        launch.template operator()<true, 96>(grid);
       } else {
-        ensure_vae_max_smem_carveout<
-            conv2d_3x3_implicit_gemm_kernel<HalfT, false, 1, 96>>();
-        conv2d_3x3_implicit_gemm_kernel<HalfT, false, 1, 96>
-            <<<grid, 256, 0, stream>>>(input, weight_ohwi, bias, nullptr,
-                                       output, height, width, in_channels,
-                                       out_channels);
+        launch.template operator()<false, 96>(grid);
       }
     } else {
       const int grid = tiles_m * ((out_channels + 127) / 128);
       if (residual != nullptr) {
-        ensure_vae_max_smem_carveout<
-            conv2d_3x3_implicit_gemm_kernel<HalfT, true, 1, 128>>();
-        conv2d_3x3_implicit_gemm_kernel<HalfT, true, 1, 128>
-            <<<grid, 256, 0, stream>>>(input, weight_ohwi, bias, residual,
-                                       output, height, width, in_channels,
-                                       out_channels);
+        launch.template operator()<true, 128>(grid);
       } else {
-        ensure_vae_max_smem_carveout<
-            conv2d_3x3_implicit_gemm_kernel<HalfT, false, 1, 128>>();
-        conv2d_3x3_implicit_gemm_kernel<HalfT, false, 1, 128>
-            <<<grid, 256, 0, stream>>>(input, weight_ohwi, bias, nullptr,
-                                       output, height, width, in_channels,
-                                       out_channels);
+        launch.template operator()<false, 128>(grid);
       }
     }
     check_cuda(cudaPeekAtLastError(),
@@ -1499,22 +1583,33 @@ void conv2d_3x3_stride2_asym_nhwc(cudaStream_t stream, const HalfT *input,
     const int tiles_m = (m_total + 127) / 128;
     const bool use_bn96 = ((out_channels % 128) != 0) &&
                           (((out_channels % 96) == 0) || (out_channels <= 96));
+    const int sw = static_cast<int>(
+        autotune_select_vae_conv2d(m_total, in_channels, out_channels, 0U,
+                                   stream)
+            .swizzle_m);
+    auto launch = [&]<int BN>(int grid) {
+      dispatch_vae_stages([&]<int ST>() {
+        constexpr int SMEM_BYTES = ST * (128 + BN) * 32 * static_cast<int>(sizeof(HalfT));
+        dispatch_vae_swizzle(sw, [&]<int SW>() {
+          constexpr auto fn =
+              conv2d_3x3_implicit_gemm_kernel<HalfT, false, 2, BN, SW, ST>;
+          if constexpr (SMEM_BYTES > 48 * 1024) {
+            ensure_vae_dynamic_smem<fn, SMEM_BYTES>();
+          } else {
+            ensure_vae_max_smem_carveout<fn>();
+          }
+          fn<<<grid, 256, SMEM_BYTES, stream>>>(
+              input, weight_ohwi, bias, nullptr, output, in_height, in_width,
+              in_channels, out_channels);
+        });
+      });
+    };
     if (use_bn96) {
       const int grid = tiles_m * ((out_channels + 95) / 96);
-      ensure_vae_max_smem_carveout<
-          conv2d_3x3_implicit_gemm_kernel<HalfT, false, 2, 96>>();
-      conv2d_3x3_implicit_gemm_kernel<HalfT, false, 2, 96>
-          <<<grid, 256, 0, stream>>>(input, weight_ohwi, bias, nullptr, output,
-                                     in_height, in_width, in_channels,
-                                     out_channels);
+      launch.template operator()<96>(grid);
     } else {
       const int grid = tiles_m * ((out_channels + 127) / 128);
-      ensure_vae_max_smem_carveout<
-          conv2d_3x3_implicit_gemm_kernel<HalfT, false, 2, 128>>();
-      conv2d_3x3_implicit_gemm_kernel<HalfT, false, 2, 128>
-          <<<grid, 256, 0, stream>>>(input, weight_ohwi, bias, nullptr, output,
-                                     in_height, in_width, in_channels,
-                                     out_channels);
+      launch.template operator()<128>(grid);
     }
     check_cuda(cudaPeekAtLastError(),
                "Launch conv2d_3x3_implicit_gemm_kernel(stride2)");
@@ -1644,6 +1739,100 @@ void finalize_rgb_to_u8(cudaStream_t stream, const float *rgb_accum,
   template void accumulate_rgb_tile<T>(                                    \
       cudaStream_t, const T *, float *, float *, int, int, int, int, int, int, \
       int, int, int, int);
+
+void benchmark_vae_conv2d_candidates(DeviceId device, int pixels,
+                                     int in_channels, int out_channels,
+                                     std::uint32_t /*flags*/, int warmup,
+                                     int iters, VaeConv2dConfig &out_best,
+                                     float &out_best_ms,
+                                     float &out_baseline_ms) {
+  DeviceGuard guard(device);
+  const DeviceProfile &prof = query_device_profile(device);
+  Stream stream(device);
+
+  int h = static_cast<int>(std::sqrt(static_cast<double>(pixels)));
+  h = std::max(16, (h + 15) & ~15);
+  int w = std::max(16, ((pixels + h - 1) / h + 15) & ~15);
+
+  DeviceBuffer<__nv_bfloat16> d_in(
+      device, static_cast<std::size_t>(h) * w * in_channels);
+  DeviceBuffer<__nv_bfloat16> d_wt(
+      device, static_cast<std::size_t>(out_channels) * 9U * in_channels);
+  DeviceBuffer<__nv_bfloat16> d_bias(device,
+                                     static_cast<std::size_t>(out_channels));
+  DeviceBuffer<__nv_bfloat16> d_out(
+      device, static_cast<std::size_t>(h) * w * out_channels);
+  check_cuda(cudaMemsetAsync(d_in.data(), 0x3F, d_in.bytes(), stream.get()),
+             "Init bench VAE conv in");
+  check_cuda(cudaMemsetAsync(d_wt.data(), 0x3E, d_wt.bytes(), stream.get()),
+             "Init bench VAE conv wt");
+  check_cuda(cudaMemsetAsync(d_bias.data(), 0, d_bias.bytes(), stream.get()),
+             "Init bench VAE conv bias");
+  check_cuda(cudaMemsetAsync(d_out.data(), 0, d_out.bytes(), stream.get()),
+             "Init bench VAE conv out");
+
+  const std::array<std::uint8_t, 4> cands = {1U, 4U, 8U, 16U};
+  const VaeConv2dConfig base_cfg =
+      heuristic_vae_conv2d(prof, h * w, in_channels, out_channels);
+
+  cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+  check_cuda(cudaEventCreate(&ev0), "Create VAE tune ev0");
+  check_cuda(cudaEventCreate(&ev1), "Create VAE tune ev1");
+
+  auto measure = [&](VaeConv2dConfig cfg) -> float {
+    ScopedVaeConv2dOverride ov(cfg);
+    for (int it = 0; it < warmup; ++it) {
+      conv2d_3x3_nhwc<__nv_bfloat16>(stream.get(), d_in.data(), d_wt.data(),
+                                     d_bias.data(), nullptr, d_out.data(), h, w,
+                                     in_channels, out_channels);
+    }
+    stream.synchronize();
+    std::vector<float> samples;
+    samples.reserve(static_cast<std::size_t>(iters));
+    for (int it = 0; it < iters; ++it) {
+      check_cuda(cudaEventRecord(ev0, stream.get()), "Record VAE tune ev0");
+      conv2d_3x3_nhwc<__nv_bfloat16>(stream.get(), d_in.data(), d_wt.data(),
+                                     d_bias.data(), nullptr, d_out.data(), h, w,
+                                     in_channels, out_channels);
+      check_cuda(cudaEventRecord(ev1, stream.get()), "Record VAE tune ev1");
+      check_cuda(cudaEventSynchronize(ev1), "Sync VAE tune ev1");
+      float ms = 0.0F;
+      check_cuda(cudaEventElapsedTime(&ms, ev0, ev1), "Elapsed VAE tune time");
+      samples.push_back(ms);
+    }
+    std::sort(samples.begin(), samples.end());
+    return samples[samples.size() / 2];
+  };
+
+  float best_ms = 1.0e30F;
+  float base_ms = -1.0F;
+  VaeConv2dConfig best_cfg = base_cfg;
+  for (std::uint8_t sw : cands) {
+    const VaeConv2dConfig cfg{sw};
+    const float ms = measure(cfg);
+    if (cfg.swizzle_m == base_cfg.swizzle_m) {
+      base_ms = ms;
+    }
+    if (ms < best_ms) {
+      best_ms = ms;
+      best_cfg = cfg;
+    }
+  }
+  if (base_ms < 0.0F) {
+    base_ms = measure(base_cfg);
+    if (base_ms < best_ms) {
+      best_ms = base_ms;
+      best_cfg = base_cfg;
+    }
+  }
+
+  (void)cudaEventDestroy(ev0);
+  (void)cudaEventDestroy(ev1);
+
+  out_best = best_cfg;
+  out_best_ms = best_ms;
+  out_baseline_ms = base_ms;
+}
 
 MDIT_INSTANTIATE_VAE_OPS(__nv_bfloat16)
 MDIT_INSTANTIATE_VAE_OPS(__half)

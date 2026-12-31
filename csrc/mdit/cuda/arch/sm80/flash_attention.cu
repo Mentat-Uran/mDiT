@@ -1,5 +1,6 @@
-#include "cuda/arch/sm86/mma.cuh"
+#include "cuda/arch/sm80/mma.cuh"
 #include "cuda/attention.hpp"
+#include "cuda/autotune.hpp"
 #include "cuda/runtime.hpp"
 
 #include <atomic>
@@ -8,7 +9,7 @@
 #include <stdexcept>
 
 namespace mdit::gpu {
-namespace sm86 {
+namespace sm80 {
 
 constexpr float LOG2_E = 1.4426950408889634F;
 constexpr float LOG2_255 = 7.994353436858858F;
@@ -93,13 +94,24 @@ template <auto KernelFn> void ensure_max_shared_carveout() {
 // ============================================================================
 
 // Split-T deterministic KV stats (+ optional fused K RMSNorm + interleaved RoPE).
-// Splits kv_tokens across SPLIT_T=8 CTAs per (head, K/V) -> 16*num_kv_heads CTAs
-// (384 CTAs for Flux3, 192 CTAs for Krea2) for full SM saturation.
+// Splits kv_tokens across SPLIT_T in {4, 8, 16} CTAs per (head, K/V).
 // Writes partial sums/mins/maxes into dead `partial_buf` (aliased to ws.k_fp8:
-// needs bh * SPLIT_T * 4 * 128 * 4B = bh * 16 KiB <= bh * 32 KiB for kv >= 256).
-constexpr int KV_STATS_SPLIT_T = 8;
+// needs bh * SPLIT_T * 2048 B <= bh * padded_kv * 128 B, valid whenever
+// SPLIT_T <= padded_kv / 16, i.e. up to SPLIT_T=16 for all kv >= 256).
+template <typename Fn>
+inline void dispatch_kv_stats_split(int split_t, int kv_tokens, Fn &&fn) {
+  const int padded_kv = ((kv_tokens + 63) / 64) * 64;
+  const int max_split = padded_kv / 16;
+  if (split_t >= 16 && max_split >= 16) {
+    fn.template operator()<16>();
+  } else if (split_t >= 8 && max_split >= 8) {
+    fn.template operator()<8>();
+  } else {
+    fn.template operator()<4>();
+  }
+}
 
-template <bool FUSE_K_ROPE>
+template <bool FUSE_K_ROPE, int SPLIT_T>
 __global__ void compute_kv_stats_split_kernel(
     __nv_bfloat16 *__restrict__ K, const __nv_bfloat16 *__restrict__ V,
     const __nv_bfloat16 *__restrict__ k_norm,
@@ -114,8 +126,8 @@ __global__ void compute_kv_stats_split_kernel(
 
   const int head = static_cast<int>(blockIdx.x);
   const int part_and_kv = static_cast<int>(blockIdx.y);
-  const bool is_v = (part_and_kv >= KV_STATS_SPLIT_T);
-  const int part = is_v ? (part_and_kv - KV_STATS_SPLIT_T) : part_and_kv;
+  const bool is_v = (part_and_kv >= SPLIT_T);
+  const int part = is_v ? (part_and_kv - SPLIT_T) : part_and_kv;
   const int batch_idx = static_cast<int>(blockIdx.z);
 
   const int tid = static_cast<int>(threadIdx.x);
@@ -123,7 +135,7 @@ __global__ void compute_kv_stats_split_kernel(
   const int lane = tid & 31;
   const int d_base = lane * 4;
 
-  const int chunk = (kv_tokens + KV_STATS_SPLIT_T - 1) / KV_STATS_SPLIT_T;
+  const int chunk = (kv_tokens + SPLIT_T - 1) / SPLIT_T;
   const int t_begin = part * chunk;
   const int t_end = min(kv_tokens, t_begin + chunk);
 
@@ -243,21 +255,22 @@ __global__ void compute_kv_stats_split_kernel(
       }
     }
     const std::size_t bh_base =
-        batch_head * static_cast<std::size_t>(4 * KV_STATS_SPLIT_T * D);
+        batch_head * static_cast<std::size_t>(4 * SPLIT_T * D);
     const std::size_t p_off = static_cast<std::size_t>(part) * D + tid;
     if (!is_v) {
       partial_buf[bh_base + p_off] = total;
     } else {
-      partial_buf[bh_base + static_cast<std::size_t>(1 * KV_STATS_SPLIT_T * D) +
-                  p_off] = total;
-      partial_buf[bh_base + static_cast<std::size_t>(2 * KV_STATS_SPLIT_T * D) +
-                  p_off] = g_min;
-      partial_buf[bh_base + static_cast<std::size_t>(3 * KV_STATS_SPLIT_T * D) +
-                  p_off] = g_max;
+      partial_buf[bh_base + static_cast<std::size_t>(1 * SPLIT_T * D) + p_off] =
+          total;
+      partial_buf[bh_base + static_cast<std::size_t>(2 * SPLIT_T * D) + p_off] =
+          g_min;
+      partial_buf[bh_base + static_cast<std::size_t>(3 * SPLIT_T * D) + p_off] =
+          g_max;
     }
   }
 }
 
+template <int SPLIT_T>
 __global__ void reduce_kv_stats_kernel(
     const float *__restrict__ partial_buf, float *__restrict__ V_sc,
     float *__restrict__ K_mean, float *__restrict__ V_mean, int kv_tokens,
@@ -269,7 +282,7 @@ __global__ void reduce_kv_stats_kernel(
   const std::size_t batch_head =
       static_cast<std::size_t>(batch_idx) * num_kv_heads + head;
   const std::size_t bh_base =
-      batch_head * static_cast<std::size_t>(4 * KV_STATS_SPLIT_T * D);
+      batch_head * static_cast<std::size_t>(4 * SPLIT_T * D);
   const float inv_t = 1.0F / static_cast<float>(kv_tokens);
 
   float k_sum = 0.0F;
@@ -277,20 +290,17 @@ __global__ void reduce_kv_stats_kernel(
   float v_min = 1.0e30F;
   float v_max = -1.0e30F;
 #pragma unroll
-  for (int p = 0; p < KV_STATS_SPLIT_T; ++p) {
+  for (int p = 0; p < SPLIT_T; ++p) {
     const std::size_t off = static_cast<std::size_t>(p) * D + d;
     k_sum += partial_buf[bh_base + off];
-    v_sum += partial_buf[bh_base +
-                         static_cast<std::size_t>(1 * KV_STATS_SPLIT_T * D) +
-                         off];
+    v_sum +=
+        partial_buf[bh_base + static_cast<std::size_t>(1 * SPLIT_T * D) + off];
     v_min = fminf(
         v_min,
-        partial_buf[bh_base +
-                    static_cast<std::size_t>(2 * KV_STATS_SPLIT_T * D) + off]);
+        partial_buf[bh_base + static_cast<std::size_t>(2 * SPLIT_T * D) + off]);
     v_max = fmaxf(
         v_max,
-        partial_buf[bh_base +
-                    static_cast<std::size_t>(3 * KV_STATS_SPLIT_T * D) + off]);
+        partial_buf[bh_base + static_cast<std::size_t>(3 * SPLIT_T * D) + off]);
   }
   const std::size_t out_off = batch_head * D + d;
   K_mean[out_off] = k_sum * inv_t;
@@ -1953,8 +1963,10 @@ void launch_sage(const __nv_bfloat16 *q_bf16,
   const auto *v_i8_t = reinterpret_cast<const std::int8_t *>(ws.v_fp8_t);
 
   if constexpr (!CAUSAL) {
+    const AttentionConfig attn_cfg = autotune_select_attention(
+        q_tokens, kv_tokens, num_heads, 0U, stream);
     const int q_tiles_128 = (q_tokens + 127) / 128;
-    if (kv_tokens <= 65536 && q_tiles_128 * num_heads * batch >= 96) {
+    if (kv_tokens <= 65536 && attn_cfg.variant != 0U) {
       const dim3 grid(static_cast<unsigned>(q_tiles_128),
                       static_cast<unsigned>(num_heads),
                       static_cast<unsigned>(batch));
@@ -2024,15 +2036,11 @@ void launch_bf16_fa2(const __nv_bfloat16 *q_bf16,
   check_cuda(cudaPeekAtLastError(), "Launch SM86 BF16 FlashAttention-2");
 }
 
-} // namespace sm86
-
-using namespace sm86;
-
-template <>
-void prequant_kv_fp8_arch<GpuArch::SM86>(
-    const __nv_bfloat16 *k_bf16, const __nv_bfloat16 *v_bf16,
-    const AttentionWorkspace &ws, int batch, int kv_tokens, int num_kv_heads,
-    cudaStream_t stream) {
+void prequant_kv_fp8_impl(const __nv_bfloat16 *k_bf16,
+                          const __nv_bfloat16 *v_bf16,
+                          const AttentionWorkspace &ws, int batch,
+                          int kv_tokens, int num_kv_heads, cudaStream_t stream,
+                          int split_t_override = 0) {
   const std::size_t bh = static_cast<std::size_t>(batch) *
                          static_cast<std::size_t>(num_kv_heads);
   float *v_sc = ws.v_sc;
@@ -2041,21 +2049,30 @@ void prequant_kv_fp8_arch<GpuArch::SM86>(
   auto *k_i8 = reinterpret_cast<std::int8_t *>(ws.k_fp8);
   auto *v_i8_t = reinterpret_cast<std::int8_t *>(ws.v_fp8_t);
 
+  const int split_t =
+      (split_t_override > 0)
+          ? split_t_override
+          : static_cast<int>(
+                autotune_select_attention(kv_tokens, kv_tokens, num_kv_heads,
+                                          0U, stream)
+                    .v_red_blocks);
   float *partial_buf = reinterpret_cast<float *>(ws.k_fp8);
-  compute_kv_stats_split_kernel<false><<<
-      dim3(static_cast<unsigned>(num_kv_heads),
-           static_cast<unsigned>(2 * KV_STATS_SPLIT_T),
-           static_cast<unsigned>(batch)),
-      256, 0, stream>>>(const_cast<__nv_bfloat16 *>(k_bf16), v_bf16, nullptr,
-                        nullptr, nullptr, 0.0F, partial_buf, kv_tokens,
-                        num_kv_heads);
-  check_cuda(cudaPeekAtLastError(), "Launch SM86 SageAttention KV stats split");
-  reduce_kv_stats_kernel<<<
-      dim3(static_cast<unsigned>(num_kv_heads), static_cast<unsigned>(batch)),
-      128, 0, stream>>>(partial_buf, v_sc, k_mean, v_mean, kv_tokens,
-                        num_kv_heads);
-  check_cuda(cudaPeekAtLastError(),
-             "Launch SM86 SageAttention KV stats reduce");
+  dispatch_kv_stats_split(split_t, kv_tokens, [&]<int ST>() {
+    compute_kv_stats_split_kernel<false, ST><<<
+        dim3(static_cast<unsigned>(num_kv_heads), static_cast<unsigned>(2 * ST),
+             static_cast<unsigned>(batch)),
+        256, 0, stream>>>(const_cast<__nv_bfloat16 *>(k_bf16), v_bf16, nullptr,
+                          nullptr, nullptr, 0.0F, partial_buf, kv_tokens,
+                          num_kv_heads);
+    check_cuda(cudaPeekAtLastError(),
+               "Launch SM80 SageAttention KV stats split");
+    reduce_kv_stats_kernel<ST><<<
+        dim3(static_cast<unsigned>(num_kv_heads), static_cast<unsigned>(batch)),
+        128, 0, stream>>>(partial_buf, v_sc, k_mean, v_mean, kv_tokens,
+                          num_kv_heads);
+    check_cuda(cudaPeekAtLastError(),
+               "Launch SM80 SageAttention KV stats reduce");
+  });
 
   const int num_kv_tiles = (kv_tokens + 63) / 64;
   prequant_kv_sage_kernel<<<
@@ -2063,21 +2080,18 @@ void prequant_kv_fp8_arch<GpuArch::SM86>(
            static_cast<unsigned>(num_kv_heads), static_cast<unsigned>(batch)),
       128, 0, stream>>>(k_bf16, v_bf16, v_sc, k_mean, v_mean, k_i8, ws.k_sc,
                         v_i8_t, kv_tokens, num_kv_heads);
-  check_cuda(cudaPeekAtLastError(), "Launch SM86 SageAttention KV prequant");
+  check_cuda(cudaPeekAtLastError(), "Launch SM80 SageAttention KV prequant");
 }
 
-template <>
-std::size_t attention_v_sc_bytes_arch<GpuArch::SM86>(int batch,
-                                                     int /*kv_tokens*/,
-                                                     int num_kv_heads) {
-  // SM86 SageAttention packs V_sc + K_mean + V_mean (3x [B*H_kv, 128]).
+std::size_t attention_v_sc_bytes_impl(int batch, int /*kv_tokens*/,
+                                      int num_kv_heads) {
+  // SM80/SM86 SageAttention packs V_sc + K_mean + V_mean (3x [B*H_kv, 128]).
   constexpr std::size_t SAGE_V_SC_VECS = 3U;
   return SAGE_V_SC_VECS * static_cast<std::size_t>(batch) *
          static_cast<std::size_t>(num_kv_heads) * 128U * sizeof(float);
 }
 
-template <>
-void flash_attention_d128_arch<GpuArch::SM86>(
+void flash_attention_d128_impl(
     const __nv_bfloat16 *q_bf16, const __nv_bfloat16 *k_bf16,
     const __nv_bfloat16 *v_bf16, const __nv_bfloat16 *gate_logits,
     __nv_bfloat16 *out_bf16, const AttentionWorkspace &ws, int batch,
@@ -2086,7 +2100,7 @@ void flash_attention_d128_arch<GpuArch::SM86>(
     cudaStream_t stream) {
   if (causal && gate_mode != GateMode::NONE) {
     throw std::invalid_argument(
-        "SM 86 FlashAttention-2 does not support causal + gated attention.");
+        "SM 80/86 FlashAttention-2 does not support causal + gated attention.");
   }
 
   // Short sequences (< 256 tokens, e.g. Qwen3-VL prompts & Krea2 TxtFusion)
@@ -2109,27 +2123,30 @@ void flash_attention_d128_arch<GpuArch::SM86>(
   }
 
   if (!prequantized_kv) {
-    prequant_kv_fp8_arch<GpuArch::SM86>(k_bf16, v_bf16, ws, batch, kv_tokens,
-                                        num_kv_heads, stream);
+    const int split_t = static_cast<int>(
+        autotune_select_attention(q_tokens, kv_tokens, num_heads,
+                                  causal ? 1U : 0U, stream)
+            .v_red_blocks);
+    prequant_kv_fp8_impl(k_bf16, v_bf16, ws, batch, kv_tokens, num_kv_heads,
+                         stream, split_t);
   }
 
   if (causal) {
-    launch_sage<GateMode::NONE, true>(q_bf16, gate_logits, out_bf16, ws,
-                                           batch, q_tokens, kv_tokens,
-                                           num_heads, num_kv_heads, stream);
+    launch_sage<GateMode::NONE, true>(q_bf16, gate_logits, out_bf16, ws, batch,
+                                      q_tokens, kv_tokens, num_heads,
+                                      num_kv_heads, stream);
   } else if (gate_mode == GateMode::PER_ELEMENT) {
     launch_sage<GateMode::PER_ELEMENT, false>(
         q_bf16, gate_logits, out_bf16, ws, batch, q_tokens, kv_tokens,
         num_heads, num_kv_heads, stream);
   } else {
-    launch_sage<GateMode::NONE, false>(q_bf16, gate_logits, out_bf16, ws,
-                                            batch, q_tokens, kv_tokens,
-                                            num_heads, num_kv_heads, stream);
+    launch_sage<GateMode::NONE, false>(q_bf16, gate_logits, out_bf16, ws, batch,
+                                       q_tokens, kv_tokens, num_heads,
+                                       num_kv_heads, stream);
   }
 }
 
-template <>
-void flash_attention_d128_qk_rope_arch<GpuArch::SM86>(
+void flash_attention_d128_qk_rope_impl(
     __nv_bfloat16 *q_bf16, __nv_bfloat16 *k_bf16, const __nv_bfloat16 *v_bf16,
     const __nv_bfloat16 *q_norm, const __nv_bfloat16 *k_norm,
     const float *rope_cos, const float *rope_sin, float norm_eps,
@@ -2147,21 +2164,26 @@ void flash_attention_d128_qk_rope_arch<GpuArch::SM86>(
     auto *k_i8 = reinterpret_cast<std::int8_t *>(ws.k_fp8);
     auto *v_i8_t = reinterpret_cast<std::int8_t *>(ws.v_fp8_t);
 
+    const int split_t = static_cast<int>(
+        autotune_select_attention(q_tokens, kv_tokens, num_heads, 0U, stream)
+            .v_red_blocks);
     float *partial_buf = reinterpret_cast<float *>(ws.k_fp8);
-    compute_kv_stats_split_kernel<true><<<
-        dim3(static_cast<unsigned>(num_kv_heads),
-             static_cast<unsigned>(2 * KV_STATS_SPLIT_T),
-             static_cast<unsigned>(batch)),
-        256, 0, stream>>>(k_bf16, v_bf16, k_norm, rope_cos, rope_sin, norm_eps,
-                          partial_buf, kv_tokens, num_kv_heads);
-    check_cuda(cudaPeekAtLastError(),
-               "Launch SM86 SageAttention fused K-RoPE KV stats split");
-    reduce_kv_stats_kernel<<<
-        dim3(static_cast<unsigned>(num_kv_heads), static_cast<unsigned>(batch)),
-        128, 0, stream>>>(partial_buf, v_sc, k_mean, v_mean, kv_tokens,
-                          num_kv_heads);
-    check_cuda(cudaPeekAtLastError(),
-               "Launch SM86 SageAttention fused K-RoPE KV stats reduce");
+    dispatch_kv_stats_split(split_t, kv_tokens, [&]<int ST>() {
+      compute_kv_stats_split_kernel<true, ST><<<
+          dim3(static_cast<unsigned>(num_kv_heads),
+               static_cast<unsigned>(2 * ST), static_cast<unsigned>(batch)),
+          256, 0, stream>>>(k_bf16, v_bf16, k_norm, rope_cos, rope_sin,
+                            norm_eps, partial_buf, kv_tokens, num_kv_heads);
+      check_cuda(cudaPeekAtLastError(),
+                 "Launch SM80 SageAttention fused K-RoPE KV stats split");
+      reduce_kv_stats_kernel<ST><<<
+          dim3(static_cast<unsigned>(num_kv_heads),
+               static_cast<unsigned>(batch)),
+          128, 0, stream>>>(partial_buf, v_sc, k_mean, v_mean, kv_tokens,
+                            num_kv_heads);
+      check_cuda(cudaPeekAtLastError(),
+                 "Launch SM80 SageAttention fused K-RoPE KV stats reduce");
+    });
 
     const int num_kv_tiles = (kv_tokens + 63) / 64;
     prequant_kv_sage_kernel<<<
@@ -2169,7 +2191,7 @@ void flash_attention_d128_qk_rope_arch<GpuArch::SM86>(
              static_cast<unsigned>(num_kv_heads), static_cast<unsigned>(batch)),
         128, 0, stream>>>(k_bf16, v_bf16, v_sc, k_mean, v_mean, k_i8, ws.k_sc,
                           v_i8_t, kv_tokens, num_kv_heads);
-    check_cuda(cudaPeekAtLastError(), "Launch SM86 SageAttention KV prequant");
+    check_cuda(cudaPeekAtLastError(), "Launch SM80 SageAttention KV prequant");
 
     if (gate_mode == GateMode::PER_ELEMENT) {
       launch_sage<GateMode::PER_ELEMENT, false, true>(
@@ -2191,13 +2213,11 @@ void flash_attention_d128_qk_rope_arch<GpuArch::SM86>(
   per_head_rmsnorm_rope_inplace(stream, k_bf16, k_norm, rope_cos, rope_sin,
                                 kv_tokens, num_kv_heads, 128, norm_eps,
                                 rope_layout, batch);
-  flash_attention_d128_arch<GpuArch::SM86>(
-      q_bf16, k_bf16, v_bf16, gate_logits, out_bf16, ws, batch, q_tokens,
-      kv_tokens, num_heads, num_kv_heads, gate_mode, causal,
-      /*prequantized_kv=*/false, stream);
+  flash_attention_d128_impl(q_bf16, k_bf16, v_bf16, gate_logits, out_bf16, ws,
+                            batch, q_tokens, kv_tokens, num_heads, num_kv_heads,
+                            gate_mode, causal, /*prequantized_kv=*/false,
+                            stream);
 }
-
-namespace sm86 {
 
 struct Bf16AttentionKVCache {
   std::size_t layer_elems = 0;
@@ -2344,15 +2364,14 @@ Sm86QkvScratch slice_qkv_scratch(void *scratch, int tokens, int kv_tokens,
   return s;
 }
 
-} // namespace sm86
-
-template <>
-AttentionKVCache allocate_attention_kv_cache_arch<GpuArch::SM86>(
-    DeviceId device, int num_layers, int kv_tokens, int num_kv_heads) {
+AttentionKVCache allocate_attention_kv_cache_impl(DeviceId device,
+                                                  int num_layers, int kv_tokens,
+                                                  int num_kv_heads) {
   auto impl = std::make_unique<Bf16AttentionKVCache>();
   impl->layer_elems = static_cast<std::size_t>(kv_tokens) *
                       static_cast<std::size_t>(num_kv_heads) * 128U;
-  const std::size_t total = static_cast<std::size_t>(num_layers) * impl->layer_elems;
+  const std::size_t total =
+      static_cast<std::size_t>(num_layers) * impl->layer_elems;
   impl->k = DeviceBuffer<__nv_bfloat16>(device, total);
   impl->v = DeviceBuffer<__nv_bfloat16>(device, total);
   const std::size_t bytes = impl->k.bytes() + impl->v.bytes();
@@ -2360,9 +2379,9 @@ AttentionKVCache allocate_attention_kv_cache_arch<GpuArch::SM86>(
                                 num_kv_heads, bytes);
 }
 
-template <>
-std::size_t flash_attention_d128_qkv_scratch_bytes_arch<GpuArch::SM86>(
-    int max_tokens, int max_ref_tokens, int num_heads) {
+std::size_t flash_attention_d128_qkv_scratch_bytes_impl(int max_tokens,
+                                                        int max_ref_tokens,
+                                                        int num_heads) {
   const int max_kv = max_tokens + max_ref_tokens;
   const std::size_t H = static_cast<std::size_t>(num_heads) * 128U;
   const std::size_t q_b = align_up_256(static_cast<std::size_t>(max_tokens) *
@@ -2373,34 +2392,33 @@ std::size_t flash_attention_d128_qkv_scratch_bytes_arch<GpuArch::SM86>(
       align_up_256(AttentionWorkspace::k_fp8_bytes(1, max_kv, num_heads)) +
       align_up_256(AttentionWorkspace::k_sc_bytes(1, max_kv, num_heads)) +
       align_up_256(AttentionWorkspace::v_fp8_t_bytes(1, max_kv, num_heads)) +
-      align_up_256(
-          attention_v_sc_bytes_arch<GpuArch::SM86>(1, max_kv, num_heads));
+      align_up_256(attention_v_sc_bytes_impl(1, max_kv, num_heads));
   return q_b + 2U * kv_b + ws_b;
 }
 
-template <>
-void cache_qkv_attention_layer_d128_arch<GpuArch::SM86>(
+void cache_qkv_attention_layer_d128_impl(
     const __nv_bfloat16 *qkv_bf16, const __nv_bfloat16 *q_norm,
     const __nv_bfloat16 *k_norm, const float *rope_cos, const float *rope_sin,
     float norm_eps, RopeLayout /*rope_layout*/, AttentionKVCache &cache,
     int layer, __nv_bfloat16 *self_attn_out, void *scratch, int tokens,
     int num_heads, cudaStream_t stream) {
   auto *impl = static_cast<Bf16AttentionKVCache *>(cache.payload_mut());
-  const Sm86QkvScratch sc = slice_qkv_scratch(scratch, tokens, tokens, num_heads);
+  const Sm86QkvScratch sc =
+      slice_qkv_scratch(scratch, tokens, tokens, num_heads);
   split_qkv_rmsnorm_rope_128_local(
       stream, qkv_bf16, q_norm, k_norm, rope_cos, rope_sin,
       (self_attn_out != nullptr) ? sc.q_buf : nullptr, impl->k_layer_mut(layer),
       impl->v_layer_mut(layer), tokens, num_heads, norm_eps);
   if (self_attn_out != nullptr) {
-    flash_attention_d128_arch<GpuArch::SM86>(
-        sc.q_buf, impl->k_layer(layer), impl->v_layer(layer), nullptr,
-        self_attn_out, sc.attn_ws, 1, tokens, tokens, num_heads, num_heads,
-        GateMode::NONE, /*causal=*/false, /*prequantized_kv=*/false, stream);
+    flash_attention_d128_impl(sc.q_buf, impl->k_layer(layer),
+                              impl->v_layer(layer), nullptr, self_attn_out,
+                              sc.attn_ws, 1, tokens, tokens, num_heads,
+                              num_heads, GateMode::NONE, /*causal=*/false,
+                              /*prequantized_kv=*/false, stream);
   }
 }
 
-template <>
-void flash_attention_d128_qkv_arch<GpuArch::SM86>(
+void flash_attention_d128_qkv_impl(
     const __nv_bfloat16 *qkv_bf16, const __nv_bfloat16 *q_norm,
     const __nv_bfloat16 *k_norm, const float *rope_cos, const float *rope_sin,
     float norm_eps, RopeLayout /*rope_layout*/, __nv_bfloat16 *out_bf16,
@@ -2424,17 +2442,107 @@ void flash_attention_d128_qkv_arch<GpuArch::SM86>(
         cudaMemcpyAsync(sc.k_buf + static_cast<std::size_t>(tokens) * H,
                         impl->k_layer(ref_layer), ref_bytes,
                         cudaMemcpyDeviceToDevice, stream),
-        "Append SM86 ref KV cache K");
+        "Append SM80 ref KV cache K");
     check_cuda(
         cudaMemcpyAsync(sc.v_buf + static_cast<std::size_t>(tokens) * H,
                         impl->v_layer(ref_layer), ref_bytes,
                         cudaMemcpyDeviceToDevice, stream),
-        "Append SM86 ref KV cache V");
+        "Append SM80 ref KV cache V");
   }
-  flash_attention_d128_arch<GpuArch::SM86>(
-      sc.q_buf, sc.k_buf, sc.v_buf, nullptr, out_bf16, sc.attn_ws, 1, tokens,
-      kv_tokens, num_heads, num_heads, GateMode::NONE, /*causal=*/false,
-      /*prequantized_kv=*/false, stream);
+  flash_attention_d128_impl(sc.q_buf, sc.k_buf, sc.v_buf, nullptr, out_bf16,
+                            sc.attn_ws, 1, tokens, kv_tokens, num_heads,
+                            num_heads, GateMode::NONE, /*causal=*/false,
+                            /*prequantized_kv=*/false, stream);
 }
+
+} // namespace sm80
+
+using namespace sm80;
+
+#define MDIT_DEFINE_SM80_ATTENTION_ARCH(ARCH_ENUM)                             \
+  template <>                                                                  \
+  void prequant_kv_fp8_arch<ARCH_ENUM>(                                        \
+      const __nv_bfloat16 *k_bf16, const __nv_bfloat16 *v_bf16,                \
+      const AttentionWorkspace &ws, int batch, int kv_tokens,                  \
+      int num_kv_heads, cudaStream_t stream) {                                 \
+    prequant_kv_fp8_impl(k_bf16, v_bf16, ws, batch, kv_tokens, num_kv_heads,   \
+                         stream);                                              \
+  }                                                                            \
+  template <>                                                                  \
+  std::size_t attention_v_sc_bytes_arch<ARCH_ENUM>(int batch, int kv_tokens,   \
+                                                   int num_kv_heads) {         \
+    return attention_v_sc_bytes_impl(batch, kv_tokens, num_kv_heads);          \
+  }                                                                            \
+  template <>                                                                  \
+  void flash_attention_d128_arch<ARCH_ENUM>(                                   \
+      const __nv_bfloat16 *q_bf16, const __nv_bfloat16 *k_bf16,                \
+      const __nv_bfloat16 *v_bf16, const __nv_bfloat16 *gate_logits,           \
+      __nv_bfloat16 *out_bf16, const AttentionWorkspace &ws, int batch,        \
+      int q_tokens, int kv_tokens, int num_heads, int num_kv_heads,            \
+      GateMode gate_mode, bool causal, bool prequantized_kv,                   \
+      cudaStream_t stream) {                                                   \
+    flash_attention_d128_impl(q_bf16, k_bf16, v_bf16, gate_logits, out_bf16,   \
+                              ws, batch, q_tokens, kv_tokens, num_heads,       \
+                              num_kv_heads, gate_mode, causal,                 \
+                              prequantized_kv, stream);                        \
+  }                                                                            \
+  template <>                                                                  \
+  void flash_attention_d128_qk_rope_arch<ARCH_ENUM>(                           \
+      __nv_bfloat16 *q_bf16, __nv_bfloat16 *k_bf16,                            \
+      const __nv_bfloat16 *v_bf16, const __nv_bfloat16 *q_norm,                \
+      const __nv_bfloat16 *k_norm, const float *rope_cos,                      \
+      const float *rope_sin, float norm_eps, RopeLayout rope_layout,           \
+      const __nv_bfloat16 *gate_logits, __nv_bfloat16 *out_bf16,               \
+      const AttentionWorkspace &ws, int batch, int q_tokens, int kv_tokens,    \
+      int num_heads, int num_kv_heads, GateMode gate_mode, bool causal,        \
+      cudaStream_t stream) {                                                   \
+    flash_attention_d128_qk_rope_impl(                                         \
+        q_bf16, k_bf16, v_bf16, q_norm, k_norm, rope_cos, rope_sin, norm_eps,  \
+        rope_layout, gate_logits, out_bf16, ws, batch, q_tokens, kv_tokens,    \
+        num_heads, num_kv_heads, gate_mode, causal, stream);                   \
+  }                                                                            \
+  template <>                                                                  \
+  AttentionKVCache allocate_attention_kv_cache_arch<ARCH_ENUM>(                \
+      DeviceId device, int num_layers, int kv_tokens, int num_kv_heads) {      \
+    return allocate_attention_kv_cache_impl(device, num_layers, kv_tokens,     \
+                                            num_kv_heads);                     \
+  }                                                                            \
+  template <>                                                                  \
+  std::size_t flash_attention_d128_qkv_scratch_bytes_arch<ARCH_ENUM>(          \
+      int max_tokens, int max_ref_tokens, int num_heads) {                     \
+    return flash_attention_d128_qkv_scratch_bytes_impl(                        \
+        max_tokens, max_ref_tokens, num_heads);                                \
+  }                                                                            \
+  template <>                                                                  \
+  void cache_qkv_attention_layer_d128_arch<ARCH_ENUM>(                         \
+      const __nv_bfloat16 *qkv_bf16, const __nv_bfloat16 *q_norm,              \
+      const __nv_bfloat16 *k_norm, const float *rope_cos,                      \
+      const float *rope_sin, float norm_eps, RopeLayout rope_layout,           \
+      AttentionKVCache &cache, int layer, __nv_bfloat16 *self_attn_out,        \
+      void *scratch, int tokens, int num_heads, cudaStream_t stream) {         \
+    cache_qkv_attention_layer_d128_impl(                                       \
+        qkv_bf16, q_norm, k_norm, rope_cos, rope_sin, norm_eps, rope_layout,   \
+        cache, layer, self_attn_out, scratch, tokens, num_heads, stream);      \
+  }                                                                            \
+  template <>                                                                  \
+  void flash_attention_d128_qkv_arch<ARCH_ENUM>(                               \
+      const __nv_bfloat16 *qkv_bf16, const __nv_bfloat16 *q_norm,              \
+      const __nv_bfloat16 *k_norm, const float *rope_cos,                      \
+      const float *rope_sin, float norm_eps, RopeLayout rope_layout,           \
+      __nv_bfloat16 *out_bf16, void *scratch,                                  \
+      const AttentionKVCache *ref_cache, int ref_layer, int tokens,            \
+      int num_heads, cudaStream_t stream) {                                    \
+    flash_attention_d128_qkv_impl(                                             \
+        qkv_bf16, q_norm, k_norm, rope_cos, rope_sin, norm_eps, rope_layout,   \
+        out_bf16, scratch, ref_cache, ref_layer, tokens, num_heads, stream);   \
+  }
+
+#if defined(MDIT_HAS_SM80) && MDIT_HAS_SM80
+MDIT_DEFINE_SM80_ATTENTION_ARCH(GpuArch::SM80)
+#endif
+#if defined(MDIT_HAS_SM86) && MDIT_HAS_SM86
+MDIT_DEFINE_SM80_ATTENTION_ARCH(GpuArch::SM86)
+#endif
+#undef MDIT_DEFINE_SM80_ATTENTION_ARCH
 
 } // namespace mdit::gpu

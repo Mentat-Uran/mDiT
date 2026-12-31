@@ -1,24 +1,17 @@
 #include "cuda/quant/int8_convrot.hpp"
-#include "cuda/mma_sm80.cuh"
+#include "cuda/arch/sm80/mma.cuh"
+#include "cuda/autotune.hpp"
 #include "cuda/runtime.hpp"
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <stdexcept>
+#include <vector>
 
 namespace mdit::gpu {
 namespace {
-
-__device__ __forceinline__ void mma_m16n8k32_s8_s32(
-    std::int32_t &d0, std::int32_t &d1, std::int32_t &d2, std::int32_t &d3,
-    std::uint32_t a0, std::uint32_t a1, std::uint32_t a2, std::uint32_t a3,
-    std::uint32_t b0, std::uint32_t b1) {
-  asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
-               "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
-               "{%0, %1, %2, %3};\n"
-               : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
-               : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-}
 
 __device__ __forceinline__ int swiz64_i8(int row, int chunk16) {
   return chunk16 ^ ((row >> 1) & 3);
@@ -1024,33 +1017,55 @@ __global__ void unpack_w4a8_asym_to_i8_kernel(
 //   Tile 2 (Small-M): BM=32,  BN=128, BK=64, 128 threads (1M x 4N warps),
 //                     3-stage cp.async.cg (30 KiB SMEM -> 3 CTAs/SM, 0 spills)
 // ============================================================================
-template <bool HAS_BIAS, bool HAS_RESIDUAL, bool HAS_RES_GATE>
+// High-throughput INT8 ConvRot GEMM: BM=128, BN=128, BK=64, 8 warps (2x4).
+// - SM86/89/120 (100 KiB/SM): STAGES=3 (48 KiB -> 2 CTAs/SM = 96 KiB)
+// - SM80        (164 KiB/SM): STAGES=4 (64 KiB -> 2 CTAs/SM = 128 KiB)
+template <bool HAS_BIAS, bool HAS_RESIDUAL, bool HAS_RES_GATE,
+          bool HAS_3SEG_GATE = false, int SWIZZLE_M = 8, int STAGES = 3>
 __global__ __launch_bounds__(256, 2) void int8_gemm_128x128x64_kernel(
     const std::int8_t *__restrict__ A, const float *__restrict__ A_scales,
     const std::int8_t *__restrict__ W, const float *__restrict__ W_scales,
     const __nv_bfloat16 *__restrict__ bias,
     const __nv_bfloat16 *__restrict__ residual,
     const __nv_bfloat16 *__restrict__ res_gate,
-    __nv_bfloat16 *__restrict__ Out, int M, int N, int K) {
+    __nv_bfloat16 *__restrict__ Out, int M, int N, int K,
+    int seg1 = 0, int seg2 = 0, int gate_offset = 0, int row_offset = 0,
+    const std::uint8_t *__restrict__ row_mod_ids = nullptr) {
+  static_assert(STAGES == 3 || STAGES == 4, "STAGES must be 3 or 4");
+#if defined(__CUDA_ARCH__)
+  constexpr bool kEnableStage =
+      (STAGES == 4) ? (__CUDA_ARCH__ == 800) : (__CUDA_ARCH__ != 800);
+#else
+  constexpr bool kEnableStage = true;
+#endif
+  if constexpr (!kEnableStage) {
+    return;
+  } else {
   constexpr int BM = 128;
   constexpr int BN = 128;
   constexpr int BK = 64;
-  constexpr int STAGES = 3;
-  constexpr int SWIZZLE_M = 8;
 
-  __shared__ alignas(16) uint4 sA[STAGES][BM][4]; // 3 * 8 KiB = 24 KiB
-  __shared__ alignas(16) uint4 sB[STAGES][BN][4]; // 3 * 8 KiB = 24 KiB
+  extern __shared__ uint4 smem[];
+  auto sA = reinterpret_cast<uint4(*)[BM][4]>(smem);
+  auto sB = reinterpret_cast<uint4(*)[BN][4]>(smem + STAGES * BM * 4);
 
   const int num_m_tiles = (M + BM - 1) / BM;
   const int num_n_tiles = N / BN;
   const int lin = static_cast<int>(blockIdx.x);
-  const int tiles_per_group = SWIZZLE_M * num_n_tiles;
-  const int group_id = lin / tiles_per_group;
-  const int first_m = group_id * SWIZZLE_M;
-  const int group_m = min(SWIZZLE_M, num_m_tiles - first_m);
-  const int in_group = lin - group_id * tiles_per_group;
-  const int tile_m = first_m + (in_group % group_m);
-  const int tile_n = in_group / group_m;
+  int tile_m = 0;
+  int tile_n = 0;
+  if constexpr (SWIZZLE_M <= 1) {
+    tile_m = lin / num_n_tiles;
+    tile_n = lin - tile_m * num_n_tiles;
+  } else {
+    const int tiles_per_group = SWIZZLE_M * num_n_tiles;
+    const int group_id = lin / tiles_per_group;
+    const int first_m = group_id * SWIZZLE_M;
+    const int group_m = min(SWIZZLE_M, num_m_tiles - first_m);
+    const int in_group = lin - group_id * tiles_per_group;
+    tile_m = first_m + (in_group % group_m);
+    tile_n = in_group / group_m;
+  }
 
   const int block_m = tile_m * BM;
   const int block_n = tile_n * BN;
@@ -1101,10 +1116,23 @@ __global__ __launch_bounds__(256, 2) void int8_gemm_128x128x64_kernel(
   if (num_k_tiles > 1) {
     issue_stage(1, 1);
   }
-  if (num_k_tiles > 1) {
-    cp_async_wait<1>();
-  } else if (num_k_tiles == 1) {
-    cp_async_wait<0>();
+  if constexpr (STAGES == 4) {
+    if (num_k_tiles > 2) {
+      issue_stage(2, 2);
+    }
+    if (num_k_tiles > 2) {
+      cp_async_wait<2>();
+    } else if (num_k_tiles > 1) {
+      cp_async_wait<1>();
+    } else if (num_k_tiles == 1) {
+      cp_async_wait<0>();
+    }
+  } else {
+    if (num_k_tiles > 1) {
+      cp_async_wait<1>();
+    } else if (num_k_tiles == 1) {
+      cp_async_wait<0>();
+    }
   }
   __syncthreads();
 
@@ -1127,10 +1155,16 @@ __global__ __launch_bounds__(256, 2) void int8_gemm_128x128x64_kernel(
 
   #pragma unroll 1
   for (int kt = 0; kt < num_k_tiles; ++kt) {
-    const int cur = kt % STAGES;
-    // Stage (kt + 2) % 3 was last consumed before the previous __syncthreads().
-    if (kt + 2 < num_k_tiles) {
-      issue_stage((kt + 2) % STAGES, kt + 2);
+    const int cur = (STAGES == 4) ? (kt & 3) : (kt % STAGES);
+    if constexpr (STAGES == 4) {
+      if (kt + 3 < num_k_tiles) {
+        issue_stage((kt + 3) & 3, kt + 3);
+      }
+    } else {
+      // Stage (kt + 2) % 3 was last consumed before the previous __syncthreads().
+      if (kt + 2 < num_k_tiles) {
+        issue_stage((kt + 2) % STAGES, kt + 2);
+      }
     }
 
     #pragma unroll
@@ -1166,10 +1200,20 @@ __global__ __launch_bounds__(256, 2) void int8_gemm_128x128x64_kernel(
       }
     }
 
-    if (kt + 2 < num_k_tiles) {
-      cp_async_wait<1>();
+    if constexpr (STAGES == 4) {
+      if (kt + 3 < num_k_tiles) {
+        cp_async_wait<2>();
+      } else if (kt + 2 < num_k_tiles) {
+        cp_async_wait<1>();
+      } else {
+        cp_async_wait<0>();
+      }
     } else {
-      cp_async_wait<0>();
+      if (kt + 2 < num_k_tiles) {
+        cp_async_wait<1>();
+      } else {
+        cp_async_wait<0>();
+      }
     }
     __syncthreads();
   }
@@ -1186,7 +1230,15 @@ __global__ __launch_bounds__(256, 2) void int8_gemm_128x128x64_kernel(
     if constexpr (HAS_BIAS) {
       s_bias[tid] = vn ? __bfloat162float(bias[gn]) : 0.0F;
     }
-    if constexpr (HAS_RES_GATE) {
+    if constexpr (HAS_3SEG_GATE) {
+      const std::size_t stride_6h = static_cast<std::size_t>(6) * N;
+      #pragma unroll
+      for (int s = 0; s < 5; ++s) {
+        s_gate[s * BN + tid] =
+            vn ? __bfloat162float(res_gate[s * stride_6h + gate_offset + gn])
+               : 0.0F;
+      }
+    } else if constexpr (HAS_RES_GATE) {
       s_gate[tid] = vn ? __bfloat162float(res_gate[gn]) : 0.0F;
     }
   } else if (tid < BN + BM) {
@@ -1206,6 +1258,22 @@ __global__ __launch_bounds__(256, 2) void int8_gemm_128x128x64_kernel(
     const int gm_1 = block_m + lm1;
     const float as0 = s_as[lm0];
     const float as1 = s_as[lm1];
+    int seg_0 = 0;
+    int seg_1 = 0;
+    if constexpr (HAS_3SEG_GATE) {
+      if (gm_0 < M) {
+        const int gr = row_offset + gm_0;
+        seg_0 = (row_mod_ids != nullptr)
+                    ? static_cast<int>(row_mod_ids[gr])
+                    : ((gr < seg1) ? 0 : ((gr < seg2) ? 1 : 2));
+      }
+      if (gm_1 < M) {
+        const int gr = row_offset + gm_1;
+        seg_1 = (row_mod_ids != nullptr)
+                    ? static_cast<int>(row_mod_ids[gr])
+                    : ((gr < seg1) ? 0 : ((gr < seg2) ? 1 : 2));
+      }
+    }
     // Batch all 8 residual BF16x2 reads for this 16-row tile up front to overlap HBM latency.
     __nv_bfloat162 r0[4], r1[4];
     if constexpr (HAS_RESIDUAL) {
@@ -1240,7 +1308,10 @@ __global__ __launch_bounds__(256, 2) void int8_gemm_128x128x64_kernel(
           }
           if constexpr (HAS_RESIDUAL) {
             const float2 r = __bfloat1622float2(r0[ni]);
-            if constexpr (HAS_RES_GATE) {
+            if constexpr (HAS_3SEG_GATE) {
+              v0 = __fmaf_rn(v0, s_gate[seg_0 * BN + ln + 0], r.x);
+              v1 = __fmaf_rn(v1, s_gate[seg_0 * BN + ln + 1], r.y);
+            } else if constexpr (HAS_RES_GATE) {
               v0 = __fmaf_rn(v0, s_gate[ln + 0], r.x);
               v1 = __fmaf_rn(v1, s_gate[ln + 1], r.y);
             } else {
@@ -1261,7 +1332,10 @@ __global__ __launch_bounds__(256, 2) void int8_gemm_128x128x64_kernel(
           }
           if constexpr (HAS_RESIDUAL) {
             const float2 r = __bfloat1622float2(r1[ni]);
-            if constexpr (HAS_RES_GATE) {
+            if constexpr (HAS_3SEG_GATE) {
+              v0 = __fmaf_rn(v0, s_gate[seg_1 * BN + ln + 0], r.x);
+              v1 = __fmaf_rn(v1, s_gate[seg_1 * BN + ln + 1], r.y);
+            } else if constexpr (HAS_RES_GATE) {
               v0 = __fmaf_rn(v0, s_gate[ln + 0], r.x);
               v1 = __fmaf_rn(v1, s_gate[ln + 1], r.y);
             } else {
@@ -1275,6 +1349,312 @@ __global__ __launch_bounds__(256, 2) void int8_gemm_128x128x64_kernel(
         }
       }
     }
+  }
+  }
+}
+
+// High-parallelism INT8 ConvRot GEMM: BM=128, BN=64, BK=64, 4 warps (2x2),
+// 128 threads. Doubles N-tiles vs 128x128 to eliminate wave quantization on
+// high-SM GPUs (e.g. RTX 4090/5090, A100):
+// - SM86/89/120 (100 KiB/SM): STAGES=3 (36 KiB static SMEM -> 2 CTAs/SM = 72 KiB)
+// - SM80        (164 KiB/SM): STAGES=4 (48 KiB static SMEM -> 3 CTAs/SM = 144 KiB)
+template <bool HAS_BIAS, bool HAS_RESIDUAL, bool HAS_RES_GATE,
+          int SWIZZLE_M = 8, int STAGES = 3>
+__global__ __launch_bounds__(128, 2) void int8_gemm_128x64x64_kernel(
+    const std::int8_t *__restrict__ A, const float *__restrict__ A_scales,
+    const std::int8_t *__restrict__ W, const float *__restrict__ W_scales,
+    const __nv_bfloat16 *__restrict__ bias,
+    const __nv_bfloat16 *__restrict__ residual,
+    const __nv_bfloat16 *__restrict__ res_gate,
+    __nv_bfloat16 *__restrict__ Out, int M, int N, int K) {
+  static_assert(STAGES == 3 || STAGES == 4, "STAGES must be 3 or 4");
+#if defined(__CUDA_ARCH__)
+  constexpr bool kEnableStage =
+      (STAGES == 4) ? (__CUDA_ARCH__ == 800) : (__CUDA_ARCH__ != 800);
+#else
+  constexpr bool kEnableStage = true;
+#endif
+  if constexpr (!kEnableStage) {
+    return;
+  } else {
+  constexpr int BM = 128;
+  constexpr int BN = 64;
+  constexpr int BK = 64;
+
+  __shared__ alignas(16) uint4 sA[STAGES][BM][4]; // 24 / 32 KiB
+  __shared__ alignas(16) uint4 sB[STAGES][BN][4]; // 12 / 16 KiB
+
+  const int num_m_tiles = (M + BM - 1) / BM;
+  const int num_n_tiles = N / BN;
+  const int lin = static_cast<int>(blockIdx.x);
+  int tile_m = 0;
+  int tile_n = 0;
+  if constexpr (SWIZZLE_M <= 1) {
+    tile_m = lin / num_n_tiles;
+    tile_n = lin - tile_m * num_n_tiles;
+  } else {
+    const int tiles_per_group = SWIZZLE_M * num_n_tiles;
+    const int group_id = lin / tiles_per_group;
+    const int first_m = group_id * SWIZZLE_M;
+    const int group_m = min(SWIZZLE_M, num_m_tiles - first_m);
+    const int in_group = lin - group_id * tiles_per_group;
+    tile_m = first_m + (in_group % group_m);
+    tile_n = in_group / group_m;
+  }
+
+  const int block_m = tile_m * BM;
+  const int block_n = tile_n * BN;
+
+  const int tid = static_cast<int>(threadIdx.x); // 0..127
+  const int warp = tid >> 5;                     // 0..3
+  const int lane = tid & 31;
+  const int warp_m = warp >> 1; // 0..1 (64 rows = 4 x m16)
+  const int warp_n = warp & 1;  // 0..1 (32 cols = 4 x n8)
+
+  const int cp_r0 = tid >> 2; // 0..31
+  const int cp_c = tid & 3;   // 0..3
+  const int sc_a0 = swiz64_i8(cp_r0, cp_c);
+  const int sc_a1 = swiz64_i8(cp_r0 + 32, cp_c);
+  const int sc_a2 = swiz64_i8(cp_r0 + 64, cp_c);
+  const int sc_a3 = swiz64_i8(cp_r0 + 96, cp_c);
+
+  const int gm0 = block_m + cp_r0;
+  const int gm1 = block_m + cp_r0 + 32;
+  const int gm2 = block_m + cp_r0 + 64;
+  const int gm3 = block_m + cp_r0 + 96;
+  const bool vm0 = (gm0 < M);
+  const bool vm1 = (gm1 < M);
+  const bool vm2 = (gm2 < M);
+  const bool vm3 = (gm3 < M);
+
+  const std::int8_t *gA0 =
+      A + static_cast<std::size_t>(vm0 ? gm0 : 0) * K + cp_c * 16;
+  const std::int8_t *gA1 =
+      A + static_cast<std::size_t>(vm1 ? gm1 : 0) * K + cp_c * 16;
+  const std::int8_t *gA2 =
+      A + static_cast<std::size_t>(vm2 ? gm2 : 0) * K + cp_c * 16;
+  const std::int8_t *gA3 =
+      A + static_cast<std::size_t>(vm3 ? gm3 : 0) * K + cp_c * 16;
+
+  const std::int8_t *gB0 =
+      W + static_cast<std::size_t>(block_n + cp_r0) * K + cp_c * 16;
+  const std::int8_t *gB1 =
+      W + static_cast<std::size_t>(block_n + cp_r0 + 32) * K + cp_c * 16;
+
+  auto issue_stage = [&](int st, int k_tile) {
+    const std::size_t k_off = static_cast<std::size_t>(k_tile) * BK;
+    cp_async_cg_16_pred(&sA[st][cp_r0][sc_a0], gA0 + k_off, vm0);
+    cp_async_cg_16_pred(&sA[st][cp_r0 + 32][sc_a1], gA1 + k_off, vm1);
+    cp_async_cg_16_pred(&sA[st][cp_r0 + 64][sc_a2], gA2 + k_off, vm2);
+    cp_async_cg_16_pred(&sA[st][cp_r0 + 96][sc_a3], gA3 + k_off, vm3);
+    cp_async_cg_16_pred(&sB[st][cp_r0][sc_a0], gB0 + k_off, true);
+    cp_async_cg_16_pred(&sB[st][cp_r0 + 32][sc_a1], gB1 + k_off, true);
+    cp_async_commit();
+  };
+
+  const int num_k_tiles = K / BK;
+  if (num_k_tiles > 0) {
+    issue_stage(0, 0);
+  }
+  if (num_k_tiles > 1) {
+    issue_stage(1, 1);
+  }
+  if constexpr (STAGES == 4) {
+    if (num_k_tiles > 2) {
+      issue_stage(2, 2);
+    }
+    if (num_k_tiles > 2) {
+      cp_async_wait<2>();
+    } else if (num_k_tiles > 1) {
+      cp_async_wait<1>();
+    } else if (num_k_tiles == 1) {
+      cp_async_wait<0>();
+    }
+  } else {
+    if (num_k_tiles > 1) {
+      cp_async_wait<1>();
+    } else if (num_k_tiles == 1) {
+      cp_async_wait<0>();
+    }
+  }
+  __syncthreads();
+
+  std::int32_t acc[4][4][4];
+  #pragma unroll
+  for (int mi = 0; mi < 4; ++mi) {
+    #pragma unroll
+    for (int ni = 0; ni < 4; ++ni) {
+      acc[mi][ni][0] = 0;
+      acc[mi][ni][1] = 0;
+      acc[mi][ni][2] = 0;
+      acc[mi][ni][3] = 0;
+    }
+  }
+
+  const int la_r = warp_m * 64 + (lane & 15);
+  const int la_c = lane >> 4;
+  const int lb_r = warp_n * 32 + (lane & 7) + ((lane >> 4) * 8);
+  const int lb_c = (lane >> 3) & 1;
+
+  #pragma unroll 1
+  for (int kt = 0; kt < num_k_tiles; ++kt) {
+    const int cur = (STAGES == 4) ? (kt & 3) : (kt % STAGES);
+    if constexpr (STAGES == 4) {
+      if (kt + 3 < num_k_tiles) {
+        issue_stage((kt + 3) & 3, kt + 3);
+      }
+    } else {
+      if (kt + 2 < num_k_tiles) {
+        issue_stage((kt + 2) % STAGES, kt + 2);
+      }
+    }
+
+    #pragma unroll
+    for (int ks = 0; ks < 2; ++ks) {
+      std::uint32_t a_frag[4][4];
+      std::uint32_t b_frag[2][4];
+      #pragma unroll
+      for (int mi = 0; mi < 4; ++mi) {
+        const int r = la_r + mi * 16;
+        ldmatrix_x4(a_frag[mi][0], a_frag[mi][1], a_frag[mi][2], a_frag[mi][3],
+                    &sA[cur][r][swiz64_i8(r, ks * 2 + la_c)]);
+      }
+      #pragma unroll
+      for (int nb = 0; nb < 2; ++nb) {
+        const int nr = lb_r + nb * 16;
+        ldmatrix_x4(b_frag[nb][0], b_frag[nb][1], b_frag[nb][2], b_frag[nb][3],
+                    &sB[cur][nr][swiz64_i8(nr, ks * 2 + lb_c)]);
+      }
+      #pragma unroll
+      for (int nb = 0; nb < 2; ++nb) {
+        const int n2 = nb * 2;
+        #pragma unroll
+        for (int mi = 0; mi < 4; ++mi) {
+          mma_m16n8k32_s8_s32(acc[mi][n2 + 0][0], acc[mi][n2 + 0][1],
+                              acc[mi][n2 + 0][2], acc[mi][n2 + 0][3],
+                              a_frag[mi][0], a_frag[mi][1], a_frag[mi][2],
+                              a_frag[mi][3], b_frag[nb][0], b_frag[nb][1]);
+          mma_m16n8k32_s8_s32(acc[mi][n2 + 1][0], acc[mi][n2 + 1][1],
+                              acc[mi][n2 + 1][2], acc[mi][n2 + 1][3],
+                              a_frag[mi][0], a_frag[mi][1], a_frag[mi][2],
+                              a_frag[mi][3], b_frag[nb][2], b_frag[nb][3]);
+        }
+      }
+    }
+
+    if constexpr (STAGES == 4) {
+      if (kt + 3 < num_k_tiles) {
+        cp_async_wait<2>();
+      } else if (kt + 2 < num_k_tiles) {
+        cp_async_wait<1>();
+      } else {
+        cp_async_wait<0>();
+      }
+    } else {
+      if (kt + 2 < num_k_tiles) {
+        cp_async_wait<1>();
+      } else {
+        cp_async_wait<0>();
+      }
+    }
+    __syncthreads();
+  }
+
+  auto *s_ws = reinterpret_cast<float *>(sA);
+  auto *s_as = s_ws + BN;
+  auto *s_bias = s_as + BM;
+  auto *s_gate = s_bias + BN;
+  if (tid < BN) {
+    const int gn = block_n + tid;
+    s_ws[tid] = W_scales[gn];
+    if constexpr (HAS_BIAS) {
+      s_bias[tid] = __bfloat162float(bias[gn]);
+    }
+    if constexpr (HAS_RES_GATE) {
+      s_gate[tid] = __bfloat162float(res_gate[gn]);
+    }
+  }
+  {
+    const int gm = block_m + tid;
+    s_as[tid] = (gm < M) ? A_scales[gm] : 0.0F;
+  }
+  __syncthreads();
+
+  const int grp = lane >> 2;
+  const int t = lane & 3;
+  #pragma unroll
+  for (int mi = 0; mi < 4; ++mi) {
+    const int lm0 = warp_m * 64 + mi * 16 + grp;
+    const int lm1 = lm0 + 8;
+    const int gm_0 = block_m + lm0;
+    const int gm_1 = block_m + lm1;
+    const float as0 = s_as[lm0];
+    const float as1 = s_as[lm1];
+    __nv_bfloat162 r0[4], r1[4];
+    if constexpr (HAS_RESIDUAL) {
+      #pragma unroll
+      for (int ni = 0; ni < 4; ++ni) {
+        const int gn = block_n + warp_n * 32 + ni * 8 + t * 2;
+        if (gm_0 < M) {
+          r0[ni] = __ldg(reinterpret_cast<const __nv_bfloat162 *>(
+              residual + static_cast<std::size_t>(gm_0) * N + gn));
+        }
+        if (gm_1 < M) {
+          r1[ni] = __ldg(reinterpret_cast<const __nv_bfloat162 *>(
+              residual + static_cast<std::size_t>(gm_1) * N + gn));
+        }
+      }
+    }
+    #pragma unroll
+    for (int ni = 0; ni < 4; ++ni) {
+      const int ln = warp_n * 32 + ni * 8 + t * 2;
+      const int gn = block_n + ln;
+      const float ws0 = s_ws[ln + 0];
+      const float ws1 = s_ws[ln + 1];
+      if (gm_0 < M) {
+        float v0 = __int2float_rn(acc[mi][ni][0]) * (as0 * ws0);
+        float v1 = __int2float_rn(acc[mi][ni][1]) * (as0 * ws1);
+        if constexpr (HAS_BIAS) {
+          v0 += s_bias[ln + 0];
+          v1 += s_bias[ln + 1];
+        }
+        if constexpr (HAS_RESIDUAL) {
+          const float2 r = __bfloat1622float2(r0[ni]);
+          if constexpr (HAS_RES_GATE) {
+            v0 = __fmaf_rn(v0, s_gate[ln + 0], r.x);
+            v1 = __fmaf_rn(v1, s_gate[ln + 1], r.y);
+          } else {
+            v0 += r.x;
+            v1 += r.y;
+          }
+        }
+        *reinterpret_cast<__nv_bfloat162 *>(
+            Out + static_cast<std::size_t>(gm_0) * N + gn) =
+            __floats2bfloat162_rn(v0, v1);
+      }
+      if (gm_1 < M) {
+        float v0 = __int2float_rn(acc[mi][ni][2]) * (as1 * ws0);
+        float v1 = __int2float_rn(acc[mi][ni][3]) * (as1 * ws1);
+        if constexpr (HAS_BIAS) {
+          v0 += s_bias[ln + 0];
+          v1 += s_bias[ln + 1];
+        }
+        if constexpr (HAS_RESIDUAL) {
+          const float2 r = __bfloat1622float2(r1[ni]);
+          if constexpr (HAS_RES_GATE) {
+            v0 = __fmaf_rn(v0, s_gate[ln + 0], r.x);
+            v1 = __fmaf_rn(v1, s_gate[ln + 1], r.y);
+          } else {
+            v0 += r.x;
+            v1 += r.y;
+          }
+        }
+        *reinterpret_cast<__nv_bfloat162 *>(
+            Out + static_cast<std::size_t>(gm_1) * N + gn) =
+            __floats2bfloat162_rn(v0, v1);
+      }
+    }
+  }
   }
 }
 
@@ -1505,22 +1885,32 @@ __global__ __launch_bounds__(128, 3) void int8_gemm_32x128x64_kernel(
 // - Double-buffered fragments with ldmatrix + cp.async interleaved inside MMAs
 // - 100% coalesced 128B (uint4) SMEM-staged bit-exact FP32 epilogue
 // Beats raw cuBLAS INT8 on SM86 across all MOSS-Image DiT shapes (183–220 TOPS).
+// - SM86/89/120 (100 KiB/SM): STAGES=3 (72 KiB dynamic SMEM)
+// - SM80        (164 KiB/SM): STAGES=4 (96 KiB dynamic SMEM, 96 KiB L1 left)
 template <bool HAS_BIAS, bool HAS_RESIDUAL, bool HAS_RES_GATE,
-          bool HAS_3SEG_GATE = false>
+          bool HAS_3SEG_GATE = false, int SWIZZLE_M = 8, int STAGES = 3>
 __global__ __launch_bounds__(256, 1) void int8_gemm_256x128x64_kernel(
     const std::int8_t *__restrict__ A, const float *__restrict__ A_scales,
     const std::int8_t *__restrict__ W, const float *__restrict__ W_scales,
     const __nv_bfloat16 *__restrict__ bias,
     const __nv_bfloat16 *__restrict__ residual,
     const __nv_bfloat16 *__restrict__ res_gate,
-    __nv_bfloat16 *__restrict__ Out, int M, int N, int K, int seg1 = 0,
-    int seg2 = 0, int gate_offset = 0, int row_offset = 0,
+    __nv_bfloat16 *__restrict__ Out, int M, int N, int K,
+    int seg1 = 0, int seg2 = 0, int gate_offset = 0, int row_offset = 0,
     const std::uint8_t *__restrict__ row_mod_ids = nullptr) {
+  static_assert(STAGES == 3 || STAGES == 4, "STAGES must be 3 or 4");
+#if defined(__CUDA_ARCH__)
+  constexpr bool kEnableStage =
+      (STAGES == 4) ? (__CUDA_ARCH__ == 800) : (__CUDA_ARCH__ != 800);
+#else
+  constexpr bool kEnableStage = true;
+#endif
+  if constexpr (!kEnableStage) {
+    return;
+  } else {
   constexpr int BM = 256;
   constexpr int BN = 128;
   constexpr int BK = 64;
-  constexpr int STAGES = 3;
-  constexpr int SWIZZLE_M = 8;
 
   extern __shared__ uint4 smem[];
   auto sA = reinterpret_cast<uint4(*)[BM][4]>(smem);
@@ -1529,13 +1919,20 @@ __global__ __launch_bounds__(256, 1) void int8_gemm_256x128x64_kernel(
   const int num_m_tiles = (M + BM - 1) / BM;
   const int num_n_tiles = N / BN;
   const int lin = static_cast<int>(blockIdx.x);
-  const int tiles_per_group = SWIZZLE_M * num_n_tiles;
-  const int group_id = lin / tiles_per_group;
-  const int first_m = group_id * SWIZZLE_M;
-  const int group_m = min(SWIZZLE_M, num_m_tiles - first_m);
-  const int in_group = lin - group_id * tiles_per_group;
-  const int tile_m = first_m + (in_group % group_m);
-  const int tile_n = in_group / group_m;
+  int tile_m = 0;
+  int tile_n = 0;
+  if constexpr (SWIZZLE_M <= 1) {
+    tile_m = lin / num_n_tiles;
+    tile_n = lin - tile_m * num_n_tiles;
+  } else {
+    const int tiles_per_group = SWIZZLE_M * num_n_tiles;
+    const int group_id = lin / tiles_per_group;
+    const int first_m = group_id * SWIZZLE_M;
+    const int group_m = min(SWIZZLE_M, num_m_tiles - first_m);
+    const int in_group = lin - group_id * tiles_per_group;
+    tile_m = first_m + (in_group % group_m);
+    tile_n = in_group / group_m;
+  }
 
   const int block_m = tile_m * BM;
   const int block_n = tile_n * BN;
@@ -1598,10 +1995,23 @@ __global__ __launch_bounds__(256, 1) void int8_gemm_256x128x64_kernel(
   if (num_k_tiles > 1) {
     issue_all(1);
   }
-  if (num_k_tiles > 1) {
-    cp_async_wait<1>();
-  } else if (num_k_tiles == 1) {
-    cp_async_wait<0>();
+  if constexpr (STAGES == 4) {
+    if (num_k_tiles > 2) {
+      issue_all(2);
+    }
+    if (num_k_tiles > 2) {
+      cp_async_wait<2>();
+    } else if (num_k_tiles > 1) {
+      cp_async_wait<1>();
+    } else if (num_k_tiles == 1) {
+      cp_async_wait<0>();
+    }
+  } else {
+    if (num_k_tiles > 1) {
+      cp_async_wait<1>();
+    } else if (num_k_tiles == 1) {
+      cp_async_wait<0>();
+    }
   }
   __syncthreads();
 
@@ -1644,6 +2054,7 @@ __global__ __launch_bounds__(256, 1) void int8_gemm_256x128x64_kernel(
   }
 
   auto step_stage = [&]<int ST_CUR, int ST_NXT, int ST_PF>(bool do_pf,
+                                                           bool has_2ahead,
                                                            bool has_nxt) {
     #pragma unroll
     for (int nb = 0; nb < 4; ++nb) {
@@ -1687,10 +2098,20 @@ __global__ __launch_bounds__(256, 1) void int8_gemm_256x128x64_kernel(
       gB1 += BK;
     }
     if (has_nxt) {
-      if (do_pf) {
-        cp_async_wait<1>();
+      if constexpr (STAGES == 4) {
+        if (do_pf) {
+          cp_async_wait<2>();
+        } else if (has_2ahead) {
+          cp_async_wait<1>();
+        } else {
+          cp_async_wait<0>();
+        }
       } else {
-        cp_async_wait<0>();
+        if (do_pf) {
+          cp_async_wait<1>();
+        } else {
+          cp_async_wait<0>();
+        }
       }
       __syncthreads();
     }
@@ -1718,24 +2139,52 @@ __global__ __launch_bounds__(256, 1) void int8_gemm_256x128x64_kernel(
   };
 
   int kt = 0;
-  for (; kt + 5 <= num_k_tiles; kt += 3) {
-    step_stage.template operator()<0, 1, 2>(true, true);
-    step_stage.template operator()<1, 2, 0>(true, true);
-    step_stage.template operator()<2, 0, 1>(true, true);
-  }
-  int rem_st = 0;
-  for (; kt < num_k_tiles; ++kt) {
-    const bool dp = (kt + 2 < num_k_tiles);
-    const bool hn = (kt + 1 < num_k_tiles);
-    if (rem_st == 0) {
-      step_stage.template operator()<0, 1, 2>(dp, hn);
-      rem_st = 1;
-    } else if (rem_st == 1) {
-      step_stage.template operator()<1, 2, 0>(dp, hn);
-      rem_st = 2;
-    } else {
-      step_stage.template operator()<2, 0, 1>(dp, hn);
-      rem_st = 0;
+  if constexpr (STAGES == 4) {
+    for (; kt + 7 <= num_k_tiles; kt += 4) {
+      step_stage.template operator()<0, 1, 3>(true, true, true);
+      step_stage.template operator()<1, 2, 0>(true, true, true);
+      step_stage.template operator()<2, 3, 1>(true, true, true);
+      step_stage.template operator()<3, 0, 2>(true, true, true);
+    }
+    int rem_st = 0;
+    for (; kt < num_k_tiles; ++kt) {
+      const bool dp = (kt + 3 < num_k_tiles);
+      const bool h2 = (kt + 2 < num_k_tiles);
+      const bool hn = (kt + 1 < num_k_tiles);
+      if (rem_st == 0) {
+        step_stage.template operator()<0, 1, 3>(dp, h2, hn);
+        rem_st = 1;
+      } else if (rem_st == 1) {
+        step_stage.template operator()<1, 2, 0>(dp, h2, hn);
+        rem_st = 2;
+      } else if (rem_st == 2) {
+        step_stage.template operator()<2, 3, 1>(dp, h2, hn);
+        rem_st = 3;
+      } else {
+        step_stage.template operator()<3, 0, 2>(dp, h2, hn);
+        rem_st = 0;
+      }
+    }
+  } else {
+    for (; kt + 5 <= num_k_tiles; kt += 3) {
+      step_stage.template operator()<0, 1, 2>(true, true, true);
+      step_stage.template operator()<1, 2, 0>(true, true, true);
+      step_stage.template operator()<2, 0, 1>(true, true, true);
+    }
+    int rem_st = 0;
+    for (; kt < num_k_tiles; ++kt) {
+      const bool dp = (kt + 2 < num_k_tiles);
+      const bool hn = (kt + 1 < num_k_tiles);
+      if (rem_st == 0) {
+        step_stage.template operator()<0, 1, 2>(dp, dp, hn);
+        rem_st = 1;
+      } else if (rem_st == 1) {
+        step_stage.template operator()<1, 2, 0>(dp, dp, hn);
+        rem_st = 2;
+      } else {
+        step_stage.template operator()<2, 0, 1>(dp, dp, hn);
+        rem_st = 0;
+      }
     }
   }
   __syncthreads();
@@ -1938,37 +2387,93 @@ __global__ __launch_bounds__(256, 1) void int8_gemm_256x128x64_kernel(
       __syncthreads();
     }
   }
+  }
+}
+
+template <typename Fn>
+inline void dispatch_int8_swizzle(int sw, Fn &&fn) {
+  if (sw <= 1) {
+    fn.template operator()<1>();
+  } else if (sw <= 4) {
+    fn.template operator()<4>();
+  } else if (sw <= 8) {
+    fn.template operator()<8>();
+  } else {
+    fn.template operator()<16>();
+  }
+}
+
+template <typename Fn>
+inline void dispatch_int8_stages(Fn &&fn) {
+#if defined(MDIT_HAS_SM80) && MDIT_HAS_SM80
+  if (current_device_profile().max_smem_per_mp >= 160 * 1024) {
+    fn.template operator()<4>();
+    return;
+  }
+#endif
+  fn.template operator()<3>();
 }
 
 template <bool HAS_BIAS, bool HAS_RESIDUAL, bool HAS_RES_GATE>
-void dispatch_int8_gemm(cudaStream_t stream, const std::int8_t *a_i8,
-                        const float *a_scales, const std::int8_t *w_i8,
-                        const float *w_scales, const __nv_bfloat16 *bias,
-                        const __nv_bfloat16 *residual,
-                        const __nv_bfloat16 *res_gate, __nv_bfloat16 *out_bf16,
-                        int m, int n, int k) {
-  if (m >= 512 && (n & 127) == 0 && ((m + 255) / 256) * (n / 128) >= 68) {
-    constexpr int SMEM_BYTES = 72 * 1024;
-    constexpr auto fn =
-        int8_gemm_256x128x64_kernel<HAS_BIAS, HAS_RESIDUAL, HAS_RES_GATE>;
-    ensure_dynamic_shared_int8<fn, SMEM_BYTES>();
+void launch_int8_gemm_cfg(cudaStream_t stream, Int8GemmConfig cfg,
+                          const std::int8_t *a_i8, const float *a_scales,
+                          const std::int8_t *w_i8, const float *w_scales,
+                          const __nv_bfloat16 *bias,
+                          const __nv_bfloat16 *residual,
+                          const __nv_bfloat16 *res_gate,
+                          __nv_bfloat16 *out_bf16, int m, int n, int k) {
+  const int sw = std::max<int>(1, static_cast<int>(cfg.swizzle_m));
+  if (cfg.tile == Int8GemmTile::TILE_256x128x64 && (n & 127) == 0) {
     const int num_m = (m + 255) / 256;
     const int num_n = n / 128;
-    fn<<<num_m * num_n, 256, SMEM_BYTES, stream>>>(a_i8, a_scales, w_i8,
-                                                   w_scales, bias, residual,
-                                                   res_gate, out_bf16, m, n, k,
-                                                   0, 0, 0, 0, nullptr);
+    dispatch_int8_stages([&]<int ST>() {
+      constexpr int SMEM_BYTES = ST * 24 * 1024;
+      dispatch_int8_swizzle(sw, [&]<int SW>() {
+        constexpr auto fn =
+            int8_gemm_256x128x64_kernel<HAS_BIAS, HAS_RESIDUAL, HAS_RES_GATE,
+                                        false, SW, ST>;
+        ensure_dynamic_shared_int8<fn, SMEM_BYTES>();
+        fn<<<num_m * num_n, 256, SMEM_BYTES, stream>>>(
+            a_i8, a_scales, w_i8, w_scales, bias, residual, res_gate, out_bf16,
+            m, n, k, 0, 0, 0, 0, nullptr);
+      });
+    });
     check_cuda(cudaPeekAtLastError(), "Launch int8_gemm_256x128x64_kernel");
-  } else if (m >= 96 && (n & 127) == 0) {
-    constexpr auto fn =
-        int8_gemm_128x128x64_kernel<HAS_BIAS, HAS_RESIDUAL, HAS_RES_GATE>;
-    ensure_max_shared_int8<fn>();
+  } else if (cfg.tile == Int8GemmTile::TILE_128x128x64 && (n & 127) == 0) {
     const int num_m = (m + 127) / 128;
     const int num_n = n / 128;
-    fn<<<num_m * num_n, 256, 0, stream>>>(a_i8, a_scales, w_i8, w_scales, bias,
-                                          residual, res_gate, out_bf16, m, n,
-                                          k);
+    dispatch_int8_stages([&]<int ST>() {
+      constexpr int SMEM_BYTES = ST * 16 * 1024;
+      dispatch_int8_swizzle(sw, [&]<int SW>() {
+        constexpr auto fn =
+            int8_gemm_128x128x64_kernel<HAS_BIAS, HAS_RESIDUAL, HAS_RES_GATE,
+                                        false, SW, ST>;
+        if constexpr (SMEM_BYTES > 48 * 1024) {
+          ensure_dynamic_shared_int8<fn, SMEM_BYTES>();
+        } else {
+          ensure_max_shared_int8<fn>();
+        }
+        fn<<<num_m * num_n, 256, SMEM_BYTES, stream>>>(
+            a_i8, a_scales, w_i8, w_scales, bias, residual, res_gate, out_bf16,
+            m, n, k, 0, 0, 0, 0, nullptr);
+      });
+    });
     check_cuda(cudaPeekAtLastError(), "Launch int8_gemm_128x128x64_kernel");
+  } else if (cfg.tile == Int8GemmTile::TILE_128x64x64 && (n & 63) == 0) {
+    const int num_m = (m + 127) / 128;
+    const int num_n = n / 64;
+    dispatch_int8_stages([&]<int ST>() {
+      dispatch_int8_swizzle(sw, [&]<int SW>() {
+        constexpr auto fn =
+            int8_gemm_128x64x64_kernel<HAS_BIAS, HAS_RESIDUAL, HAS_RES_GATE, SW,
+                                       ST>;
+        ensure_max_shared_int8<fn>();
+        fn<<<num_m * num_n, 128, 0, stream>>>(a_i8, a_scales, w_i8, w_scales,
+                                              bias, residual, res_gate,
+                                              out_bf16, m, n, k);
+      });
+    });
+    check_cuda(cudaPeekAtLastError(), "Launch int8_gemm_128x64x64_kernel");
   } else {
     constexpr auto fn =
         int8_gemm_32x128x64_kernel<HAS_BIAS, HAS_RESIDUAL, HAS_RES_GATE>;
@@ -1978,6 +2483,69 @@ void dispatch_int8_gemm(cudaStream_t stream, const std::int8_t *a_i8,
     fn<<<grid, 128, 0, stream>>>(a_i8, a_scales, w_i8, w_scales, bias, residual,
                                  res_gate, out_bf16, m, n, k);
     check_cuda(cudaPeekAtLastError(), "Launch int8_gemm_32x128x64_kernel");
+  }
+}
+
+template <bool HAS_BIAS, bool HAS_RESIDUAL, bool HAS_RES_GATE>
+void dispatch_int8_gemm(cudaStream_t stream, const std::int8_t *a_i8,
+                        const float *a_scales, const std::int8_t *w_i8,
+                        const float *w_scales, const __nv_bfloat16 *bias,
+                        const __nv_bfloat16 *residual,
+                        const __nv_bfloat16 *res_gate, __nv_bfloat16 *out_bf16,
+                        int m, int n, int k) {
+  constexpr std::uint32_t kFlags =
+      (HAS_BIAS ? 1U : 0U) | (HAS_RESIDUAL ? 2U : 0U) | (HAS_RES_GATE ? 4U : 0U);
+  const Int8GemmConfig cfg = autotune_select_int8_gemm(m, n, k, kFlags, stream);
+  launch_int8_gemm_cfg<HAS_BIAS, HAS_RESIDUAL, HAS_RES_GATE>(
+      stream, cfg, a_i8, a_scales, w_i8, w_scales, bias, residual, res_gate,
+      out_bf16, m, n, k);
+}
+
+void launch_int8_gemm_3seg_cfg(
+    cudaStream_t stream, Int8GemmConfig cfg, const std::int8_t *a_i8,
+    const float *a_scales, const std::int8_t *w_i8, const float *w_scales,
+    __nv_bfloat16 *residual_io, const __nv_bfloat16 *mod_5seg, int seg1,
+    int seg2, int gate_offset, int row_offset, int m, int n, int k,
+    const std::uint8_t *row_mod_ids) {
+  const int sw = std::max<int>(1, static_cast<int>(cfg.swizzle_m));
+  if (cfg.tile == Int8GemmTile::TILE_256x128x64) {
+    const int num_m = (m + 255) / 256;
+    const int num_n = n / 128;
+    dispatch_int8_stages([&]<int ST>() {
+      constexpr int SMEM_BYTES = ST * 24 * 1024;
+      dispatch_int8_swizzle(sw, [&]<int SW>() {
+        constexpr auto fn =
+            int8_gemm_256x128x64_kernel<false, true, true, true, SW, ST>;
+        ensure_dynamic_shared_int8<fn, SMEM_BYTES>();
+        fn<<<num_m * num_n, 256, SMEM_BYTES, stream>>>(
+            a_i8, a_scales, w_i8, w_scales, nullptr, residual_io, mod_5seg,
+            residual_io, m, n, k, seg1, seg2, gate_offset, row_offset,
+            row_mod_ids);
+      });
+    });
+    check_cuda(cudaPeekAtLastError(),
+               "Launch int8_gemm_256x128x64_kernel (3seg gated residual)");
+  } else {
+    const int num_m = (m + 127) / 128;
+    const int num_n = n / 128;
+    dispatch_int8_stages([&]<int ST>() {
+      constexpr int SMEM_BYTES = ST * 16 * 1024;
+      dispatch_int8_swizzle(sw, [&]<int SW>() {
+        constexpr auto fn =
+            int8_gemm_128x128x64_kernel<false, true, true, true, SW, ST>;
+        if constexpr (SMEM_BYTES > 48 * 1024) {
+          ensure_dynamic_shared_int8<fn, SMEM_BYTES>();
+        } else {
+          ensure_max_shared_int8<fn>();
+        }
+        fn<<<num_m * num_n, 256, SMEM_BYTES, stream>>>(
+            a_i8, a_scales, w_i8, w_scales, nullptr, residual_io, mod_5seg,
+            residual_io, m, n, k, seg1, seg2, gate_offset, row_offset,
+            row_mod_ids);
+      });
+    });
+    check_cuda(cudaPeekAtLastError(),
+               "Launch int8_gemm_128x128x64_kernel (3seg gated residual)");
   }
 }
 
@@ -2054,17 +2622,10 @@ void int8_gemm_3seg_gated_residual(
     throw std::invalid_argument(
         "int8_gemm_3seg_gated_residual requires K % 64 == 0 and N % 128 == 0");
   }
-  constexpr int SMEM_BYTES = 72 * 1024;
-  constexpr auto fn =
-      int8_gemm_256x128x64_kernel<false, true, true, true>;
-  ensure_dynamic_shared_int8<fn, SMEM_BYTES>();
-  const int num_m = (m + 255) / 256;
-  const int num_n = n / 128;
-  fn<<<num_m * num_n, 256, SMEM_BYTES, stream>>>(
-      a_i8, a_scales, w_i8, w_scales, nullptr, residual_io, mod_5seg,
-      residual_io, m, n, k, seg1, seg2, gate_offset, row_offset, row_mod_ids);
-  check_cuda(cudaPeekAtLastError(),
-             "Launch int8_gemm_256x128x64_kernel (3seg gated residual)");
+  const Int8GemmConfig cfg = autotune_select_int8_gemm(m, n, k, 8U, stream);
+  launch_int8_gemm_3seg_cfg(stream, cfg, a_i8, a_scales, w_i8, w_scales,
+                            residual_io, mod_5seg, seg1, seg2, gate_offset,
+                            row_offset, m, n, k, row_mod_ids);
 }
 
 void convrot256_quant_rows(cudaStream_t stream, const __nv_bfloat16 *x_bf16,
@@ -2189,6 +2750,185 @@ void int8_gemm(cudaStream_t stream, const std::int8_t *a_i8,
                                          bias, residual, res_gate, out_bf16, m,
                                          n, k);
   }
+}
+
+void benchmark_int8_gemm_candidates(DeviceId device, int m, int n, int k,
+                                    std::uint32_t flags, int warmup, int iters,
+                                    Int8GemmConfig &out_best, float &out_best_ms,
+                                    float &out_baseline_ms) {
+  DeviceGuard guard(device);
+  const DeviceProfile &prof = query_device_profile(device);
+  Stream stream(device);
+
+  const bool is_3seg = (flags & 8U) != 0U;
+  const bool has_bias = !is_3seg && ((flags & 1U) != 0U);
+  const bool has_res = is_3seg || ((flags & 2U) != 0U);
+  const bool has_gate = !is_3seg && has_res && ((flags & 4U) != 0U);
+
+  DeviceBuffer<std::int8_t> d_a(device, static_cast<std::size_t>(m) * k);
+  DeviceBuffer<float> d_as(device, static_cast<std::size_t>(m));
+  DeviceBuffer<std::int8_t> d_w(device, static_cast<std::size_t>(n) * k);
+  DeviceBuffer<float> d_ws(device, static_cast<std::size_t>(n));
+  DeviceBuffer<__nv_bfloat16> d_out(device, static_cast<std::size_t>(m) * n);
+  DeviceBuffer<__nv_bfloat16> d_bias;
+  DeviceBuffer<__nv_bfloat16> d_res;
+  DeviceBuffer<__nv_bfloat16> d_gate;
+
+  check_cuda(cudaMemsetAsync(d_a.data(), 1, d_a.bytes(), stream.get()),
+             "Init bench INT8 A");
+  check_cuda(cudaMemsetAsync(d_w.data(), 1, d_w.bytes(), stream.get()),
+             "Init bench INT8 W");
+  check_cuda(cudaMemsetAsync(d_as.data(), 0, d_as.bytes(), stream.get()),
+             "Init bench INT8 A scales");
+  check_cuda(cudaMemsetAsync(d_ws.data(), 0, d_ws.bytes(), stream.get()),
+             "Init bench INT8 W scales");
+  check_cuda(cudaMemsetAsync(d_out.data(), 0, d_out.bytes(), stream.get()),
+             "Init bench INT8 Out");
+  if (has_bias) {
+    d_bias = DeviceBuffer<__nv_bfloat16>(device, static_cast<std::size_t>(n));
+    check_cuda(cudaMemsetAsync(d_bias.data(), 0, d_bias.bytes(), stream.get()),
+               "Init bench INT8 bias");
+  }
+  if (has_res && !is_3seg) {
+    d_res =
+        DeviceBuffer<__nv_bfloat16>(device, static_cast<std::size_t>(m) * n);
+    check_cuda(cudaMemsetAsync(d_res.data(), 0, d_res.bytes(), stream.get()),
+               "Init bench INT8 residual");
+  }
+  if (is_3seg) {
+    d_gate = DeviceBuffer<__nv_bfloat16>(device,
+                                         static_cast<std::size_t>(5 * 6) * n);
+    check_cuda(cudaMemsetAsync(d_gate.data(), 0, d_gate.bytes(), stream.get()),
+               "Init bench INT8 3seg mod");
+  } else if (has_gate) {
+    d_gate = DeviceBuffer<__nv_bfloat16>(device, static_cast<std::size_t>(n));
+    check_cuda(cudaMemsetAsync(d_gate.data(), 0, d_gate.bytes(), stream.get()),
+               "Init bench INT8 gate");
+  }
+
+  auto run_once = [&](Int8GemmConfig cfg) {
+    if (is_3seg) {
+      launch_int8_gemm_3seg_cfg(stream.get(), cfg, d_a.data(), d_as.data(),
+                                d_w.data(), d_ws.data(), d_out.data(),
+                                d_gate.data(), m / 4, m / 2, 0, 0, m, n, k,
+                                nullptr);
+    } else if (!has_bias && !has_res) {
+      launch_int8_gemm_cfg<false, false, false>(
+          stream.get(), cfg, d_a.data(), d_as.data(), d_w.data(), d_ws.data(),
+          nullptr, nullptr, nullptr, d_out.data(), m, n, k);
+    } else if (has_bias && !has_res) {
+      launch_int8_gemm_cfg<true, false, false>(
+          stream.get(), cfg, d_a.data(), d_as.data(), d_w.data(), d_ws.data(),
+          d_bias.data(), nullptr, nullptr, d_out.data(), m, n, k);
+    } else if (!has_bias && has_res && !has_gate) {
+      launch_int8_gemm_cfg<false, true, false>(
+          stream.get(), cfg, d_a.data(), d_as.data(), d_w.data(), d_ws.data(),
+          nullptr, d_res.data(), nullptr, d_out.data(), m, n, k);
+    } else if (!has_bias && has_res && has_gate) {
+      launch_int8_gemm_cfg<false, true, true>(
+          stream.get(), cfg, d_a.data(), d_as.data(), d_w.data(), d_ws.data(),
+          nullptr, d_res.data(), d_gate.data(), d_out.data(), m, n, k);
+    } else if (has_bias && has_res && !has_gate) {
+      launch_int8_gemm_cfg<true, true, false>(
+          stream.get(), cfg, d_a.data(), d_as.data(), d_w.data(), d_ws.data(),
+          d_bias.data(), d_res.data(), nullptr, d_out.data(), m, n, k);
+    } else {
+      launch_int8_gemm_cfg<true, true, true>(
+          stream.get(), cfg, d_a.data(), d_as.data(), d_w.data(), d_ws.data(),
+          d_bias.data(), d_res.data(), d_gate.data(), d_out.data(), m, n, k);
+    }
+  };
+
+  std::vector<Int8GemmConfig> candidates;
+  const std::array<std::uint8_t, 4> swizzles = {1, 4, 8, 16};
+  auto push_tile = [&](Int8GemmTile tile, int bm) {
+    const int tm = (m + bm - 1) / bm;
+    for (std::uint8_t sw : swizzles) {
+      if (sw > 1 && static_cast<int>(sw) > tm * 2) {
+        continue;
+      }
+      candidates.push_back(Int8GemmConfig{tile, sw});
+    }
+  };
+
+  if (is_3seg) {
+    if ((n & 127) == 0) {
+      push_tile(Int8GemmTile::TILE_128x128x64, 128);
+      if (prof.max_smem_per_block_optin >= 72 * 1024) {
+        push_tile(Int8GemmTile::TILE_256x128x64, 256);
+      }
+    }
+  } else {
+    if (m <= 256) {
+      candidates.push_back(Int8GemmConfig{Int8GemmTile::TILE_32x128x64, 1});
+    }
+    if ((n & 63) == 0) {
+      push_tile(Int8GemmTile::TILE_128x64x64, 128);
+    }
+    if ((n & 127) == 0) {
+      push_tile(Int8GemmTile::TILE_128x128x64, 128);
+      if (m >= 256 && prof.max_smem_per_block_optin >= 72 * 1024) {
+        push_tile(Int8GemmTile::TILE_256x128x64, 256);
+      }
+    }
+  }
+  if (candidates.empty()) {
+    candidates.push_back(heuristic_int8_gemm(prof, m, n, k, flags));
+  }
+
+  const Int8GemmConfig base_cfg = heuristic_int8_gemm(prof, m, n, k, flags);
+  cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+  check_cuda(cudaEventCreate(&ev0), "Create tune ev0");
+  check_cuda(cudaEventCreate(&ev1), "Create tune ev1");
+
+  auto measure = [&](Int8GemmConfig cfg) -> float {
+    for (int w = 0; w < warmup; ++w) {
+      run_once(cfg);
+    }
+    stream.synchronize();
+    std::vector<float> samples;
+    samples.reserve(static_cast<std::size_t>(iters));
+    for (int it = 0; it < iters; ++it) {
+      check_cuda(cudaEventRecord(ev0, stream.get()), "Record tune ev0");
+      run_once(cfg);
+      check_cuda(cudaEventRecord(ev1, stream.get()), "Record tune ev1");
+      check_cuda(cudaEventSynchronize(ev1), "Sync tune ev1");
+      float ms = 0.0F;
+      check_cuda(cudaEventElapsedTime(&ms, ev0, ev1), "Elapsed tune time");
+      samples.push_back(ms);
+    }
+    std::sort(samples.begin(), samples.end());
+    return samples[samples.size() / 2];
+  };
+
+  float best_ms = 1.0e30F;
+  float base_ms = -1.0F;
+  Int8GemmConfig best_cfg = base_cfg;
+
+  for (const auto &cfg : candidates) {
+    const float ms = measure(cfg);
+    if (cfg.tile == base_cfg.tile && cfg.swizzle_m == base_cfg.swizzle_m) {
+      base_ms = ms;
+    }
+    if (ms < best_ms) {
+      best_ms = ms;
+      best_cfg = cfg;
+    }
+  }
+  if (base_ms < 0.0F) {
+    base_ms = measure(base_cfg);
+    if (base_ms < best_ms) {
+      best_ms = base_ms;
+      best_cfg = base_cfg;
+    }
+  }
+
+  (void)cudaEventDestroy(ev0);
+  (void)cudaEventDestroy(ev1);
+
+  out_best = best_cfg;
+  out_best_ms = best_ms;
+  out_baseline_ms = base_ms;
 }
 
 } // namespace mdit::gpu

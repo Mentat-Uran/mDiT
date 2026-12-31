@@ -1,5 +1,6 @@
 #include "cuda/arch/sm120/mma.cuh"
 #include "cuda/attention.hpp"
+#include "cuda/autotune.hpp"
 #include "cuda/runtime.hpp"
 
 #include <cuda_fp16.h>
@@ -1192,8 +1193,11 @@ void compute_v_head_scales(const __nv_bfloat16 *v_bf16, float *v_sc,
     check_cuda(cudaMemsetAsync(v_sc, 0, sc_bytes, stream),
                "Zero V_head_sc before reduction");
   }
+  const AttentionConfig cfg =
+      autotune_select_attention(kv_tokens, kv_tokens, num_kv_heads, 0U, stream);
+  const int max_red = std::max(1, static_cast<int>(cfg.v_red_blocks));
   const int chunks = (kv_tokens + 63) / 64;
-  const int red_blocks = (chunks < 1) ? 1 : ((chunks > 32) ? 32 : chunks);
+  const int red_blocks = (chunks < 1) ? 1 : ((chunks > max_red) ? max_red : chunks);
   const dim3 grid(static_cast<unsigned>(red_blocks),
                   static_cast<unsigned>(num_kv_heads),
                   static_cast<unsigned>(batch));
