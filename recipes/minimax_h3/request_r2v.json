@@ -1,0 +1,33 @@
+{
+  "recipe": "minimax_h3/r2v",
+  "residency": "stage_partitioned",
+  "models": {
+    "text_encoder": "text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+    "dit": "diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+    "video_vae": "vae/minimax_h3_sol_vae_int8_convrot.safetensors",
+    "audio_vae": "vae/minimax_h3_audio_vae_fp32.safetensors",
+    "latent_upscaler": "latent_upscale_models/minimax_h3_latent_upscaler_3d_v1_bf16.safetensors",
+    "loras": [
+      {
+        "path": "loras/minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors",
+        "strength": 1.0
+      }
+    ]
+  },
+  "params": {
+    "prompt": "The character from <Picture 1> walks through a sunlit Japanese garden, gently smiling toward the camera with natural breeze and birdsong.",
+    "ref_images": [],
+    "ref_videos": [],
+    "ref_audios": [],
+    "use_ref_video_audio": true,
+    "ref_image_size": "match",
+    "width": 854,
+    "height": 480,
+    "duration_sec": 3.0,
+    "fps": "24",
+    "steps": 4,
+    "sampler": "res_multistep",
+    "upscale_factor": 1.0,
+    "seed": 42
+  }
+}

@@ -95,7 +95,12 @@ export function SchemaField({
     );
   }
 
-  if (field.widget === "image" || field.widget === "image_list") {
+  if (
+    field.widget === "image" ||
+    field.widget === "image_list" ||
+    field.widget === "video_list" ||
+    field.widget === "audio_list"
+  ) {
     return (
       <div className={styles.fieldBlock}>
         {renderLabel()}

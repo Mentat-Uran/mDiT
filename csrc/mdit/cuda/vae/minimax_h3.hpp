@@ -167,4 +167,40 @@ void minimax_h3_f32_scale_inplace(cudaStream_t stream, float *dst, float scale,
 void minimax_h3_f32_clamp_inplace(cudaStream_t stream, float *dst, float lo,
                                   float hi, std::size_t count);
 
+// ============================================================================
+// MiniMax H3 Audio VAE Encoder (DAC + CausalAttention AttnProjection, FP32)
+// ============================================================================
+
+// Snake1d in-place on [B, C, L]: x += (1 / (alpha[c] + 1e-9)) * sin(alpha[c] * x)^2.
+void minimax_h3_snake1d_inplace_f32(cudaStream_t stream, float *x_bcl,
+                                    const float *alpha_c, int batch,
+                                    int channels, int length);
+
+// FP32 LayerNorm on [rows, cols] with affine weight + bias.
+void minimax_h3_layernorm_f32(cudaStream_t stream, const float *x,
+                              const float *weight, const float *bias,
+                              float *out, int rows, int cols, float eps);
+
+// Causal self-attention on qkv [B, T, 3 * 8 * 256] FP32 -> mean over 8 heads
+// -> adaptive_avg_pool1d(256 -> 32) -> out [B, T, 32] FP32.
+void minimax_h3_audio_causal_attn_pool_f32(cudaStream_t stream,
+                                           const float *qkv_bt3hd,
+                                           float *out_bt32, int batch,
+                                           int seq_len);
+
+// GeGLU (tanh-approx GELU(a) * b) FP32.
+void minimax_h3_geglu_tanh_f32(cudaStream_t stream, const float *a,
+                               const float *b, float *out, std::size_t count);
+
+// Transpose [B, C, L] <-> [B, L, C] FP32.
+void minimax_h3_transpose_bcl_to_blc_f32(cudaStream_t stream, const float *in,
+                                         float *out, int batch, int c, int l);
+void minimax_h3_transpose_blc_to_bcl_f32(cudaStream_t stream, const float *in,
+                                         float *out, int batch, int l, int c);
+
+// Normalize [2, 32, T] FP32 with (z - mean[c]) / std[c] -> [32, 2, T] FP32.
+void minimax_h3_audio_norm_and_pack_f32(cudaStream_t stream, const float *z_2ct,
+                                        const float *mean_c, const float *std_c,
+                                        float *out_c2t, int c, int audio_t);
+
 } // namespace mdit::gpu

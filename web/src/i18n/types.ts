@@ -103,8 +103,12 @@ export interface Messages {
     dropImagePrompt: string;
     replaceImagePrompt: string;
     addReferenceImage: string;
+    addReferenceVideo: string;
+    addReferenceAudio: string;
     pickFromGallery: string;
     uploadedImage: string;
+    uploadedVideo: string;
+    uploadedAudio: string;
     removeImageAria: string;
     resolutionAutoNote: string;
     upscalerSkipped: string;

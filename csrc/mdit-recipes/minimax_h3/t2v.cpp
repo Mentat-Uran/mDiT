@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <stdexcept>
 #include <utility>
 
@@ -193,6 +194,8 @@ T2VResult T2VRecipe::generate(const T2VRequest &req,
   const bool has_first_frame = !req.first_frame_rgb8.empty();
   const bool has_last_frame = !req.last_frame_rgb8.empty();
   const bool has_keyframes = has_first_frame || has_last_frame;
+  const bool has_refs = !req.ref_blocks.empty();
+  const bool has_guides = !req.guides.empty();
   const std::size_t expected_base_rgb =
       static_cast<std::size_t>(req.height) * req.width * 3U;
   if (has_first_frame && req.first_frame_rgb8.size() != expected_base_rgb) {
@@ -211,6 +214,58 @@ T2VResult T2VRecipe::generate(const T2VRequest &req,
       req.last_frame_p2_rgb8.size() != expected_p2_rgb) {
     throw std::invalid_argument("last_frame_p2_rgb8 size mismatch");
   }
+
+  // Build Qwen3-VL visual items in exact ComfyUI order (fl2va images or ref2va refs).
+  std::vector<models::Qwen3VLVisualItem> visuals;
+  if (has_refs) {
+    for (const auto &blk : req.ref_blocks) {
+      if (blk.kind == 0) { // IMAGE
+        visuals.push_back(
+            models::Qwen3VLVisualItem{blk.rgb8, 1, blk.width, blk.height});
+      } else if (blk.kind == 2 || blk.kind == 3) { // VIDEO / VIDEO_AUDIO
+        if (blk.frames < 1 || blk.width <= 0 || blk.height <= 0) {
+          throw std::invalid_argument("Invalid ref_video dimensions/frames");
+        }
+        const std::size_t f_bytes =
+            static_cast<std::size_t>(blk.height) * blk.width * 3U;
+        if (blk.rgb8.size() != static_cast<std::size_t>(blk.frames) * f_bytes) {
+          throw std::invalid_argument("ref_video rgb8 size mismatch");
+        }
+        // Sample at 2 fps (every 12 frames at 24 fps), repeat-pad odd tail,
+        // emit 2-frame temporal patch blocks.
+        std::vector<int> sample_idx;
+        for (int fi = 0; fi < blk.frames; fi += (VIDEO_FPS / 2)) {
+          sample_idx.push_back(fi);
+        }
+        if ((sample_idx.size() & 1U) != 0U) {
+          sample_idx.push_back(sample_idx.back());
+        }
+        for (std::size_t p = 0; p < sample_idx.size(); p += 2) {
+          std::vector<std::uint8_t> pair_rgb(2U * f_bytes);
+          std::memcpy(pair_rgb.data(),
+                      blk.rgb8.data() +
+                          static_cast<std::size_t>(sample_idx[p]) * f_bytes,
+                      f_bytes);
+          std::memcpy(pair_rgb.data() + f_bytes,
+                      blk.rgb8.data() +
+                          static_cast<std::size_t>(sample_idx[p + 1]) * f_bytes,
+                      f_bytes);
+          visuals.push_back(models::Qwen3VLVisualItem{std::move(pair_rgb), 2,
+                                                      blk.width, blk.height});
+        }
+      }
+    }
+  } else {
+    if (has_first_frame) {
+      visuals.push_back(models::Qwen3VLVisualItem{req.first_frame_rgb8, 1,
+                                                  req.width, req.height});
+    }
+    if (has_last_frame) {
+      visuals.push_back(models::Qwen3VLVisualItem{req.last_frame_rgb8, 1,
+                                                  req.width, req.height});
+    }
+  }
+  const bool has_visual_qwen = !visuals.empty();
 
   const std::size_t video_elems =
       static_cast<std::size_t>(24) * lat_t * lat_h * lat_w;
@@ -245,7 +300,7 @@ T2VResult T2VRecipe::generate(const T2VRequest &req,
   std::vector<std::uint8_t> token_tags;
   int eff_txt_len = static_cast<int>(req.token_ids.size());
   {
-    if (!has_keyframes) {
+    if (!has_visual_qwen) {
       if (!prompt_cache_.try_fetch(prompt_key, dev_, stream_.get(),
                                    qwen_hidden)) {
         check_cancel(stream_, is_cancelled, "before text encoder load");
@@ -270,16 +325,6 @@ T2VResult T2VRecipe::generate(const T2VRequest &req,
           models::Qwen3VLConfig::qwen3vl_32b_minimax_h3());
       result.timings.load_text_ms = elapsed_ms(t_load0, Clock::now());
 
-      std::vector<models::Qwen3VLVisualItem> visuals;
-      if (has_first_frame) {
-        visuals.push_back(
-            models::Qwen3VLVisualItem{req.first_frame_rgb8, 1, req.width, req.height});
-      }
-      if (has_last_frame) {
-        visuals.push_back(
-            models::Qwen3VLVisualItem{req.last_frame_rgb8, 1, req.width, req.height});
-      }
-
       check_cancel(stream_, is_cancelled, "before multimodal encode");
       const auto t_enc0 = Clock::now();
       models::Qwen3VLMultimodalOutput mm =
@@ -302,47 +347,197 @@ T2VResult T2VRecipe::generate(const T2VRequest &req,
       }
     }
   }
+  visuals.clear();
   check_cancel(stream_, is_cancelled, "after text encode");
 
   // ---------------------------------------------------------------------------
-  // Stage 1.5 (Optional FL2VA): Encode start/end keyframe images via 3D Causal
-  //            CNN Video VAE Encoder (~140 MB VRAM, freed before DiT)
+  // Stage 1.5 (Optional FL2VA / Ref2VA / AddGuide): Encode visual/audio
+  //            keyframes & references (~140-170 MB VRAM each, freed before DiT)
   // ---------------------------------------------------------------------------
   std::vector<models::MiniMaxH3KeyframeInput> p1_keyframes;
   std::vector<models::MiniMaxH3KeyframeInput> p2_keyframes;
-  if (has_keyframes) {
-    NvtxScope s15_nvtx("Stage1_5::MiniMaxH3VideoVAEEncoder");
-    check_cancel(stream_, is_cancelled, "before keyframe vae encode");
+  std::vector<models::MiniMaxH3RefBlockInput> dit_refs;
+
+  bool need_video_enc = has_keyframes;
+  bool need_audio_enc = false;
+  for (const auto &blk : req.ref_blocks) {
+    if (blk.kind == 0 || blk.kind == 2 || blk.kind == 3) {
+      need_video_enc = true;
+    }
+    if (!blk.audio_pcm_f32.empty() && (blk.kind == 1 || blk.kind == 3)) {
+      need_audio_enc = true;
+    }
+  }
+  for (const auto &g : req.guides) {
+    if (!g.rgb8.empty() && g.frames > 0) {
+      need_video_enc = true;
+    }
+    if (!g.audio_pcm_f32.empty()) {
+      need_audio_enc = true;
+    }
+  }
+
+  if (need_video_enc || need_audio_enc) {
+    NvtxScope s15_nvtx("Stage1_5::MiniMaxH3CondEncoders");
     const auto t_kf0 = Clock::now();
-    models::MiniMaxH3VideoVAEEncoder vae_enc(dev_, stream_.get(),
-                                             cfg_.video_vae_path);
-    auto encode_kf = [&](const std::vector<std::uint8_t> &rgb, int w, int h,
-                         int frame_idx) -> models::MiniMaxH3KeyframeInput {
-      models::MiniMaxH3KeyframeInput kf;
-      kf.resolved_frame_index = frame_idx;
-      kf.video_latent = vae_enc.encode_rgb8(blas_.get(), stream_.get(),
-                                            rgb.data(), 1, h, w, kf.latent_t);
-      return kf;
-    };
-    if (has_first_frame) {
-      p1_keyframes.push_back(
-          encode_kf(req.first_frame_rgb8, req.width, req.height, 0));
-      if (do_pass2 && !req.first_frame_p2_rgb8.empty()) {
-        p2_keyframes.push_back(
-            encode_kf(req.first_frame_p2_rgb8, final_w, final_h, 0));
+
+    if (need_video_enc) {
+      check_cancel(stream_, is_cancelled, "before video cond encode");
+      models::MiniMaxH3VideoVAEEncoder vae_enc(dev_, stream_.get(),
+                                               cfg_.video_vae_path);
+      auto encode_kf = [&](const std::vector<std::uint8_t> &rgb, int frames,
+                           int w, int h,
+                           int frame_idx) -> models::MiniMaxH3KeyframeInput {
+        models::MiniMaxH3KeyframeInput kf;
+        kf.resolved_frame_index = frame_idx;
+        kf.video_latent = vae_enc.encode_rgb8(blas_.get(), stream_.get(),
+                                              rgb.data(), frames, h, w,
+                                              kf.latent_t);
+        return kf;
+      };
+      if (has_first_frame) {
+        p1_keyframes.push_back(
+            encode_kf(req.first_frame_rgb8, 1, req.width, req.height, 0));
+        if (do_pass2 && !req.first_frame_p2_rgb8.empty()) {
+          p2_keyframes.push_back(
+              encode_kf(req.first_frame_p2_rgb8, 1, final_w, final_h, 0));
+        }
+      }
+      if (has_last_frame) {
+        p1_keyframes.push_back(encode_kf(req.last_frame_rgb8, 1, req.width,
+                                         req.height, aligned_frames - 1));
+        if (do_pass2 && !req.last_frame_p2_rgb8.empty()) {
+          p2_keyframes.push_back(encode_kf(req.last_frame_p2_rgb8, 1, final_w,
+                                           final_h, aligned_frames - 1));
+        }
+      }
+      for (const auto &g : req.guides) {
+        const int ridx =
+            (g.frame_idx >= 0) ? g.frame_idx : (aligned_frames + g.frame_idx);
+        if (ridx < 0 || ridx >= aligned_frames) {
+          throw std::invalid_argument(
+              "MiniMaxH3 guide frame_idx out of range");
+        }
+        models::MiniMaxH3KeyframeInput kf1;
+        kf1.resolved_frame_index = ridx;
+        if (!g.rgb8.empty() && g.frames > 0) {
+          kf1.video_latent = vae_enc.encode_rgb8(
+              blas_.get(), stream_.get(), g.rgb8.data(), g.frames, req.height,
+              req.width, kf1.latent_t);
+        }
+        p1_keyframes.push_back(std::move(kf1));
+        if (do_pass2) {
+          models::MiniMaxH3KeyframeInput kf2;
+          kf2.resolved_frame_index = ridx;
+          if (!g.p2_rgb8.empty() && g.frames > 0) {
+            kf2.video_latent = vae_enc.encode_rgb8(
+                blas_.get(), stream_.get(), g.p2_rgb8.data(), g.frames, final_h,
+                final_w, kf2.latent_t);
+          }
+          p2_keyframes.push_back(std::move(kf2));
+        }
+      }
+
+      dit_refs.resize(req.ref_blocks.size());
+      for (std::size_t ri = 0; ri < req.ref_blocks.size(); ++ri) {
+        const auto &src = req.ref_blocks[ri];
+        auto &dst = dit_refs[ri];
+        if (src.kind == 0) {
+          dst.kind = models::MiniMaxH3RefBlockInput::Kind::IMAGE;
+          dst.latent_h = src.height / 16;
+          dst.latent_w = src.width / 16;
+          dst.video_latent = vae_enc.encode_rgb8(
+              blas_.get(), stream_.get(), src.rgb8.data(), 1, src.height,
+              src.width, dst.latent_t);
+        } else if (src.kind == 1) {
+          dst.kind = models::MiniMaxH3RefBlockInput::Kind::AUDIO;
+        } else {
+          dst.kind = (src.kind == 3 && !src.audio_pcm_f32.empty())
+                         ? models::MiniMaxH3RefBlockInput::Kind::VIDEO_AUDIO
+                         : models::MiniMaxH3RefBlockInput::Kind::VIDEO;
+          dst.latent_h = src.height / 16;
+          dst.latent_w = src.width / 16;
+          dst.video_latent = vae_enc.encode_rgb8(
+              blas_.get(), stream_.get(), src.rgb8.data(), src.frames,
+              src.height, src.width, dst.latent_t);
+        }
+      }
+    } else if (has_refs || has_guides) {
+      dit_refs.resize(req.ref_blocks.size());
+      for (std::size_t ri = 0; ri < req.ref_blocks.size(); ++ri) {
+        dit_refs[ri].kind = models::MiniMaxH3RefBlockInput::Kind::AUDIO;
+      }
+      for (const auto &g : req.guides) {
+        const int ridx =
+            (g.frame_idx >= 0) ? g.frame_idx : (aligned_frames + g.frame_idx);
+        models::MiniMaxH3KeyframeInput kf;
+        kf.resolved_frame_index = ridx;
+        p1_keyframes.push_back(kf);
+        if (do_pass2) {
+          p2_keyframes.push_back(kf);
+        }
       }
     }
-    if (has_last_frame) {
-      p1_keyframes.push_back(encode_kf(req.last_frame_rgb8, req.width,
-                                       req.height, aligned_frames - 1));
-      if (do_pass2 && !req.last_frame_p2_rgb8.empty()) {
-        p2_keyframes.push_back(encode_kf(req.last_frame_p2_rgb8, final_w,
-                                         final_h, aligned_frames - 1));
+
+    if (need_audio_enc) {
+      check_cancel(stream_, is_cancelled, "before audio cond encode");
+      models::MiniMaxH3AudioVAEEncoder audio_enc(dev_, stream_.get(),
+                                                 cfg_.audio_vae_path);
+      for (std::size_t ri = 0; ri < req.ref_blocks.size(); ++ri) {
+        const auto &src = req.ref_blocks[ri];
+        if (!src.audio_pcm_f32.empty() && (src.kind == 1 || src.kind == 3)) {
+          auto &dst = dit_refs[ri];
+          const int num_samples = static_cast<int>(src.audio_pcm_f32.size() / 2U);
+          dst.audio_latent = audio_enc.encode_stereo_pcm(
+              blas_.get(), stream_.get(), src.audio_pcm_f32.data(), num_samples,
+              dst.ref_audio_t);
+        }
+      }
+      const std::size_t guide_base =
+          (has_first_frame ? 1U : 0U) + (has_last_frame ? 1U : 0U);
+      for (std::size_t gi = 0; gi < req.guides.size(); ++gi) {
+        const auto &g = req.guides[gi];
+        if (!g.audio_pcm_f32.empty()) {
+          auto &kf1 = p1_keyframes[guide_base + gi];
+          const int max_rt = static_cast<int>(std::floor(
+              static_cast<double>(audio_t) -
+              (5.0 / 3.0) * static_cast<double>(kf1.resolved_frame_index)));
+          if (max_rt < 1) {
+            throw std::invalid_argument(
+                "Guide frame_idx is past the end of the audio track");
+          }
+          int rt = 0;
+          const int num_samples = static_cast<int>(g.audio_pcm_f32.size() / 2U);
+          std::vector<float> a_lat = audio_enc.encode_stereo_pcm(
+              blas_.get(), stream_.get(), g.audio_pcm_f32.data(), num_samples,
+              rt);
+          if (rt > max_rt) {
+            std::vector<float> cropped(static_cast<std::size_t>(32) * 2U *
+                                       max_rt);
+            for (int c = 0; c < 32; ++c) {
+              for (int ch = 0; ch < 2; ++ch) {
+                std::memcpy(
+                    cropped.data() +
+                        (static_cast<std::size_t>(c) * 2U + ch) * max_rt,
+                    a_lat.data() + (static_cast<std::size_t>(c) * 2U + ch) * rt,
+                    static_cast<std::size_t>(max_rt) * sizeof(float));
+              }
+            }
+            a_lat = std::move(cropped);
+            rt = max_rt;
+          }
+          kf1.audio_t = rt;
+          kf1.audio_latent = a_lat;
+          if (do_pass2) {
+            p2_keyframes[guide_base + gi].audio_t = rt;
+            p2_keyframes[guide_base + gi].audio_latent = std::move(a_lat);
+          }
+        }
       }
     }
     result.timings.encode_keyframe_ms = elapsed_ms(t_kf0, Clock::now());
   }
-  check_cancel(stream_, is_cancelled, "after keyframe vae encode");
+  check_cancel(stream_, is_cancelled, "after keyframe/ref encode");
 
   // ---------------------------------------------------------------------------
   // Stage 2: Pass-1 MiniMax H3 50-layer INT8 ConvRot DiT joint video+audio denoise
@@ -373,7 +568,8 @@ T2VResult T2VRecipe::generate(const T2VRequest &req,
     const auto t_cond0 = Clock::now();
     models::MiniMaxH3Conditioning cond = dit_ptr->prepare_conditioning(
         blas_.get(), stream_.get(), qwen_hidden.data(), eff_txt_len, lat_t,
-        lat_h, lat_w, audio_t, token_tags, p1_keyframes, {}, active_seeds[0]);
+        lat_h, lat_w, audio_t, token_tags, p1_keyframes, dit_refs,
+        active_seeds[0]);
     qwen_hidden.reset();
     models::MiniMaxH3DiTWorkspace ws = dit_ptr->allocate_workspace(
         blas_.get(), stream_.get(), eff_txt_len, lat_t, lat_h, lat_w, audio_t,
@@ -522,7 +718,7 @@ T2VResult T2VRecipe::generate(const T2VRequest &req,
     }
 
     gpu::DeviceBuffer<__nv_bfloat16> qwen_p2;
-    if (!has_keyframes) {
+    if (!has_visual_qwen) {
       if (!prompt_cache_.try_fetch(prompt_key, dev_, stream_.get(), qwen_p2)) {
         throw std::runtime_error(
             "MiniMax H3 Pass-2 refine missing cached prompt hidden states");
@@ -540,7 +736,7 @@ T2VResult T2VRecipe::generate(const T2VRequest &req,
     }
     models::MiniMaxH3Conditioning cond = dit_ptr->prepare_conditioning(
         blas_.get(), stream_.get(), qwen_p2.data(), eff_txt_len, lat_t,
-        final_lat_h, final_lat_w, audio_t, token_tags, p2_keyframes, {},
+        final_lat_h, final_lat_w, audio_t, token_tags, p2_keyframes, dit_refs,
         active_seeds[0]);
     qwen_p2.reset();
     models::MiniMaxH3DiTWorkspace ws = dit_ptr->allocate_workspace(

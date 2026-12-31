@@ -36,6 +36,8 @@ export interface FieldSpec {
     | "resolution"
     | "image"
     | "image_list"
+    | "video_list"
+    | "audio_list"
     | "storyboard"
     | string;
   default: unknown;

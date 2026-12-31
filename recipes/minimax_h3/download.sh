@@ -25,6 +25,7 @@ WITH_UPSCALER="${WITH_UPSCALER:-1}"
 WITH_TURBO_8STEP="${WITH_TURBO_8STEP:-1}"
 WITH_TURBO_4STEP="${WITH_TURBO_4STEP:-0}"
 WITH_REF2V_TURBO_4STEP="${WITH_REF2V_TURBO_4STEP:-0}"
+WITH_CHARACTER_SWAP_LORA="${WITH_CHARACTER_SWAP_LORA:-0}"
 
 DRY_RUN=0
 CHECK_ONLY=0
@@ -60,6 +61,7 @@ Options:
   --with-turbo-8step         Include FL2V 8-step turbo LoRA (default: on)
   --with-turbo-4step         Also download loras/minimax_h3_fl2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors (~1.82 GB)
   --with-ref2v-turbo-4step   Also download loras/minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors (~1.82 GB)
+  --with-character-swap-lora Also download loras/h3_character_swap_v1.5.safetensors (~650 MB)
   --check                    Verify whether selected weights exist without downloading
   --dry-run                  Print download commands without executing
   --force                    Re-download files even if they already exist
@@ -75,6 +77,7 @@ Environment overrides:
   WITH_TURBO_8STEP           0 to skip FL2V 8-step turbo LoRA (default: 1)
   WITH_TURBO_4STEP           1 to include FL2V 4-step 768p turbo LoRA
   WITH_REF2V_TURBO_4STEP     1 to include Ref2V 4-step turbo LoRA
+  WITH_CHARACTER_SWAP_LORA   1 to include Character Swap v1.5 LoRA
   HF_ENDPOINT                Hugging Face endpoint (default: https://huggingface.co)
   HF_TOKEN                   Optional Hugging Face access token
   DOWNLOAD_TOOL              auto (default: hf CLI, fallback curl) | hf | curl
@@ -125,6 +128,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --with-ref2v-turbo-4step)
       WITH_REF2V_TURBO_4STEP=1
+      shift
+      ;;
+    --with-character-swap-lora)
+      WITH_CHARACTER_SWAP_LORA=1
       shift
       ;;
     --check)
@@ -272,6 +279,14 @@ if [[ "${WITH_REF2V_TURBO_4STEP}" == "1" ]]; then
     "${COMFY_REPO}" \
     "loras/minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors" \
     "loras/minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors" \
+    0
+fi
+
+if [[ "${WITH_CHARACTER_SWAP_LORA}" == "1" ]]; then
+  mdit_fetch_hf_file \
+    "${COMFY_REPO}" \
+    "loras/h3_character_swap_v1.5.safetensors" \
+    "loras/h3_character_swap_v1.5.safetensors" \
     0
 fi
 

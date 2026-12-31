@@ -113,6 +113,23 @@ pub mod ffi {
         pub strength: f32,
     }
 
+    pub struct RefBlockFfi {
+        pub kind: i32,
+        pub width: i32,
+        pub height: i32,
+        pub frames: i32,
+        pub rgb8: Vec<u8>,
+        pub audio_pcm_f32: Vec<f32>,
+    }
+
+    pub struct GuideFfi {
+        pub frame_idx: i32,
+        pub frames: i32,
+        pub rgb8: Vec<u8>,
+        pub p2_rgb8: Vec<u8>,
+        pub audio_pcm_f32: Vec<f32>,
+    }
+
     pub struct T2VRequestFfi {
         pub token_ids: Vec<i32>,
         pub width: i32,
@@ -131,6 +148,8 @@ pub mod ffi {
         pub first_frame_p2_rgb8: Vec<u8>,
         pub last_frame_rgb8: Vec<u8>,
         pub last_frame_p2_rgb8: Vec<u8>,
+        pub ref_blocks: Vec<RefBlockFfi>,
+        pub guides: Vec<GuideFfi>,
     }
 
     #[derive(Clone, Debug, Default)]

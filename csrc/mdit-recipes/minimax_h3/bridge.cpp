@@ -57,6 +57,27 @@ T2VResultFfi MiniMaxH3T2VHandle::generate(const T2VRequestFfi &req_ffi,
                              req_ffi.last_frame_rgb8.end());
   req.last_frame_p2_rgb8.assign(req_ffi.last_frame_p2_rgb8.begin(),
                                 req_ffi.last_frame_p2_rgb8.end());
+  req.ref_blocks.reserve(req_ffi.ref_blocks.size());
+  for (const auto &rb : req_ffi.ref_blocks) {
+    mdit::recipes::minimax_h3::RefBlockRequest dst;
+    dst.kind = rb.kind;
+    dst.width = rb.width;
+    dst.height = rb.height;
+    dst.frames = rb.frames;
+    dst.rgb8.assign(rb.rgb8.begin(), rb.rgb8.end());
+    dst.audio_pcm_f32.assign(rb.audio_pcm_f32.begin(), rb.audio_pcm_f32.end());
+    req.ref_blocks.push_back(std::move(dst));
+  }
+  req.guides.reserve(req_ffi.guides.size());
+  for (const auto &g : req_ffi.guides) {
+    mdit::recipes::minimax_h3::GuideRequest dst;
+    dst.frame_idx = g.frame_idx;
+    dst.frames = g.frames;
+    dst.rgb8.assign(g.rgb8.begin(), g.rgb8.end());
+    dst.p2_rgb8.assign(g.p2_rgb8.begin(), g.p2_rgb8.end());
+    dst.audio_pcm_f32.assign(g.audio_pcm_f32.begin(), g.audio_pcm_f32.end());
+    req.guides.push_back(std::move(dst));
+  }
 
   auto on_progress =
       [&sink](const mdit::recipes::minimax_h3::ProgressEvent &ev) {

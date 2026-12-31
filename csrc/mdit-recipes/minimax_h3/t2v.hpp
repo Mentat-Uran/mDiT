@@ -33,6 +33,23 @@ struct T2VRecipeConfig {
   ResidencyMode residency = ResidencyMode::STAGE_PARTITIONED;
 };
 
+struct RefBlockRequest {
+  int kind = 0; // 0 = IMAGE, 1 = AUDIO, 2 = VIDEO, 3 = VIDEO_AUDIO
+  int width = 0;
+  int height = 0;
+  int frames = 0; // 1 for IMAGE, 17k+5 for VIDEO/VIDEO_AUDIO, 0 for AUDIO
+  std::vector<std::uint8_t> rgb8;   // [frames, height, width, 3]
+  std::vector<float> audio_pcm_f32; // interleaved 32 kHz stereo PCM
+};
+
+struct GuideRequest {
+  int frame_idx = 0; // negative counts from end of aligned_frames
+  int frames = 0;    // 0 if audio-only, 1 for image, 17k+5 for guide clip
+  std::vector<std::uint8_t> rgb8;    // [frames, base_h, base_w, 3]
+  std::vector<std::uint8_t> p2_rgb8; // optional [frames, final_h, final_w, 3]
+  std::vector<float> audio_pcm_f32;  // optional interleaved 32 kHz stereo PCM
+};
+
 struct T2VRequest {
   std::vector<std::int32_t> token_ids;
   int width = 832;
@@ -53,6 +70,9 @@ struct T2VRequest {
   std::vector<std::uint8_t> first_frame_p2_rgb8;
   std::vector<std::uint8_t> last_frame_rgb8;
   std::vector<std::uint8_t> last_frame_p2_rgb8;
+  // Optional Ref2VA multimodal reference blocks & arbitrary AddGuide anchors.
+  std::vector<RefBlockRequest> ref_blocks;
+  std::vector<GuideRequest> guides;
 };
 
 struct ProgressEvent {

@@ -129,7 +129,11 @@ export function ComposerPanel({
       return Number(params[f.width_key || "width"]) > 0 && Number(params[f.height_key || "height"]) > 0;
     }
     const v = params[f.key];
-    if (f.widget === "image_list") {
+    if (
+      f.widget === "image_list" ||
+      f.widget === "video_list" ||
+      f.widget === "audio_list"
+    ) {
       const list = Array.isArray(v)
         ? v.filter((x) => typeof x === "string" && x.trim().length > 0)
         : [];

@@ -321,7 +321,11 @@ function validateParamField(
     return;
   }
 
-  if (field.widget === "image_list") {
+  if (
+    field.widget === "image_list" ||
+    field.widget === "video_list" ||
+    field.widget === "audio_list"
+  ) {
     if (!Array.isArray(val)) {
       issues.push(makeIssue("paramImageArrayRequired", { key: field.key }));
       return;

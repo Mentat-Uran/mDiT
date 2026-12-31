@@ -1283,4 +1283,283 @@ void minimax_h3_enc_norm_mean_f16_to_f32(cudaStream_t stream,
   check_cuda(cudaPeekAtLastError(), "Launch enc_norm_mean_f16_to_f32_kernel");
 }
 
+// ============================================================================
+// MiniMax H3 Audio VAE Encoder kernels (DAC Snake1d + AttnProjection)
+// ============================================================================
+namespace {
+
+__global__ void snake1d_inplace_f32_kernel(float *__restrict__ x,
+                                           const float *__restrict__ alpha_c,
+                                           int batch, int channels,
+                                           int length) {
+  const std::size_t total =
+      static_cast<std::size_t>(batch) * channels * static_cast<std::size_t>(length);
+  const std::size_t idx =
+      static_cast<std::size_t>(blockIdx.x) * THREADS + threadIdx.x;
+  if (idx >= total) {
+    return;
+  }
+  const int c = static_cast<int>((idx / static_cast<std::size_t>(length)) %
+                                 static_cast<std::size_t>(channels));
+  const float a = alpha_c[c];
+  const float v = x[idx];
+  const float s = __sinf(a * v);
+  x[idx] = v + (s * s) / (a + 1.0e-9F);
+}
+
+__global__ void layernorm_f32_kernel(const float *__restrict__ x,
+                                     const float *__restrict__ w,
+                                     const float *__restrict__ b,
+                                     float *__restrict__ out, int cols,
+                                     float eps) {
+  using BlockReduce = cub::BlockReduce<float, THREADS>;
+  __shared__ typename BlockReduce::TempStorage red_storage;
+  __shared__ float s_mean;
+  __shared__ float s_inv;
+
+  const int row = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  const float *xr = x + static_cast<std::size_t>(row) * cols;
+  float *orow = out + static_cast<std::size_t>(row) * cols;
+
+  float sum = 0.0F;
+  float sq = 0.0F;
+  for (int c = tid; c < cols; c += THREADS) {
+    const float v = xr[c];
+    sum += v;
+    sq += v * v;
+  }
+  const float t_sum = BlockReduce(red_storage).Sum(sum);
+  __syncthreads();
+  const float t_sq = BlockReduce(red_storage).Sum(sq);
+  if (tid == 0) {
+    const float mean = t_sum / static_cast<float>(cols);
+    const float var = fmaxf(t_sq / static_cast<float>(cols) - mean * mean, 0.0F);
+    s_mean = mean;
+    s_inv = rsqrtf(var + eps);
+  }
+  __syncthreads();
+  const float mean = s_mean;
+  const float inv = s_inv;
+  for (int c = tid; c < cols; c += THREADS) {
+    orow[c] = (xr[c] - mean) * inv * w[c] + b[c];
+  }
+}
+
+// Grid: (seq_len, batch), Block: 256 threads (1 thread per head_dim d in 0..255).
+// Loops over all 8 heads, computes exact causal online-softmax SDPA for each
+// head, averages across the 8 heads, then avg-pools 256 -> 32 (8 dims per bin).
+__global__ void audio_causal_attn_pool_f32_kernel(
+    const float *__restrict__ qkv, float *__restrict__ out_bt32, int seq_len) {
+  constexpr int H = 8;
+  constexpr int D = 256;
+  constexpr float SCALE = 0.0625F; // 1 / sqrt(256)
+
+  using BlockReduce = cub::BlockReduce<float, D>;
+  __shared__ typename BlockReduce::TempStorage red_storage;
+  __shared__ float s_score;
+  __shared__ float s_head_avg[D];
+
+  const int qi = static_cast<int>(blockIdx.x);
+  const int b = static_cast<int>(blockIdx.y);
+  const int d = static_cast<int>(threadIdx.x); // 0..255
+
+  const std::size_t bt_stride = static_cast<std::size_t>(seq_len) * (3 * H * D);
+  const float *b_base = qkv + static_cast<std::size_t>(b) * bt_stride;
+
+  float avg_acc = 0.0F;
+  for (int h = 0; h < H; ++h) {
+    const float *q_row =
+        b_base + static_cast<std::size_t>(qi) * (3 * H * D) +
+        static_cast<std::size_t>(h) * D;
+    const float qv = q_row[d] * SCALE;
+
+    float m = -1.0e30F;
+    float l = 0.0F;
+    float o = 0.0F;
+    for (int ki = 0; ki <= qi; ++ki) {
+      const float *k_row =
+          b_base + static_cast<std::size_t>(ki) * (3 * H * D) + (H * D) +
+          static_cast<std::size_t>(h) * D;
+      const float *v_row = k_row + (H * D);
+      const float dot = BlockReduce(red_storage).Sum(qv * k_row[d]);
+      if (d == 0) {
+        s_score = dot;
+      }
+      __syncthreads();
+      const float sc = s_score;
+      const float new_m = fmaxf(m, sc);
+      const float sp = (ki == 0) ? 0.0F : expf(m - new_m);
+      const float w = expf(sc - new_m);
+      l = l * sp + w;
+      o = o * sp + w * v_row[d];
+      m = new_m;
+      __syncthreads();
+    }
+    avg_acc += (l > 0.0F) ? (o / l) : 0.0F;
+  }
+
+  s_head_avg[d] = avg_acc * (1.0F / static_cast<float>(H));
+  __syncthreads();
+
+  if (d < 32) {
+    float bin = 0.0F;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      bin += s_head_avg[d * 8 + j];
+    }
+    out_bt32[(static_cast<std::size_t>(b) * seq_len + qi) * 32U + d] =
+        bin * 0.125F;
+  }
+}
+
+__global__ void geglu_tanh_f32_kernel(const float *__restrict__ a,
+                                      const float *__restrict__ b,
+                                      float *__restrict__ out,
+                                      std::size_t count) {
+  const std::size_t i =
+      static_cast<std::size_t>(blockIdx.x) * THREADS + threadIdx.x;
+  if (i >= count) {
+    return;
+  }
+  const float x = a[i];
+  const float g =
+      0.5F * x * (1.0F + tanhf(0.7978845608028654F * (x + 0.044715F * x * x * x)));
+  out[i] = g * b[i];
+}
+
+__global__ void transpose_bcl_to_blc_f32_kernel(const float *__restrict__ in,
+                                                float *__restrict__ out,
+                                                int batch, int c, int l) {
+  const std::size_t total =
+      static_cast<std::size_t>(batch) * c * static_cast<std::size_t>(l);
+  const std::size_t idx =
+      static_cast<std::size_t>(blockIdx.x) * THREADS + threadIdx.x;
+  if (idx >= total) {
+    return;
+  }
+  const int li = static_cast<int>(idx % static_cast<std::size_t>(l));
+  const std::size_t bc = idx / static_cast<std::size_t>(l);
+  const int ci = static_cast<int>(bc % static_cast<std::size_t>(c));
+  const int bi = static_cast<int>(bc / static_cast<std::size_t>(c));
+  out[(static_cast<std::size_t>(bi) * l + li) * c + ci] = in[idx];
+}
+
+__global__ void transpose_blc_to_bcl_f32_kernel(const float *__restrict__ in,
+                                                float *__restrict__ out,
+                                                int batch, int l, int c) {
+  const std::size_t total =
+      static_cast<std::size_t>(batch) * l * static_cast<std::size_t>(c);
+  const std::size_t idx =
+      static_cast<std::size_t>(blockIdx.x) * THREADS + threadIdx.x;
+  if (idx >= total) {
+    return;
+  }
+  const int ci = static_cast<int>(idx % static_cast<std::size_t>(c));
+  const std::size_t bl = idx / static_cast<std::size_t>(c);
+  const int li = static_cast<int>(bl % static_cast<std::size_t>(l));
+  const int bi = static_cast<int>(bl / static_cast<std::size_t>(l));
+  out[(static_cast<std::size_t>(bi) * c + ci) * l + li] = in[idx];
+}
+
+__global__ void audio_norm_and_pack_f32_kernel(const float *__restrict__ z_2ct,
+                                               const float *__restrict__ mean_c,
+                                               const float *__restrict__ std_c,
+                                               float *__restrict__ out_c2t,
+                                               int c, int audio_t) {
+  const std::size_t total =
+      static_cast<std::size_t>(2) * c * static_cast<std::size_t>(audio_t);
+  const std::size_t idx =
+      static_cast<std::size_t>(blockIdx.x) * THREADS + threadIdx.x;
+  if (idx >= total) {
+    return;
+  }
+  const int ti = static_cast<int>(idx % static_cast<std::size_t>(audio_t));
+  const std::size_t sc = idx / static_cast<std::size_t>(audio_t);
+  const int ci = static_cast<int>(sc % static_cast<std::size_t>(c));
+  const int s = static_cast<int>(sc / static_cast<std::size_t>(c));
+  const float norm = (z_2ct[idx] - mean_c[ci]) / std_c[ci];
+  out_c2t[(static_cast<std::size_t>(ci) * 2U + s) * audio_t + ti] = norm;
+}
+
+} // namespace
+
+void minimax_h3_snake1d_inplace_f32(cudaStream_t stream, float *x_bcl,
+                                    const float *alpha_c, int batch,
+                                    int channels, int length) {
+  const std::size_t total =
+      static_cast<std::size_t>(batch) * channels * static_cast<std::size_t>(length);
+  const int grid = static_cast<int>((total + THREADS - 1) / THREADS);
+  snake1d_inplace_f32_kernel<<<grid, THREADS, 0, stream>>>(x_bcl, alpha_c,
+                                                           batch, channels,
+                                                           length);
+  check_cuda(cudaPeekAtLastError(), "Launch snake1d_inplace_f32_kernel");
+}
+
+void minimax_h3_layernorm_f32(cudaStream_t stream, const float *x,
+                              const float *weight, const float *bias,
+                              float *out, int rows, int cols, float eps) {
+  if (rows <= 0) {
+    return;
+  }
+  layernorm_f32_kernel<<<rows, THREADS, 0, stream>>>(x, weight, bias, out, cols,
+                                                     eps);
+  check_cuda(cudaPeekAtLastError(), "Launch layernorm_f32_kernel");
+}
+
+void minimax_h3_audio_causal_attn_pool_f32(cudaStream_t stream,
+                                           const float *qkv_bt3hd,
+                                           float *out_bt32, int batch,
+                                           int seq_len) {
+  if (batch <= 0 || seq_len <= 0) {
+    return;
+  }
+  const dim3 grid(static_cast<unsigned>(seq_len),
+                  static_cast<unsigned>(batch));
+  audio_causal_attn_pool_f32_kernel<<<grid, 256, 0, stream>>>(qkv_bt3hd,
+                                                              out_bt32, seq_len);
+  check_cuda(cudaPeekAtLastError(), "Launch audio_causal_attn_pool_f32_kernel");
+}
+
+void minimax_h3_geglu_tanh_f32(cudaStream_t stream, const float *a,
+                               const float *b, float *out, std::size_t count) {
+  if (count == 0) {
+    return;
+  }
+  const int grid = static_cast<int>((count + THREADS - 1) / THREADS);
+  geglu_tanh_f32_kernel<<<grid, THREADS, 0, stream>>>(a, b, out, count);
+  check_cuda(cudaPeekAtLastError(), "Launch geglu_tanh_f32_kernel");
+}
+
+void minimax_h3_transpose_bcl_to_blc_f32(cudaStream_t stream, const float *in,
+                                         float *out, int batch, int c, int l) {
+  const std::size_t total =
+      static_cast<std::size_t>(batch) * c * static_cast<std::size_t>(l);
+  const int grid = static_cast<int>((total + THREADS - 1) / THREADS);
+  transpose_bcl_to_blc_f32_kernel<<<grid, THREADS, 0, stream>>>(in, out, batch,
+                                                                c, l);
+  check_cuda(cudaPeekAtLastError(), "Launch transpose_bcl_to_blc_f32_kernel");
+}
+
+void minimax_h3_transpose_blc_to_bcl_f32(cudaStream_t stream, const float *in,
+                                         float *out, int batch, int l, int c) {
+  const std::size_t total =
+      static_cast<std::size_t>(batch) * l * static_cast<std::size_t>(c);
+  const int grid = static_cast<int>((total + THREADS - 1) / THREADS);
+  transpose_blc_to_bcl_f32_kernel<<<grid, THREADS, 0, stream>>>(in, out, batch,
+                                                                l, c);
+  check_cuda(cudaPeekAtLastError(), "Launch transpose_blc_to_bcl_f32_kernel");
+}
+
+void minimax_h3_audio_norm_and_pack_f32(cudaStream_t stream, const float *z_2ct,
+                                        const float *mean_c, const float *std_c,
+                                        float *out_c2t, int c, int audio_t) {
+  const std::size_t total =
+      static_cast<std::size_t>(2) * c * static_cast<std::size_t>(audio_t);
+  const int grid = static_cast<int>((total + THREADS - 1) / THREADS);
+  audio_norm_and_pack_f32_kernel<<<grid, THREADS, 0, stream>>>(
+      z_2ct, mean_c, std_c, out_c2t, c, audio_t);
+  check_cuda(cudaPeekAtLastError(), "Launch audio_norm_and_pack_f32_kernel");
+}
+
 } // namespace mdit::gpu

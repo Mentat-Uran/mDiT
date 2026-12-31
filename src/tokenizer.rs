@@ -479,6 +479,13 @@ impl Krea2Tokenizer {
     }
 }
 
+#[derive(Debug, Clone)]
+pub enum MiniMaxH3RefTokItem {
+    Image,
+    Audio,
+    Video { num_frames_24fps: usize },
+}
+
 pub struct MiniMaxH3Tokenizer {
     inner: BpeTokenizer,
 }
@@ -523,6 +530,69 @@ impl MiniMaxH3Tokenizer {
             ids.push(VISION_START_ID);
             ids.push(IMAGE_PAD_ID);
             ids.push(VISION_END_ID);
+        }
+        if !prompt.is_empty() {
+            ids.extend(self.inner.encode(prompt));
+        }
+        if ids.is_empty() {
+            ids.push(QWEN_PAD_ID);
+        }
+        ids
+    }
+
+    /// MiniMax H3 Ref2VA multimodal conditioning (exact ComfyUI `minimax.py` order):
+    ///   - Image -> `"<Picture i>: "` + `<|vision_start|><|image_pad|><|vision_end|>`
+    ///   - Audio -> `"<Audio j>: "` (audio never enters Qwen)
+    ///   - Video -> `"<Video k>: "` + per 2-frame pair at 2 fps:
+    ///              `"<T.T seconds>"` + `<|vision_start|><|image_pad|><|vision_end|>`
+    ///   then `<prompt>`.
+    pub fn encode_ref2va(&self, prompt: &str, items: &[MiniMaxH3RefTokItem]) -> Vec<i32> {
+        if items.is_empty() {
+            return self.encode_t2va(prompt);
+        }
+        const VISION_START_ID: i32 = 151652;
+        const IMAGE_PAD_ID: i32 = 151655;
+        const VISION_END_ID: i32 = 151653;
+        let mut ids = Vec::with_capacity(prompt.len() + items.len() * 16);
+        let mut img_ord = 0usize;
+        let mut aud_ord = 0usize;
+        let mut vid_ord = 0usize;
+
+        for item in items {
+            match *item {
+                MiniMaxH3RefTokItem::Image => {
+                    img_ord += 1;
+                    ids.extend(self.inner.encode(&format!("<Picture {img_ord}>: ")));
+                    ids.push(VISION_START_ID);
+                    ids.push(IMAGE_PAD_ID);
+                    ids.push(VISION_END_ID);
+                }
+                MiniMaxH3RefTokItem::Audio => {
+                    aud_ord += 1;
+                    ids.extend(self.inner.encode(&format!("<Audio {aud_ord}>: ")));
+                }
+                MiniMaxH3RefTokItem::Video { num_frames_24fps } => {
+                    vid_ord += 1;
+                    ids.extend(self.inner.encode(&format!("<Video {vid_ord}>: ")));
+                    // Sample at 2 fps (every 12 frames at 24 fps), pad odd tail.
+                    let mut n_sampled = (num_frames_24fps + 11) / 12;
+                    if n_sampled == 0 {
+                        n_sampled = 1;
+                    }
+                    let mut timestamps: Vec<f64> =
+                        (0..n_sampled).map(|i| (i as f64) / 2.0).collect();
+                    if timestamps.len() % 2 == 1 {
+                        timestamps.push(*timestamps.last().unwrap());
+                    }
+                    for pair in timestamps.chunks_exact(2) {
+                        let block_ts = (pair[0] + pair[1]) / 2.0;
+                        ids.extend(self.inner.encode(&format!("<{block_ts:.1} seconds>")));
+                        ids.push(VISION_START_ID);
+                        ids.push(IMAGE_PAD_ID);
+                        ids.push(VISION_END_ID);
+                    }
+                }
+            }
         }
         if !prompt.is_empty() {
             ids.extend(self.inner.encode(prompt));

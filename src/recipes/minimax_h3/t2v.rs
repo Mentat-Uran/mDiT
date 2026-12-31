@@ -61,7 +61,7 @@ struct StoryboardShotParam {
     last_frame: String,
 }
 
-fn deserialize_fps<'de, D>(deserializer: D) -> std::result::Result<i32, D::Error>
+pub(super) fn deserialize_fps<'de, D>(deserializer: D) -> std::result::Result<i32, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -80,7 +80,7 @@ where
     }
 }
 
-fn serialize_fps_str<S>(fps: &i32, serializer: S) -> std::result::Result<S::Ok, S::Error>
+pub(super) fn serialize_fps_str<S>(fps: &i32, serializer: S) -> std::result::Result<S::Ok, S::Error>
 where
     S: serde::Serializer,
 {
@@ -220,7 +220,7 @@ impl Default for MiniMaxH3T2VParams {
     }
 }
 
-fn ceil_multiple_of_32(n: i32) -> i32 {
+pub(super) fn ceil_multiple_of_32(n: i32) -> i32 {
     ((n.max(32) + 31) / 32) * 32
 }
 
@@ -229,7 +229,11 @@ fn round_even_dim(v: f32) -> i32 {
     (r & !1).max(2)
 }
 
-fn compute_final_target_dims(width: i32, height: i32, upscale_factor: f32) -> (i32, i32) {
+pub(super) fn compute_final_target_dims(
+    width: i32,
+    height: i32,
+    upscale_factor: f32,
+) -> (i32, i32) {
     if upscale_factor > 1.01 {
         (
             round_even_dim((width as f32) * upscale_factor),
@@ -240,7 +244,7 @@ fn compute_final_target_dims(width: i32, height: i32, upscale_factor: f32) -> (i
     }
 }
 
-fn center_crop_rgb_frames(
+pub(super) fn center_crop_rgb_frames(
     rgb: &[u8],
     frames: usize,
     src_w: usize,
@@ -269,7 +273,7 @@ fn center_crop_rgb_frames(
     out
 }
 
-fn align_frame_count(n: i32) -> i32 {
+pub(super) fn align_frame_count(n: i32) -> i32 {
     let mut f = n.clamp(5, 362);
     while f % 17 != 5 {
         if f >= 362 {
@@ -284,7 +288,7 @@ fn align_frame_count(n: i32) -> i32 {
     f
 }
 
-fn duration_to_native_frames(dur_sec: f32) -> i32 {
+pub(super) fn duration_to_native_frames(dur_sec: f32) -> i32 {
     let raw = (dur_sec.max(0.2) * 24.0).round() as i32;
     align_frame_count(raw)
 }
@@ -1576,6 +1580,8 @@ impl LoadedRecipe for MiniMaxH3T2VLoaded {
             first_frame_p2_rgb8,
             last_frame_rgb8,
             last_frame_p2_rgb8,
+            ref_blocks: Vec::new(),
+            guides: Vec::new(),
         };
 
         let mut guard = self
