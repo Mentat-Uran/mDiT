@@ -28,7 +28,17 @@ namespace mdit::ffi {
 
 std::int32_t cuda_device_count();
 std::int32_t query_device_arch(std::int32_t device_id);
-bool query_device_kernel_timeout(std::int32_t device_id);
+DeviceProfileFfi query_device_profile(std::int32_t device_id);
+
+void autotune_set_mode(std::uint8_t mode);
+std::size_t autotune_load_entries(rust::Slice<const AutotuneEntryFfi> entries);
+rust::Vec<AutotuneEntryFfi> autotune_export_entries();
+bool autotune_take_dirty_flag();
+rust::Vec<TuneCaseResultFfi>
+run_device_autotune(std::int32_t device_id, rust::Str scope, bool quick,
+                    std::int32_t warmup, std::int32_t iters,
+                    TuneProgressSink &sink);
+float verify_int8_gemm_tiles(std::int32_t device_id);
 
 Nvfp4QuantOut quantize_fp8_to_nvfp4(std::int32_t device_id,
                                     rust::Slice<const std::uint8_t> fp8_bytes,

@@ -1,6 +1,8 @@
 #include "mdit/bridge_core.hpp"
 
 #include "cuda/arch_dispatch.hpp"
+#include "cuda/autotune.hpp"
+#include "cuda/quant/int8_convrot.hpp"
 #include "cuda/quant/nvfp4.hpp"
 #include "cuda/quant/nvfp4_linear.hpp"
 #include "cuda/runtime.hpp"
@@ -47,9 +49,237 @@ std::int32_t query_device_arch(std::int32_t device_id) {
       mdit::gpu::query_device_arch(mdit::gpu::device_from_ordinal(device_id)));
 }
 
-bool query_device_kernel_timeout(std::int32_t device_id) {
-  return mdit::gpu::device_has_kernel_timeout(
-      mdit::gpu::device_from_ordinal(device_id));
+DeviceProfileFfi query_device_profile(std::int32_t device_id) {
+  const auto &p =
+      mdit::gpu::query_device_profile(mdit::gpu::device_from_ordinal(device_id));
+  DeviceProfileFfi out;
+  out.device_id = p.device_id;
+  out.arch = p.arch;
+  out.name = rust::String(p.name);
+  out.signature = rust::String(p.signature());
+  out.sm_count = p.sm_count;
+  out.l2_cache_bytes = p.l2_cache_bytes;
+  out.max_smem_per_block_optin = p.max_smem_per_block_optin;
+  out.max_smem_per_mp = p.max_smem_per_mp;
+  out.regs_per_mp = p.regs_per_mp;
+  out.has_kernel_timeout = p.has_kernel_timeout;
+  return out;
+}
+
+void autotune_set_mode(std::uint8_t mode) {
+  const auto m = (mode <= 2U) ? static_cast<mdit::gpu::AutotuneMode>(mode)
+                              : mdit::gpu::AutotuneMode::CACHE_ONLY;
+  mdit::gpu::autotune_set_mode(m);
+}
+
+std::size_t
+autotune_load_entries(rust::Slice<const AutotuneEntryFfi> entries) {
+  std::vector<mdit::gpu::AutotuneEntry> parsed;
+  parsed.reserve(entries.size());
+  for (const auto &e : entries) {
+    mdit::gpu::AutotuneOp op{};
+    const std::string op_s(e.op_name.data(), e.op_name.size());
+    if (!mdit::gpu::parse_autotune_op_name(op_s, op)) {
+      continue;
+    }
+    mdit::gpu::AutotuneEntry item;
+    item.key = mdit::gpu::AutotuneKey{op, e.arch, e.m_bucket, e.n, e.k, e.flags};
+    item.cfg_a = e.cfg_a;
+    item.cfg_b = e.cfg_b;
+    item.best_ms = e.best_ms;
+    item.baseline_ms = e.baseline_ms;
+    parsed.push_back(item);
+  }
+  mdit::gpu::autotune_load_entries(parsed);
+  return parsed.size();
+}
+
+namespace {
+
+AutotuneEntryFfi to_ffi_entry(const mdit::gpu::AutotuneEntry &e) {
+  AutotuneEntryFfi out;
+  out.op_name = rust::String(mdit::gpu::autotune_op_name(e.key.op));
+  out.arch = e.key.arch;
+  out.m_bucket = e.key.m_bucket;
+  out.n = e.key.n;
+  out.k = e.key.k;
+  out.flags = e.key.flags;
+  out.cfg_a = e.cfg_a;
+  out.cfg_b = e.cfg_b;
+  out.best_ms = e.best_ms;
+  out.baseline_ms = e.baseline_ms;
+  return out;
+}
+
+} // namespace
+
+rust::Vec<AutotuneEntryFfi> autotune_export_entries() {
+  const auto items = mdit::gpu::autotune_export_entries();
+  rust::Vec<AutotuneEntryFfi> out;
+  out.reserve(items.size());
+  for (const auto &e : items) {
+    out.push_back(to_ffi_entry(e));
+  }
+  return out;
+}
+
+bool autotune_take_dirty_flag() { return mdit::gpu::autotune_take_dirty_flag(); }
+
+rust::Vec<TuneCaseResultFfi>
+run_device_autotune(std::int32_t device_id, rust::Str scope, bool quick,
+                    std::int32_t warmup, std::int32_t iters,
+                    TuneProgressSink &sink) {
+  mdit::gpu::TuneRequest req;
+  req.device = mdit::gpu::device_from_ordinal(device_id);
+  req.scope = std::string(scope.data(), scope.size());
+  req.quick = quick;
+  req.warmup = warmup;
+  req.iters = iters;
+
+  const auto results = mdit::gpu::run_device_autotune(
+      req,
+      [&](int done, int total, const mdit::gpu::TuneCaseResult &last) {
+        emit_tune_progress(sink, done, total, rust::Str(last.label),
+                           rust::Str(last.best_cfg_desc), last.entry.best_ms,
+                           last.entry.baseline_ms);
+      },
+      [&]() -> bool { return is_tune_cancelled(sink); });
+
+  rust::Vec<TuneCaseResultFfi> out;
+  out.reserve(results.size());
+  for (const auto &r : results) {
+    TuneCaseResultFfi item;
+    item.entry = to_ffi_entry(r.entry);
+    item.label = rust::String(r.label);
+    item.best_cfg_desc = rust::String(r.best_cfg_desc);
+    item.baseline_cfg_desc = rust::String(r.baseline_cfg_desc);
+    out.push_back(std::move(item));
+  }
+  return out;
+}
+
+float verify_int8_gemm_tiles(std::int32_t device_id) {
+  const mdit::DeviceId dev = mdit::gpu::device_from_ordinal(device_id);
+  mdit::gpu::DeviceGuard guard(dev);
+  mdit::gpu::Stream stream(dev);
+
+  constexpr int M = 317;
+  constexpr int N = 384;
+  constexpr int K = 576; // 9 K-tiles: exercises 4-stage steady unroll + tail
+  std::vector<std::int8_t> h_a(M * K);
+  std::vector<std::int8_t> h_w(N * K);
+  std::vector<float> h_as(M);
+  std::vector<float> h_ws(N);
+  std::vector<__nv_bfloat16> h_bias(N);
+  std::vector<__nv_bfloat16> h_res(M * N);
+  std::vector<__nv_bfloat16> h_gate(N);
+
+  std::uint32_t rng = 0x12345678U;
+  auto next_u32 = [&]() {
+    rng ^= rng << 13;
+    rng ^= rng >> 17;
+    rng ^= rng << 5;
+    return rng;
+  };
+  for (auto &v : h_a) v = static_cast<std::int8_t>(static_cast<int>(next_u32() % 201) - 100);
+  for (auto &v : h_w) v = static_cast<std::int8_t>(static_cast<int>(next_u32() % 201) - 100);
+  for (auto &v : h_as) v = 0.002F + 0.001F * static_cast<float>(next_u32() % 17);
+  for (auto &v : h_ws) v = 0.0015F + 0.0005F * static_cast<float>(next_u32() % 19);
+  for (auto &v : h_bias) v = __float2bfloat16(0.05F * (static_cast<float>(next_u32() % 21) - 10.0F));
+  for (auto &v : h_res) v = __float2bfloat16(0.1F * (static_cast<float>(next_u32() % 21) - 10.0F));
+  for (auto &v : h_gate) v = __float2bfloat16(0.1F * static_cast<float>(next_u32() % 11));
+
+  mdit::gpu::DeviceBuffer<std::int8_t> d_a(dev, h_a.size());
+  mdit::gpu::DeviceBuffer<std::int8_t> d_w(dev, h_w.size());
+  mdit::gpu::DeviceBuffer<float> d_as(dev, h_as.size());
+  mdit::gpu::DeviceBuffer<float> d_ws(dev, h_ws.size());
+  mdit::gpu::DeviceBuffer<__nv_bfloat16> d_bias(dev, h_bias.size());
+  mdit::gpu::DeviceBuffer<__nv_bfloat16> d_res(dev, h_res.size());
+  mdit::gpu::DeviceBuffer<__nv_bfloat16> d_gate(dev, h_gate.size());
+  mdit::gpu::DeviceBuffer<__nv_bfloat16> d_out(dev, M * N);
+
+  mdit::gpu::check_cuda(
+      cudaMemcpyAsync(d_a.data(), h_a.data(), d_a.bytes(),
+                      cudaMemcpyHostToDevice, stream.get()),
+      "H2D a");
+  mdit::gpu::check_cuda(
+      cudaMemcpyAsync(d_w.data(), h_w.data(), d_w.bytes(),
+                      cudaMemcpyHostToDevice, stream.get()),
+      "H2D w");
+  mdit::gpu::check_cuda(
+      cudaMemcpyAsync(d_as.data(), h_as.data(), d_as.bytes(),
+                      cudaMemcpyHostToDevice, stream.get()),
+      "H2D as");
+  mdit::gpu::check_cuda(
+      cudaMemcpyAsync(d_ws.data(), h_ws.data(), d_ws.bytes(),
+                      cudaMemcpyHostToDevice, stream.get()),
+      "H2D ws");
+  mdit::gpu::check_cuda(
+      cudaMemcpyAsync(d_bias.data(), h_bias.data(), d_bias.bytes(),
+                      cudaMemcpyHostToDevice, stream.get()),
+      "H2D bias");
+  mdit::gpu::check_cuda(
+      cudaMemcpyAsync(d_res.data(), h_res.data(), d_res.bytes(),
+                      cudaMemcpyHostToDevice, stream.get()),
+      "H2D res");
+  mdit::gpu::check_cuda(
+      cudaMemcpyAsync(d_gate.data(), h_gate.data(), d_gate.bytes(),
+                      cudaMemcpyHostToDevice, stream.get()),
+      "H2D gate");
+
+  // Compute exact FP32 CPU reference (rounded to BF16).
+  std::vector<float> ref(M * N, 0.0F);
+  for (int m = 0; m < M; ++m) {
+    for (int n = 0; n < N; ++n) {
+      std::int32_t acc = 0;
+      for (int k = 0; k < K; ++k) {
+        acc += static_cast<std::int32_t>(h_a[m * K + k]) *
+               static_cast<std::int32_t>(h_w[n * K + k]);
+      }
+      float v = static_cast<float>(acc) * (h_as[m] * h_ws[n]) +
+                __bfloat162float(h_bias[n]);
+      v = v * __bfloat162float(h_gate[n]) + __bfloat162float(h_res[m * N + n]);
+      ref[m * N + n] = __bfloat162float(__float2bfloat16(v));
+    }
+  }
+
+  const auto prev_mode = mdit::gpu::autotune_get_mode();
+  const auto prev_entries = mdit::gpu::autotune_export_entries();
+  const auto &prof = mdit::gpu::query_device_profile(dev);
+  mdit::gpu::autotune_set_mode(mdit::gpu::AutotuneMode::CACHE_ONLY);
+
+  float worst_abs = 0.0F;
+  std::vector<__nv_bfloat16> h_out(M * N);
+  const mdit::gpu::AutotuneKey key{
+      mdit::gpu::AutotuneOp::INT8_GEMM, static_cast<std::uint16_t>(prof.arch),
+      mdit::gpu::autotune_bucket_dim(M), N, K, 7U};
+
+  for (std::uint8_t tile_id = 0; tile_id <= 3; ++tile_id) {
+    if (tile_id == 3 && prof.max_smem_per_block_optin < 72 * 1024) {
+      continue;
+    }
+    mdit::gpu::autotune_store(
+        mdit::gpu::AutotuneEntry{key, tile_id, 4U, 0.0F, 0.0F}, false);
+    mdit::gpu::int8_gemm(stream.get(), d_a.data(), d_as.data(), d_w.data(),
+                         d_ws.data(), d_bias.data(), d_res.data(),
+                         d_gate.data(), d_out.data(), M, N, K);
+    mdit::gpu::check_cuda(
+        cudaMemcpyAsync(h_out.data(), d_out.data(), d_out.bytes(),
+                        cudaMemcpyDeviceToHost, stream.get()),
+        "D2H out");
+    stream.synchronize();
+    for (int i = 0; i < M * N; ++i) {
+      const float diff = std::abs(__bfloat162float(h_out[i]) - ref[i]);
+      if (diff > worst_abs) {
+        worst_abs = diff;
+      }
+    }
+  }
+
+  mdit::gpu::autotune_clear_cache();
+  mdit::gpu::autotune_load_entries(prev_entries);
+  mdit::gpu::autotune_set_mode(prev_mode);
+  return worst_abs;
 }
 
 Nvfp4QuantOut quantize_fp8_to_nvfp4(std::int32_t device_id,

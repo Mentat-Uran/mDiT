@@ -1,3 +1,4 @@
+mod autotune;
 mod export;
 mod ffi;
 mod image_input;
@@ -72,6 +73,9 @@ enum Commands {
         /// Number of images generated in parallel per batch on GPU (1..=16)
         #[arg(long, default_value_t = 1)]
         batch_size: u32,
+        /// Enable online autotuning for uncached shapes and save results to disk
+        #[arg(long)]
+        autotune: bool,
         #[arg(short = 'o', long, default_value = "output/out.png")]
         output: PathBuf,
     },
@@ -96,15 +100,39 @@ enum Commands {
         /// Override residency policy for --preload-request (stage_partitioned / dit_resident / all_resident)
         #[arg(long)]
         residency: Option<String>,
+        /// Enable online autotuning for uncached shapes
+        #[arg(long)]
+        autotune: bool,
         /// Open the embedded Web UI in the default browser once listening
         #[arg(long)]
         open: bool,
+    },
+    /// Autotune CUDA kernel configs for this GPU and persist a local cache
+    Tune {
+        /// CUDA device ordinal
+        #[arg(long, default_value_t = 0)]
+        device: i32,
+        /// Recipe scope: all | minimax_h3 | krea2 | flux3_klein | moss_image
+        #[arg(long, default_value = "all")]
+        recipe: String,
+        /// Fast mode (fewer sequence-length buckets)
+        #[arg(long)]
+        quick: bool,
+        /// Warmup iterations per candidate
+        #[arg(long, default_value_t = 2)]
+        warmup: i32,
+        /// Timed iterations per candidate (median taken)
+        #[arg(long, default_value_t = 7)]
+        iters: i32,
+        /// Optional explicit cache output JSON path
+        #[arg(short = 'o', long)]
+        output: Option<PathBuf>,
     },
     /// Benchmark NVFP4 GEMM on reference shapes
     BenchGemm {
         #[arg(long, default_value_t = 0)]
         device: i32,
-        /// GEMM mode: w4a4 (SM120) or w4a8 (SM86/SM89/SM120); defaults to best supported by device
+        /// GEMM mode: w4a4 (SM120) or w4a8 (SM80/SM86/SM89/SM120); defaults to best supported by device
         #[arg(long)]
         mode: Option<String>,
     },
@@ -113,15 +141,31 @@ enum Commands {
 fn cmd_info(device: i32) -> Result<()> {
     let reg = RecipeRegistry::with_compiled_recipes();
     let count = ffi::core::ffi::cuda_device_count()?;
-    let arch = ffi::core::ffi::query_device_arch(device)?;
-    let has_timeout = ffi::core::ffi::query_device_kernel_timeout(device)?;
-    let prec = arch_precision_labels(arch);
+    let prof = ffi::core::ffi::query_device_profile(device)?;
+    let tune_init = autotune::init_for_device(device, false, None)?;
+    let prec = arch_precision_labels(prof.arch);
     println!("mdit single-binary runtime (Rust + cxx + static C++/CUDA)");
-    println!("  CUDA devices:       {count} (cuda:{device} -> SM{arch})");
+    println!(
+        "  CUDA devices:       {count} (cuda:{device} -> {}, SM{}, {} SMs, {} MB L2, {} KiB SMEM/block)",
+        prof.name,
+        prof.arch,
+        prof.sm_count,
+        prof.l2_cache_bytes / (1024 * 1024),
+        prof.max_smem_per_block_optin / 1024
+    );
     println!(
         "  CUDA Graph:         {} (kernel_exec_timeout={})",
-        if has_timeout { "disabled" } else { "enabled" },
-        has_timeout
+        if prof.has_kernel_timeout {
+            "disabled"
+        } else {
+            "enabled"
+        },
+        prof.has_kernel_timeout
+    );
+    println!(
+        "  Autotune cache:     {} entries ({})",
+        tune_init.loaded_entries,
+        tune_init.cache_path.display()
     );
     println!(
         "  Precision policy:   NVFP4={} / {} | FP8 TE={} | Attn={}",
@@ -1038,8 +1082,18 @@ async fn cmd_serve(
     device: i32,
     preload_request: Option<PathBuf>,
     residency_opt: Option<String>,
+    autotune_online: bool,
     open_browser: bool,
 ) -> Result<()> {
+    let tune_init = autotune::init_for_device(device, autotune_online, None)?;
+    if tune_init.loaded_entries > 0 || tune_init.online {
+        println!(
+            "[autotune] loaded {} cached entries (online={}) from {}",
+            tune_init.loaded_entries,
+            tune_init.online,
+            tune_init.cache_path.display()
+        );
+    }
     let models_dir = models_dir_opt.unwrap_or_else(default_models_dir);
     let registry = RecipeRegistry::with_compiled_recipes();
     let state = Arc::new(server::ServerState::new(
@@ -1057,7 +1111,9 @@ async fn cmd_serve(
         state.load_recipe(req_file.to_load_request(), true).await?;
     }
 
-    server::run_server(state, &host, port, open_browser).await
+    let res = server::run_server(state, &host, port, open_browser).await;
+    let _ = autotune::flush_if_dirty(device, None);
+    res
 }
 
 #[tokio::main]
@@ -1071,7 +1127,18 @@ async fn main() -> Result<()> {
             device,
             keep_vision,
         } => cmd_export(src, dst, device, keep_vision),
-        Commands::BenchGemm { device, mode } => cmd_bench_gemm(device, mode.as_deref()),
+        Commands::BenchGemm { device, mode } => {
+            let _ = autotune::init_for_device(device, false, None);
+            cmd_bench_gemm(device, mode.as_deref())
+        }
+        Commands::Tune {
+            device,
+            recipe,
+            quick,
+            warmup,
+            iters,
+            output,
+        } => autotune::run_tune_cli(device, &recipe, quick, warmup, iters, output),
         Commands::Generate {
             request,
             models_dir,
@@ -1080,9 +1147,19 @@ async fn main() -> Result<()> {
             device,
             batches,
             batch_size,
+            autotune: autotune_online,
             output,
         } => {
-            cmd_generate(
+            let tune_init = autotune::init_for_device(device, autotune_online, None)?;
+            if tune_init.loaded_entries > 0 || tune_init.online {
+                println!(
+                    "[autotune] loaded {} cached entries (online={}) from {}",
+                    tune_init.loaded_entries,
+                    tune_init.online,
+                    tune_init.cache_path.display()
+                );
+            }
+            let res = cmd_generate(
                 request,
                 models_dir,
                 residency,
@@ -1092,7 +1169,9 @@ async fn main() -> Result<()> {
                 batch_size,
                 output,
             )
-            .await
+            .await;
+            let _ = autotune::flush_if_dirty(device, None);
+            res
         }
         Commands::Serve {
             host,
@@ -1102,6 +1181,7 @@ async fn main() -> Result<()> {
             device,
             preload_request,
             residency,
+            autotune: autotune_online,
             open,
         } => {
             cmd_serve(
@@ -1112,6 +1192,7 @@ async fn main() -> Result<()> {
                 device,
                 preload_request,
                 residency,
+                autotune_online,
                 open,
             )
             .await

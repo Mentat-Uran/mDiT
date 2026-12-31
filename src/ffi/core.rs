@@ -34,6 +34,39 @@ fn is_llm_cancelled(sink: &LlmTokenSink) -> bool {
     sink.cancel.load(Ordering::SeqCst)
 }
 
+pub struct TuneProgressSink {
+    cb: Box<dyn FnMut(i32, i32, &str, &str, f32, f32) + Send>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl TuneProgressSink {
+    pub fn new<F>(cancel: Arc<AtomicBool>, f: F) -> Self
+    where
+        F: FnMut(i32, i32, &str, &str, f32, f32) + Send + 'static,
+    {
+        Self {
+            cb: Box::new(f),
+            cancel,
+        }
+    }
+}
+
+fn emit_tune_progress(
+    sink: &mut TuneProgressSink,
+    done: i32,
+    total: i32,
+    label: &str,
+    best_cfg: &str,
+    best_ms: f32,
+    baseline_ms: f32,
+) {
+    (sink.cb)(done, total, label, best_cfg, best_ms, baseline_ms);
+}
+
+fn is_tune_cancelled(sink: &TuneProgressSink) -> bool {
+    sink.cancel.load(Ordering::SeqCst)
+}
+
 #[cxx::bridge(namespace = "mdit::ffi")]
 pub mod ffi {
     pub struct Nvfp4QuantOut {
@@ -48,6 +81,39 @@ pub mod ffi {
     pub struct GemmBenchOut {
         pub avg_ms: f32,
         pub tflops: f64,
+    }
+
+    pub struct DeviceProfileFfi {
+        pub device_id: i32,
+        pub arch: i32,
+        pub name: String,
+        pub signature: String,
+        pub sm_count: i32,
+        pub l2_cache_bytes: i32,
+        pub max_smem_per_block_optin: i32,
+        pub max_smem_per_mp: i32,
+        pub regs_per_mp: i32,
+        pub has_kernel_timeout: bool,
+    }
+
+    pub struct AutotuneEntryFfi {
+        pub op_name: String,
+        pub arch: u16,
+        pub m_bucket: i32,
+        pub n: i32,
+        pub k: i32,
+        pub flags: u32,
+        pub cfg_a: u8,
+        pub cfg_b: u8,
+        pub best_ms: f32,
+        pub baseline_ms: f32,
+    }
+
+    pub struct TuneCaseResultFfi {
+        pub entry: AutotuneEntryFfi,
+        pub label: String,
+        pub best_cfg_desc: String,
+        pub baseline_cfg_desc: String,
     }
 
     pub struct LlmGenerateReqFfi {
@@ -72,10 +138,21 @@ pub mod ffi {
 
     extern "Rust" {
         type LlmTokenSink;
+        type TuneProgressSink;
 
         fn extend_bytes(dst: &mut Vec<u8>, src: &[u8]);
         fn emit_llm_token(sink: &mut LlmTokenSink, token_id: i32);
         fn is_llm_cancelled(sink: &LlmTokenSink) -> bool;
+        fn emit_tune_progress(
+            sink: &mut TuneProgressSink,
+            done: i32,
+            total: i32,
+            label: &str,
+            best_cfg: &str,
+            best_ms: f32,
+            baseline_ms: f32,
+        );
+        fn is_tune_cancelled(sink: &TuneProgressSink) -> bool;
     }
 
     unsafe extern "C++" {
@@ -83,7 +160,22 @@ pub mod ffi {
 
         fn cuda_device_count() -> Result<i32>;
         fn query_device_arch(device_id: i32) -> Result<i32>;
-        fn query_device_kernel_timeout(device_id: i32) -> Result<bool>;
+        fn query_device_profile(device_id: i32) -> Result<DeviceProfileFfi>;
+
+        fn autotune_set_mode(mode: u8);
+        fn autotune_load_entries(entries: &[AutotuneEntryFfi]) -> Result<usize>;
+        fn autotune_export_entries() -> Vec<AutotuneEntryFfi>;
+        fn autotune_take_dirty_flag() -> bool;
+        fn run_device_autotune(
+            device_id: i32,
+            scope: &str,
+            quick: bool,
+            warmup: i32,
+            iters: i32,
+            sink: &mut TuneProgressSink,
+        ) -> Result<Vec<TuneCaseResultFfi>>;
+        #[allow(dead_code)]
+        fn verify_int8_gemm_tiles(device_id: i32) -> Result<f32>;
 
         fn quantize_fp8_to_nvfp4(
             device_id: i32,
