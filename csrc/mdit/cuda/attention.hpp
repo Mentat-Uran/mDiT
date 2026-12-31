@@ -1,7 +1,7 @@
 #pragma once
 
 #include "cuda/arch_dispatch.hpp"
-#include "cuda/dit/common.hpp"
+#include "cuda/dit_ops.hpp"
 #include "cuda/quant/nvfp4_linear.hpp"
 
 #include <cuda_bf16.h>

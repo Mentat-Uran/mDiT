@@ -88,17 +88,17 @@ I2IRecipe::I2IRecipe(DeviceId dev, T2IRecipeConfig config)
   gpu::DeviceGuard guard(dev_);
 
   if (cfg_.residency == ResidencyMode::ALL_RESIDENT) {
-    qwen_ = std::make_unique<models::Qwen3VLEncoder>(dev_, stream_.get(),
+    qwen_ = std::make_unique<models::qwen3vl::Encoder>(dev_, stream_.get(),
                                                      cfg_.qwen3vl_path);
-    dit_ = std::make_unique<models::Krea2DiT>(
+    dit_ = std::make_unique<models::krea2::DiT>(
         dev_, blas_.get(), stream_.get(), cfg_.dit_path, cfg_.loras);
-    vae_ = std::make_unique<models::Wan21VAE>(
+    vae_ = std::make_unique<models::wan21::VAE>(
         dev_, stream_.get(), cfg_.vae_path, std::nullopt,
         /*load_encoder=*/true);
   } else if (cfg_.residency == ResidencyMode::DIT_RESIDENT) {
-    dit_ = std::make_unique<models::Krea2DiT>(
+    dit_ = std::make_unique<models::krea2::DiT>(
         dev_, blas_.get(), stream_.get(), cfg_.dit_path, cfg_.loras);
-    vae_ = std::make_unique<models::Wan21VAE>(
+    vae_ = std::make_unique<models::wan21::VAE>(
         dev_, stream_.get(), cfg_.vae_path, std::nullopt,
         /*load_encoder=*/true);
   }
@@ -185,12 +185,12 @@ I2IResult I2IRecipe::generate(const I2IRequest &req,
   std::vector<gpu::DeviceBuffer<float>> ref_latents;
   std::vector<std::pair<int, int>> ref_lat_shapes;
   {
-    std::unique_ptr<models::Wan21VAE> local_vae;
-    models::Wan21VAE *vae_ptr = vae_.get();
+    std::unique_ptr<models::wan21::VAE> local_vae;
+    models::wan21::VAE *vae_ptr = vae_.get();
     if (vae_ptr == nullptr) {
       NvtxScope s0_load("Stage0::LoadWan21VAE");
       const auto t0 = Clock::now();
-      local_vae = std::make_unique<models::Wan21VAE>(
+      local_vae = std::make_unique<models::wan21::VAE>(
           dev_, stream_.get(), cfg_.vae_path, std::nullopt,
           /*load_encoder=*/true);
       vae_ptr = local_vae.get();
@@ -254,12 +254,12 @@ I2IResult I2IRecipe::generate(const I2IRequest &req,
         !use_cfg ||
         prompt_cache_.try_fetch(neg_key, dev_, stream_.get(), neg_taps);
     if (!pos_hit || !neg_hit) {
-      std::unique_ptr<models::Qwen3VLEncoder> local_qwen;
-      models::Qwen3VLEncoder *qwen_ptr = qwen_.get();
+      std::unique_ptr<models::qwen3vl::Encoder> local_qwen;
+      models::qwen3vl::Encoder *qwen_ptr = qwen_.get();
       if (qwen_ptr == nullptr) {
         NvtxScope s1_load("Stage1::LoadQwen3VL");
         const auto t0 = Clock::now();
-        local_qwen = std::make_unique<models::Qwen3VLEncoder>(
+        local_qwen = std::make_unique<models::qwen3vl::Encoder>(
             dev_, stream_.get(), cfg_.qwen3vl_path);
         qwen_ptr = local_qwen.get();
         result.timings.load_text_ms = elapsed_ms(t0, Clock::now());
@@ -302,29 +302,29 @@ I2IResult I2IRecipe::generate(const I2IRequest &req,
   }
 
   {
-    std::unique_ptr<models::Krea2DiT> local_dit;
-    models::Krea2DiT *dit_ptr = dit_.get();
+    std::unique_ptr<models::krea2::DiT> local_dit;
+    models::krea2::DiT *dit_ptr = dit_.get();
     if (dit_ptr == nullptr) {
       NvtxScope s2_load("Stage2::LoadKrea2DiT_AndMergeLoRAs");
       const auto t0 = Clock::now();
-      local_dit = std::make_unique<models::Krea2DiT>(
+      local_dit = std::make_unique<models::krea2::DiT>(
           dev_, blas_.get(), stream_.get(), cfg_.dit_path, cfg_.loras);
       dit_ptr = local_dit.get();
       result.timings.load_dit_ms = elapsed_ms(t0, Clock::now());
     }
 
-    std::vector<models::Krea2RefLatentView> ref_views;
+    std::vector<models::krea2::RefLatentView> ref_views;
     if (use_refs) {
       ref_views.reserve(ref_latents.size());
       for (std::size_t i = 0; i < ref_latents.size(); ++i) {
-        ref_views.push_back(models::Krea2RefLatentView{
+        ref_views.push_back(models::krea2::RefLatentView{
             ref_latents[i].data(), ref_lat_shapes[i].first,
             ref_lat_shapes[i].second});
       }
     }
 
-    models::Krea2Conditioning cond_pos;
-    models::Krea2Conditioning cond_neg;
+    models::krea2::Conditioning cond_pos;
+    models::krea2::Conditioning cond_neg;
     {
       NvtxScope s2_cond("Stage2::PrepareConditioning");
       const auto t0 = Clock::now();
@@ -475,12 +475,12 @@ I2IResult I2IRecipe::generate(const I2IRequest &req,
   // -------------------------------------------------------------------------
   check_cancel_i2i(stream_, is_cancelled, "before VAE decode");
   {
-    std::unique_ptr<models::Wan21VAE> local_vae;
-    models::Wan21VAE *vae_ptr = vae_.get();
+    std::unique_ptr<models::wan21::VAE> local_vae;
+    models::wan21::VAE *vae_ptr = vae_.get();
     if (vae_ptr == nullptr) {
       NvtxScope s3_load("Stage3::LoadWan21VAE");
       const auto t0 = Clock::now();
-      local_vae = std::make_unique<models::Wan21VAE>(dev_, stream_.get(),
+      local_vae = std::make_unique<models::wan21::VAE>(dev_, stream_.get(),
                                                      cfg_.vae_path);
       vae_ptr = local_vae.get();
       result.timings.load_vae_ms += elapsed_ms(t0, Clock::now());

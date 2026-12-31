@@ -1,7 +1,7 @@
 # 工作流设计：`flux3_klein/t2i`（FLUX.3 Klein 流映射文生图）
 
 > **Recipe ID**：`flux3_klein/t2i`  
-> **核心代码**：[flux3_dit.hpp](../../../csrc/mdit/models/flux3_dit.hpp) · [flux2_vae.hpp](../../../csrc/mdit/models/flux2_vae.hpp) · [t2i.cpp](../../../csrc/mdit-recipes/flux3_klein/t2i.cpp) · [t2i.rs](../../../src/recipes/flux3_klein/t2i.rs) · [示例请求](../../../examples/flux3_klein_t2i_request.example.json)
+> **核心代码**：[dit.hpp](../../../csrc/mdit/models/flux3/dit.hpp) · [vae.hpp](../../../csrc/mdit/models/flux2/vae.hpp) · [t2i.cpp](../../../csrc/mdit-recipes/flux3_klein/t2i.cpp) · [t2i.rs](../../../src/recipes/flux3_klein/t2i.rs) · [示例请求](../../../examples/flux3_klein_t2i_request.example.json)
 
 ---
 

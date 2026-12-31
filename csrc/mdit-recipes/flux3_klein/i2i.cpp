@@ -45,15 +45,15 @@ void check_cancel_i2i(gpu::Stream &stream, const CancelCheck &is_cancelled,
   }
 }
 
-models::Qwen3VLConfig flux3_qwen3vl_config() {
-  models::Qwen3VLConfig cfg;
+models::qwen3vl::Config flux3_qwen3vl_config() {
+  models::qwen3vl::Config cfg;
   cfg.num_layers_to_run = 32;
   cfg.tap_layers = {4, 8, 12, 16, 20, 24, 28, 32};
   return cfg;
 }
 
-models::Flux3DiTConfig flux3_i2i_dit_config() {
-  models::Flux3DiTConfig cfg;
+models::flux3::DiTConfig flux3_i2i_dit_config() {
+  models::flux3::DiTConfig cfg;
   cfg.load_image_cond = true;
   return cfg;
 }
@@ -101,19 +101,19 @@ I2IRecipe::I2IRecipe(DeviceId dev, T2IRecipeConfig config)
   gpu::DeviceGuard guard(dev_);
 
   if (cfg_.residency == ResidencyMode::ALL_RESIDENT) {
-    qwen_ = std::make_unique<models::Qwen3VLEncoder>(
+    qwen_ = std::make_unique<models::qwen3vl::Encoder>(
         dev_, stream_.get(), cfg_.qwen3vl_path, flux3_qwen3vl_config());
-    dit_ = std::make_unique<models::Flux3DiT>(
+    dit_ = std::make_unique<models::flux3::DiT>(
         dev_, blas_.get(), stream_.get(), cfg_.dit_path,
         flux3_i2i_dit_config(), cfg_.loras);
-    vae_ = std::make_unique<models::Flux2VAE>(
+    vae_ = std::make_unique<models::flux2::VAE>(
         dev_, stream_.get(), cfg_.vae_path, 1.0e-4F, std::nullopt,
         /*load_encoder=*/true);
   } else if (cfg_.residency == ResidencyMode::DIT_RESIDENT) {
-    dit_ = std::make_unique<models::Flux3DiT>(
+    dit_ = std::make_unique<models::flux3::DiT>(
         dev_, blas_.get(), stream_.get(), cfg_.dit_path,
         flux3_i2i_dit_config(), cfg_.loras);
-    vae_ = std::make_unique<models::Flux2VAE>(
+    vae_ = std::make_unique<models::flux2::VAE>(
         dev_, stream_.get(), cfg_.vae_path, 1.0e-4F, std::nullopt,
         /*load_encoder=*/true);
   }
@@ -189,23 +189,23 @@ I2IResult I2IRecipe::generate(const I2IRequest &req,
   gpu::DeviceBuffer<float> init_latent;
   {
     NvtxScope nvtx("stage0_flux2_vae_encode");
-    std::unique_ptr<models::Flux2VAE> local_vae;
-    models::Flux2VAE *vae_ptr = vae_.get();
+    std::unique_ptr<models::flux2::VAE> local_vae;
+    models::flux2::VAE *vae_ptr = vae_.get();
     if (vae_ptr == nullptr) {
       const auto t0 = Clock::now();
-      local_vae = std::make_unique<models::Flux2VAE>(
+      local_vae = std::make_unique<models::flux2::VAE>(
           dev_, stream_.get(), cfg_.vae_path, 1.0e-4F, std::nullopt,
           /*load_encoder=*/true);
       timings.load_vae_ms += elapsed_ms(t0, Clock::now());
       vae_ptr = local_vae.get();
     }
-    check_cancel_i2i(stream_, is_cancelled, "after Flux2VAE encode load");
+    check_cancel_i2i(stream_, is_cancelled, "after VAE encode load");
 
     const auto t_enc0 = Clock::now();
     ref_latents.reserve(req.ref_images.size());
     ref_lat_shapes.reserve(req.ref_images.size());
     for (const auto &img : req.ref_images) {
-      check_cancel_i2i(stream_, is_cancelled, "during Flux2VAE ref encode");
+      check_cancel_i2i(stream_, is_cancelled, "during VAE ref encode");
       ref_latents.push_back(vae_ptr->encode_tiled_from_rgb_u8(
           blas_.get(), stream_.get(), img.rgb_u8.data(), img.height, img.width,
           req.vae_tile_size, req.vae_tile_overlap, is_cancelled));
@@ -245,11 +245,11 @@ I2IResult I2IRecipe::generate(const I2IRequest &req,
     if (prompt_cache_.try_fetch(key, dev_, stream_.get(), qwen_taps)) {
       timings.encode_text_ms = elapsed_ms(t_cache0, Clock::now());
     } else {
-      std::unique_ptr<models::Qwen3VLEncoder> local_qwen;
-      models::Qwen3VLEncoder *qwen_ptr = qwen_.get();
+      std::unique_ptr<models::qwen3vl::Encoder> local_qwen;
+      models::qwen3vl::Encoder *qwen_ptr = qwen_.get();
       if (qwen_ptr == nullptr) {
         const auto t0 = Clock::now();
-        local_qwen = std::make_unique<models::Qwen3VLEncoder>(
+        local_qwen = std::make_unique<models::qwen3vl::Encoder>(
             dev_, stream_.get(), cfg_.qwen3vl_path, flux3_qwen3vl_config());
         timings.load_text_ms = elapsed_ms(t0, Clock::now());
         qwen_ptr = local_qwen.get();
@@ -267,29 +267,29 @@ I2IResult I2IRecipe::generate(const I2IRequest &req,
                 timings.encode_text_ms, t_total0, 0.10, 0, batch_size);
 
   // ==========================================================================
-  // Stage 2: Flux3DiT (image + image_cond + txt) + Parallel Batched CUDA Graph
+  // Stage 2: DiT (image + image_cond + txt) + Parallel Batched CUDA Graph
   // ==========================================================================
   const std::size_t batch_latent_elems =
       static_cast<std::size_t>(batch_size) * latent_elems;
   gpu::DeviceBuffer<float> latent(dev_, batch_latent_elems);
   {
     NvtxScope nvtx("stage2_flux3_dit_i2i");
-    std::unique_ptr<models::Flux3DiT> local_dit;
-    models::Flux3DiT *dit_ptr = dit_.get();
+    std::unique_ptr<models::flux3::DiT> local_dit;
+    models::flux3::DiT *dit_ptr = dit_.get();
     if (dit_ptr == nullptr) {
       const auto t0 = Clock::now();
-      local_dit = std::make_unique<models::Flux3DiT>(
+      local_dit = std::make_unique<models::flux3::DiT>(
           dev_, blas_.get(), stream_.get(), cfg_.dit_path,
           flux3_i2i_dit_config(), cfg_.loras);
       timings.load_dit_ms = elapsed_ms(t0, Clock::now());
       dit_ptr = local_dit.get();
     }
-    check_cancel_i2i(stream_, is_cancelled, "after Flux3DiT load");
+    check_cancel_i2i(stream_, is_cancelled, "after DiT load");
 
-    std::vector<models::Flux3RefLatentView> ref_views;
+    std::vector<models::flux3::RefLatentView> ref_views;
     ref_views.reserve(ref_latents.size());
     for (std::size_t i = 0; i < ref_latents.size(); ++i) {
-      ref_views.push_back(models::Flux3RefLatentView{
+      ref_views.push_back(models::flux3::RefLatentView{
           ref_latents[i].data(), ref_lat_shapes[i].first,
           ref_lat_shapes[i].second});
     }
@@ -420,19 +420,19 @@ I2IResult I2IRecipe::generate(const I2IRequest &req,
   std::vector<std::uint8_t> first_rgb;
   {
     NvtxScope nvtx("stage3_flux2_vae_decode");
-    std::unique_ptr<models::Flux2VAE> local_vae;
-    models::Flux2VAE *vae_ptr = vae_.get();
+    std::unique_ptr<models::flux2::VAE> local_vae;
+    models::flux2::VAE *vae_ptr = vae_.get();
     if (vae_ptr == nullptr) {
       const auto t0 = Clock::now();
-      local_vae = std::make_unique<models::Flux2VAE>(dev_, stream_.get(),
+      local_vae = std::make_unique<models::flux2::VAE>(dev_, stream_.get(),
                                                      cfg_.vae_path);
       timings.load_vae_ms += elapsed_ms(t0, Clock::now());
       vae_ptr = local_vae.get();
     }
-    check_cancel_i2i(stream_, is_cancelled, "after Flux2VAE decode load");
+    check_cancel_i2i(stream_, is_cancelled, "after VAE decode load");
     const auto t_dec0 = Clock::now();
     for (int bi = 0; bi < batch_size; ++bi) {
-      check_cancel_i2i(stream_, is_cancelled, "before Flux2VAE item decode");
+      check_cancel_i2i(stream_, is_cancelled, "before VAE item decode");
       const double frac =
           0.93 + 0.06 * (static_cast<double>(bi) /
                          static_cast<double>(batch_size));

@@ -5,8 +5,8 @@
 #include "cuda/quant/nvfp4_linear.hpp"
 #include "cuda/runtime.hpp"
 #include "models/llm_sampler.hpp"
-#include "models/qwen35.hpp"
-#include "models/qwen3vl.hpp"
+#include "models/qwen35/qwen35.hpp"
+#include "models/qwen3vl/qwen3vl.hpp"
 #include "models/weights_io.hpp"
 
 #include <chrono>
@@ -198,7 +198,7 @@ LlmGenerateOutFfi to_llm_out(const mdit::models::LlmGenerateResult &gen_res,
 } // namespace
 
 LlmGenerateOutFfi llm_generate_qwen3vl(
-    DeviceId dev, cudaStream_t stream, models::Qwen3VLEncoder *resident,
+    DeviceId dev, cudaStream_t stream, models::qwen3vl::Encoder *resident,
     const std::string &model_path, const LlmGenerateReqFfi &req,
     const models::LlmTokenCallback &on_tok,
     const models::LlmCancelCheck &on_cancel) {
@@ -212,10 +212,10 @@ LlmGenerateOutFfi llm_generate_qwen3vl(
     return to_llm_out(gen_res, 0.0);
   }
   const auto t_load0 = std::chrono::steady_clock::now();
-  mdit::models::Qwen3VLConfig cfg;
+  mdit::models::qwen3vl::Config cfg;
   cfg.num_layers_to_run = cfg.total_layers;
   cfg.load_lm_head = true;
-  mdit::models::Qwen3VLEncoder enc(dev, stream, model_path, cfg);
+  mdit::models::qwen3vl::Encoder enc(dev, stream, model_path, cfg);
   const double load_ms = std::chrono::duration<double, std::milli>(
                              std::chrono::steady_clock::now() - t_load0)
                              .count();
@@ -226,7 +226,7 @@ LlmGenerateOutFfi llm_generate_qwen3vl(
 
 LlmGenerateOutFfi llm_generate_qwen35(
     DeviceId dev, cublasHandle_t blas, cudaStream_t stream,
-    models::Qwen35Encoder *resident, const std::string &model_path,
+    models::qwen35::Encoder *resident, const std::string &model_path,
     const LlmGenerateReqFfi &req, const models::LlmTokenCallback &on_tok,
     const models::LlmCancelCheck &on_cancel) {
   mdit::gpu::DeviceGuard guard(dev);
@@ -239,9 +239,9 @@ LlmGenerateOutFfi llm_generate_qwen35(
     return to_llm_out(gen_res, 0.0);
   }
   const auto t_load0 = std::chrono::steady_clock::now();
-  mdit::models::Qwen35Config cfg;
+  mdit::models::qwen35::Config cfg;
   cfg.load_lm_head = true;
-  mdit::models::Qwen35Encoder enc(dev, stream, model_path, cfg);
+  mdit::models::qwen35::Encoder enc(dev, stream, model_path, cfg);
   const double load_ms = std::chrono::duration<double, std::milli>(
                              std::chrono::steady_clock::now() - t_load0)
                              .count();
@@ -254,8 +254,8 @@ struct LlmSessionHandle::Impl {
   DeviceId dev;
   gpu::Stream stream;
   std::unique_ptr<gpu::CublasHandle> blas;
-  std::unique_ptr<models::Qwen3VLEncoder> qwen3vl;
-  std::unique_ptr<models::Qwen35Encoder> qwen35;
+  std::unique_ptr<models::qwen3vl::Encoder> qwen3vl;
+  std::unique_ptr<models::qwen35::Encoder> qwen35;
 
   explicit Impl(DeviceId d) : dev(d), stream(d) {}
 };
@@ -266,16 +266,16 @@ LlmSessionHandle::LlmSessionHandle(DeviceId dev, std::string model_path,
   mdit::gpu::DeviceGuard guard(dev);
   const auto t0 = std::chrono::steady_clock::now();
   if (arch_ == "qwen3vl") {
-    mdit::models::Qwen3VLConfig cfg;
+    mdit::models::qwen3vl::Config cfg;
     cfg.num_layers_to_run = cfg.total_layers;
     cfg.load_lm_head = true;
-    impl_->qwen3vl = std::make_unique<mdit::models::Qwen3VLEncoder>(
+    impl_->qwen3vl = std::make_unique<mdit::models::qwen3vl::Encoder>(
         dev, impl_->stream.get(), model_path, cfg);
   } else {
     impl_->blas = std::make_unique<mdit::gpu::CublasHandle>(dev);
-    mdit::models::Qwen35Config cfg;
+    mdit::models::qwen35::Config cfg;
     cfg.load_lm_head = true;
-    impl_->qwen35 = std::make_unique<mdit::models::Qwen35Encoder>(
+    impl_->qwen35 = std::make_unique<mdit::models::qwen35::Encoder>(
         dev, impl_->stream.get(), model_path, cfg);
   }
   load_ms_ = std::chrono::duration<double, std::milli>(

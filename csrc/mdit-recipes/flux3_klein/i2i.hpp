@@ -79,7 +79,7 @@ public:
   double startup_load_ms() const { return startup_load_ms_; }
   DeviceId device() const noexcept { return dev_; }
   cudaStream_t stream() const noexcept { return stream_.get(); }
-  models::Qwen3VLEncoder *resident_text_encoder() const noexcept {
+  models::qwen3vl::Encoder *resident_text_encoder() const noexcept {
     return qwen_.get();
   }
 
@@ -89,9 +89,9 @@ private:
   gpu::Stream stream_;
   gpu::CublasHandle blas_;
 
-  std::unique_ptr<models::Qwen3VLEncoder> qwen_;
-  std::unique_ptr<models::Flux3DiT> dit_;
-  std::unique_ptr<models::Flux2VAE> vae_;
+  std::unique_ptr<models::qwen3vl::Encoder> qwen_;
+  std::unique_ptr<models::flux3::DiT> dit_;
+  std::unique_ptr<models::flux2::VAE> vae_;
   models::HostPromptCache prompt_cache_;
   double startup_load_ms_ = 0.0;
 };

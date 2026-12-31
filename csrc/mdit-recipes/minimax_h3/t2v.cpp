@@ -1,6 +1,6 @@
 #include "mdit-recipes/minimax_h3/t2v.hpp"
 
-#include "cuda/dit/minimax_h3.hpp"
+#include "models/minimax_h3/ops/dit.hpp"
 #include "cuda/runtime.hpp"
 #include "cuda/sampler.hpp"
 
@@ -54,7 +54,7 @@ void step_stream(cudaStream_t stream, bool use_res_multistep, float *x,
                  const float *vel, float *old_denoised, std::size_t count,
                  float s, float s_next, float s_prev, bool has_old) {
   if (!use_res_multistep) {
-    gpu::minimax_h3_flow_axpy(stream, x, vel, s - s_next, count);
+    models::minimax_h3::ops::flow_axpy(stream, x, vel, s - s_next, count);
     return;
   }
   if (s_next <= 0.0F) {
@@ -132,7 +132,7 @@ T2VRecipe::T2VRecipe(DeviceId dev, T2VRecipeConfig config)
   gpu::DeviceGuard guard(dev_);
 
   if (cfg_.residency == ResidencyMode::DIT_RESIDENT) {
-    dit_ = std::make_unique<models::MiniMaxH3DiT>(
+    dit_ = std::make_unique<models::minimax_h3::DiT>(
         dev_, blas_.get(), stream_.get(), cfg_.dit_path, cfg_.loras);
   }
   startup_load_ms_ = elapsed_ms(t0, Clock::now());
@@ -216,12 +216,12 @@ T2VResult T2VRecipe::generate(const T2VRequest &req,
   }
 
   // Build Qwen3-VL visual items in exact ComfyUI order (fl2va images or ref2va refs).
-  std::vector<models::Qwen3VLVisualItem> visuals;
+  std::vector<models::qwen3vl::VisualItem> visuals;
   if (has_refs) {
     for (const auto &blk : req.ref_blocks) {
       if (blk.kind == 0) { // IMAGE
         visuals.push_back(
-            models::Qwen3VLVisualItem{blk.rgb8, 1, blk.width, blk.height});
+            models::qwen3vl::VisualItem{blk.rgb8, 1, blk.width, blk.height});
       } else if (blk.kind == 2 || blk.kind == 3) { // VIDEO / VIDEO_AUDIO
         if (blk.frames < 1 || blk.width <= 0 || blk.height <= 0) {
           throw std::invalid_argument("Invalid ref_video dimensions/frames");
@@ -250,18 +250,18 @@ T2VResult T2VRecipe::generate(const T2VRequest &req,
                       blk.rgb8.data() +
                           static_cast<std::size_t>(sample_idx[p + 1]) * f_bytes,
                       f_bytes);
-          visuals.push_back(models::Qwen3VLVisualItem{std::move(pair_rgb), 2,
+          visuals.push_back(models::qwen3vl::VisualItem{std::move(pair_rgb), 2,
                                                       blk.width, blk.height});
         }
       }
     }
   } else {
     if (has_first_frame) {
-      visuals.push_back(models::Qwen3VLVisualItem{req.first_frame_rgb8, 1,
+      visuals.push_back(models::qwen3vl::VisualItem{req.first_frame_rgb8, 1,
                                                   req.width, req.height});
     }
     if (has_last_frame) {
-      visuals.push_back(models::Qwen3VLVisualItem{req.last_frame_rgb8, 1,
+      visuals.push_back(models::qwen3vl::VisualItem{req.last_frame_rgb8, 1,
                                                   req.width, req.height});
     }
   }
@@ -305,9 +305,9 @@ T2VResult T2VRecipe::generate(const T2VRequest &req,
                                    qwen_hidden)) {
         check_cancel(stream_, is_cancelled, "before text encoder load");
         const auto t_load0 = Clock::now();
-        models::Qwen3VLEncoder qwen(
+        models::qwen3vl::Encoder qwen(
             dev_, stream_.get(), cfg_.qwen3vl_path,
-            models::Qwen3VLConfig::qwen3vl_32b_minimax_h3());
+            models::qwen3vl::Config::qwen3vl_32b_minimax_h3());
         result.timings.load_text_ms = elapsed_ms(t_load0, Clock::now());
 
         check_cancel(stream_, is_cancelled, "before text encode");
@@ -320,14 +320,14 @@ T2VResult T2VRecipe::generate(const T2VRequest &req,
     } else {
       check_cancel(stream_, is_cancelled, "before multimodal encoder load");
       const auto t_load0 = Clock::now();
-      models::Qwen3VLEncoder qwen(
+      models::qwen3vl::Encoder qwen(
           dev_, stream_.get(), cfg_.qwen3vl_path,
-          models::Qwen3VLConfig::qwen3vl_32b_minimax_h3());
+          models::qwen3vl::Config::qwen3vl_32b_minimax_h3());
       result.timings.load_text_ms = elapsed_ms(t_load0, Clock::now());
 
       check_cancel(stream_, is_cancelled, "before multimodal encode");
       const auto t_enc0 = Clock::now();
-      models::Qwen3VLMultimodalOutput mm =
+      models::qwen3vl::MultimodalOutput mm =
           qwen.encode_multimodal(stream_.get(), req.token_ids, visuals);
       stream_.synchronize();
       result.timings.encode_text_ms = elapsed_ms(t_enc0, Clock::now());
@@ -354,9 +354,9 @@ T2VResult T2VRecipe::generate(const T2VRequest &req,
   // Stage 1.5 (Optional FL2VA / Ref2VA / AddGuide): Encode visual/audio
   //            keyframes & references (~140-170 MB VRAM each, freed before DiT)
   // ---------------------------------------------------------------------------
-  std::vector<models::MiniMaxH3KeyframeInput> p1_keyframes;
-  std::vector<models::MiniMaxH3KeyframeInput> p2_keyframes;
-  std::vector<models::MiniMaxH3RefBlockInput> dit_refs;
+  std::vector<models::minimax_h3::KeyframeInput> p1_keyframes;
+  std::vector<models::minimax_h3::KeyframeInput> p2_keyframes;
+  std::vector<models::minimax_h3::RefBlockInput> dit_refs;
 
   bool need_video_enc = has_keyframes;
   bool need_audio_enc = false;
@@ -383,12 +383,12 @@ T2VResult T2VRecipe::generate(const T2VRequest &req,
 
     if (need_video_enc) {
       check_cancel(stream_, is_cancelled, "before video cond encode");
-      models::MiniMaxH3VideoVAEEncoder vae_enc(dev_, stream_.get(),
+      models::minimax_h3::VideoVAEEncoder vae_enc(dev_, stream_.get(),
                                                cfg_.video_vae_path);
       auto encode_kf = [&](const std::vector<std::uint8_t> &rgb, int frames,
                            int w, int h,
-                           int frame_idx) -> models::MiniMaxH3KeyframeInput {
-        models::MiniMaxH3KeyframeInput kf;
+                           int frame_idx) -> models::minimax_h3::KeyframeInput {
+        models::minimax_h3::KeyframeInput kf;
         kf.resolved_frame_index = frame_idx;
         kf.video_latent = vae_enc.encode_rgb8(blas_.get(), stream_.get(),
                                               rgb.data(), frames, h, w,
@@ -418,7 +418,7 @@ T2VResult T2VRecipe::generate(const T2VRequest &req,
           throw std::invalid_argument(
               "MiniMaxH3 guide frame_idx out of range");
         }
-        models::MiniMaxH3KeyframeInput kf1;
+        models::minimax_h3::KeyframeInput kf1;
         kf1.resolved_frame_index = ridx;
         if (!g.rgb8.empty() && g.frames > 0) {
           kf1.video_latent = vae_enc.encode_rgb8(
@@ -427,7 +427,7 @@ T2VResult T2VRecipe::generate(const T2VRequest &req,
         }
         p1_keyframes.push_back(std::move(kf1));
         if (do_pass2) {
-          models::MiniMaxH3KeyframeInput kf2;
+          models::minimax_h3::KeyframeInput kf2;
           kf2.resolved_frame_index = ridx;
           if (!g.p2_rgb8.empty() && g.frames > 0) {
             kf2.video_latent = vae_enc.encode_rgb8(
@@ -443,18 +443,18 @@ T2VResult T2VRecipe::generate(const T2VRequest &req,
         const auto &src = req.ref_blocks[ri];
         auto &dst = dit_refs[ri];
         if (src.kind == 0) {
-          dst.kind = models::MiniMaxH3RefBlockInput::Kind::IMAGE;
+          dst.kind = models::minimax_h3::RefBlockInput::Kind::IMAGE;
           dst.latent_h = src.height / 16;
           dst.latent_w = src.width / 16;
           dst.video_latent = vae_enc.encode_rgb8(
               blas_.get(), stream_.get(), src.rgb8.data(), 1, src.height,
               src.width, dst.latent_t);
         } else if (src.kind == 1) {
-          dst.kind = models::MiniMaxH3RefBlockInput::Kind::AUDIO;
+          dst.kind = models::minimax_h3::RefBlockInput::Kind::AUDIO;
         } else {
           dst.kind = (src.kind == 3 && !src.audio_pcm_f32.empty())
-                         ? models::MiniMaxH3RefBlockInput::Kind::VIDEO_AUDIO
-                         : models::MiniMaxH3RefBlockInput::Kind::VIDEO;
+                         ? models::minimax_h3::RefBlockInput::Kind::VIDEO_AUDIO
+                         : models::minimax_h3::RefBlockInput::Kind::VIDEO;
           dst.latent_h = src.height / 16;
           dst.latent_w = src.width / 16;
           dst.video_latent = vae_enc.encode_rgb8(
@@ -465,12 +465,12 @@ T2VResult T2VRecipe::generate(const T2VRequest &req,
     } else if (has_refs || has_guides) {
       dit_refs.resize(req.ref_blocks.size());
       for (std::size_t ri = 0; ri < req.ref_blocks.size(); ++ri) {
-        dit_refs[ri].kind = models::MiniMaxH3RefBlockInput::Kind::AUDIO;
+        dit_refs[ri].kind = models::minimax_h3::RefBlockInput::Kind::AUDIO;
       }
       for (const auto &g : req.guides) {
         const int ridx =
             (g.frame_idx >= 0) ? g.frame_idx : (aligned_frames + g.frame_idx);
-        models::MiniMaxH3KeyframeInput kf;
+        models::minimax_h3::KeyframeInput kf;
         kf.resolved_frame_index = ridx;
         p1_keyframes.push_back(kf);
         if (do_pass2) {
@@ -481,7 +481,7 @@ T2VResult T2VRecipe::generate(const T2VRequest &req,
 
     if (need_audio_enc) {
       check_cancel(stream_, is_cancelled, "before audio cond encode");
-      models::MiniMaxH3AudioVAEEncoder audio_enc(dev_, stream_.get(),
+      models::minimax_h3::AudioVAEEncoder audio_enc(dev_, stream_.get(),
                                                  cfg_.audio_vae_path);
       for (std::size_t ri = 0; ri < req.ref_blocks.size(); ++ri) {
         const auto &src = req.ref_blocks[ri];
@@ -552,12 +552,12 @@ T2VResult T2VRecipe::generate(const T2VRequest &req,
   const double p1_end_frac = do_pass2 ? 0.50 : (do_upscale ? 0.76 : 0.80);
 
   {
-    NvtxScope s2_nvtx("Stage2::MiniMaxH3DiT::Pass1");
-    std::unique_ptr<models::MiniMaxH3DiT> local_dit;
-    models::MiniMaxH3DiT *dit_ptr = dit_.get();
+    NvtxScope s2_nvtx("Stage2::DiT::Pass1");
+    std::unique_ptr<models::minimax_h3::DiT> local_dit;
+    models::minimax_h3::DiT *dit_ptr = dit_.get();
     if (dit_ptr == nullptr) {
       const auto t_load0 = Clock::now();
-      local_dit = std::make_unique<models::MiniMaxH3DiT>(
+      local_dit = std::make_unique<models::minimax_h3::DiT>(
           dev_, blas_.get(), stream_.get(), cfg_.dit_path, cfg_.loras);
       dit_ptr = local_dit.get();
       result.timings.load_dit_ms = elapsed_ms(t_load0, Clock::now());
@@ -566,12 +566,12 @@ T2VResult T2VRecipe::generate(const T2VRequest &req,
     emit_progress(on_progress, "prepare_cond", 0, req.steps, 0.0, t_total0,
                   0.06, 0, batch_size);
     const auto t_cond0 = Clock::now();
-    models::MiniMaxH3Conditioning cond = dit_ptr->prepare_conditioning(
+    models::minimax_h3::Conditioning cond = dit_ptr->prepare_conditioning(
         blas_.get(), stream_.get(), qwen_hidden.data(), eff_txt_len, lat_t,
         lat_h, lat_w, audio_t, token_tags, p1_keyframes, dit_refs,
         active_seeds[0]);
     qwen_hidden.reset();
-    models::MiniMaxH3DiTWorkspace ws = dit_ptr->allocate_workspace(
+    models::minimax_h3::DiTWorkspace ws = dit_ptr->allocate_workspace(
         blas_.get(), stream_.get(), eff_txt_len, lat_t, lat_h, lat_w, audio_t,
         cond.cond_tokens);
     stream_.synchronize();
@@ -658,11 +658,11 @@ T2VResult T2VRecipe::generate(const T2VRequest &req,
   // Stage 2.5 (Optional): Official 3D Latent Upscaler (~1.1 GB peak VRAM)
   // ---------------------------------------------------------------------------
   if (do_upscale) {
-    NvtxScope s25_nvtx("Stage2_5::MiniMaxH3LatentUpscaler");
+    NvtxScope s25_nvtx("Stage2_5::LatentUpscaler");
     emit_progress(on_progress, "latent_upscale", 0, batch_size, 0.0, t_total0,
                   p1_end_frac + 0.01, 0, batch_size);
     const auto t_load0 = Clock::now();
-    models::MiniMaxH3LatentUpscaler upscaler(dev_, stream_.get(),
+    models::minimax_h3::LatentUpscaler upscaler(dev_, stream_.get(),
                                              cfg_.latent_upscaler_path);
     result.timings.load_upscaler_ms = elapsed_ms(t_load0, Clock::now());
 
@@ -698,7 +698,7 @@ T2VResult T2VRecipe::generate(const T2VRequest &req,
   // Stage 2.6 (Optional): Pass-2 SplitSigmas High-Res Refine at (final_w, final_h)
   // ---------------------------------------------------------------------------
   if (do_pass2) {
-    NvtxScope s26_nvtx("Stage2_6::MiniMaxH3DiT::Pass2Refine");
+    NvtxScope s26_nvtx("Stage2_6::DiT::Pass2Refine");
     const float ratio = std::clamp(req.upscale_refine_ratio, 0.1F, 0.9F);
     const int k0 = std::clamp(
         static_cast<int>(std::lround(req.steps * (1.0F - ratio))), 0,
@@ -707,11 +707,11 @@ T2VResult T2VRecipe::generate(const T2VRequest &req,
     emit_progress(on_progress, "refine", 0, pass2_steps, 0.0, t_total0, 0.55,
                   0, batch_size);
 
-    std::unique_ptr<models::MiniMaxH3DiT> local_dit;
-    models::MiniMaxH3DiT *dit_ptr = dit_.get();
+    std::unique_ptr<models::minimax_h3::DiT> local_dit;
+    models::minimax_h3::DiT *dit_ptr = dit_.get();
     if (dit_ptr == nullptr) {
       const auto t_load0 = Clock::now();
-      local_dit = std::make_unique<models::MiniMaxH3DiT>(
+      local_dit = std::make_unique<models::minimax_h3::DiT>(
           dev_, blas_.get(), stream_.get(), cfg_.dit_path, cfg_.loras);
       dit_ptr = local_dit.get();
       result.timings.load_dit_ms += elapsed_ms(t_load0, Clock::now());
@@ -734,12 +734,12 @@ T2VResult T2VRecipe::generate(const T2VRequest &req,
       qwen_hidden_p2_host.clear();
       qwen_hidden_p2_host.shrink_to_fit();
     }
-    models::MiniMaxH3Conditioning cond = dit_ptr->prepare_conditioning(
+    models::minimax_h3::Conditioning cond = dit_ptr->prepare_conditioning(
         blas_.get(), stream_.get(), qwen_p2.data(), eff_txt_len, lat_t,
         final_lat_h, final_lat_w, audio_t, token_tags, p2_keyframes, dit_refs,
         active_seeds[0]);
     qwen_p2.reset();
-    models::MiniMaxH3DiTWorkspace ws = dit_ptr->allocate_workspace(
+    models::minimax_h3::DiTWorkspace ws = dit_ptr->allocate_workspace(
         blas_.get(), stream_.get(), eff_txt_len, lat_t, final_lat_h,
         final_lat_w, audio_t, cond.cond_tokens);
     stream_.synchronize();
@@ -839,14 +839,14 @@ T2VResult T2VRecipe::generate(const T2VRequest &req,
   // ---------------------------------------------------------------------------
   // Stage 3: MiniMax H3 Video VAE (Sol-H3-VAE 24L INT8 or stock 36L ViT3D)
   // ---------------------------------------------------------------------------
-  std::vector<models::DecodedVideoFrames> decoded_videos(
+  std::vector<models::minimax_h3::DecodedVideoFrames> decoded_videos(
       static_cast<std::size_t>(batch_size));
   {
-    NvtxScope s3_nvtx("Stage3::MiniMaxH3VideoVAE");
+    NvtxScope s3_nvtx("Stage3::VideoVAE");
     emit_progress(on_progress, "vae_decode", 0, batch_size, 0.0, t_total0, 0.82,
                   0, batch_size);
     const auto t_load0 = Clock::now();
-    models::MiniMaxH3VideoVAE vae(dev_, stream_.get(), cfg_.video_vae_path);
+    models::minimax_h3::VideoVAE vae(dev_, stream_.get(), cfg_.video_vae_path);
     result.timings.load_video_vae_ms = elapsed_ms(t_load0, Clock::now());
 
     gpu::DeviceBuffer<float> z_vid_dev(dev_, final_video_elems);
@@ -881,11 +881,11 @@ T2VResult T2VRecipe::generate(const T2VRequest &req,
   // Stage 4: MiniMax H3 Audio VAE (BigVGAN 32 kHz Stereo, ~0.7 GB peak VRAM)
   // ---------------------------------------------------------------------------
   {
-    NvtxScope s4_nvtx("Stage4::MiniMaxH3AudioVAE");
+    NvtxScope s4_nvtx("Stage4::AudioVAE");
     emit_progress(on_progress, "audio_decode", 0, batch_size, 0.0, t_total0,
                   0.96, 0, batch_size);
     const auto t_load0 = Clock::now();
-    models::MiniMaxH3AudioVAE audio_vae(dev_, stream_.get(),
+    models::minimax_h3::AudioVAE audio_vae(dev_, stream_.get(),
                                         cfg_.audio_vae_path);
     result.timings.load_audio_vae_ms = elapsed_ms(t_load0, Clock::now());
 
@@ -899,7 +899,7 @@ T2VResult T2VRecipe::generate(const T2VRequest &req,
                           audio_elems * sizeof(float), cudaMemcpyHostToDevice,
                           stream_.get()),
           "Upload H3 audio latent for BigVGAN decode");
-      models::DecodedAudioWaveform wav =
+      models::minimax_h3::DecodedAudioWaveform wav =
           audio_vae.decode(blas_.get(), stream_.get(), z_aud_dev.data(), audio_t);
       sampled[static_cast<std::size_t>(bi)].audio_host.clear();
       sampled[static_cast<std::size_t>(bi)].audio_host.shrink_to_fit();

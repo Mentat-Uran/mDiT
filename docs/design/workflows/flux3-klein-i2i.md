@@ -1,6 +1,6 @@
 # 工作流设计：`flux3_klein/i2i`
 
-> **对应代码**：`csrc/mdit-recipes/flux3_klein/i2i.{hpp,cpp}`、`csrc/mdit-recipes/flux3_klein/bridge.{hpp,cpp}`、`csrc/mdit/models/flux3_dit.{hpp,cpp}`、`src/recipes/flux3_klein/i2i.rs`、`src/ffi/flux3_klein.rs`、`recipes/flux3_klein/`。
+> **对应代码**：`csrc/mdit-recipes/flux3_klein/i2i.{hpp,cpp}`、`csrc/mdit-recipes/flux3_klein/bridge.{hpp,cpp}`、`csrc/mdit/models/flux3/dit.{hpp,cpp}`、`src/recipes/flux3_klein/i2i.rs`、`src/ffi/flux3_klein.rs`、`recipes/flux3_klein/`。
 
 ## 1. 官方多参考图编辑管线（对标 BFL FLUX.3 / ComfyUI）
 

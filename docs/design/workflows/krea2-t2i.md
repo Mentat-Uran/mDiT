@@ -1,7 +1,7 @@
 # 工作流设计：`krea2/t2i`（Krea 2 Turbo 4K 文生图）
 
 > **Recipe ID**：`krea2/t2i`  
-> **核心代码**：[krea2_dit.hpp](../../../csrc/mdit/models/krea2_dit.hpp) · [wan_vae.hpp](../../../csrc/mdit/models/wan_vae.hpp) · [t2i.cpp](../../../csrc/mdit-recipes/krea2/t2i.cpp) · [t2i.rs](../../../src/recipes/krea2/t2i.rs) · [示例请求](../../../examples/krea2_t2i_request.example.json)
+> **核心代码**：[dit.hpp](../../../csrc/mdit/models/krea2/dit.hpp) · [vae.hpp](../../../csrc/mdit/models/wan21/vae.hpp) · [t2i.cpp](../../../csrc/mdit-recipes/krea2/t2i.cpp) · [t2i.rs](../../../src/recipes/krea2/t2i.rs) · [示例请求](../../../examples/krea2_t2i_request.example.json)
 
 ---
 

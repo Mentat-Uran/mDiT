@@ -1,10 +1,10 @@
 #pragma once
 
 #include "cuda/runtime.hpp"
-#include "models/krea2_dit.hpp"
+#include "models/krea2/dit.hpp"
 #include "models/prompt_cache.hpp"
-#include "models/qwen3vl.hpp"
-#include "models/wan_vae.hpp"
+#include "models/qwen3vl/qwen3vl.hpp"
+#include "models/wan21/vae.hpp"
 #include "models/weights_io.hpp"
 #include "types.hpp"
 
@@ -112,7 +112,7 @@ public:
   double startup_load_ms() const { return startup_load_ms_; }
   DeviceId device() const noexcept { return dev_; }
   cudaStream_t stream() const noexcept { return stream_.get(); }
-  models::Qwen3VLEncoder *resident_text_encoder() const noexcept {
+  models::qwen3vl::Encoder *resident_text_encoder() const noexcept {
     return qwen_.get();
   }
 
@@ -122,9 +122,9 @@ private:
   gpu::Stream stream_;
   gpu::CublasHandle blas_;
 
-  std::unique_ptr<models::Qwen3VLEncoder> qwen_;
-  std::unique_ptr<models::Krea2DiT> dit_;
-  std::unique_ptr<models::Wan21VAE> vae_;
+  std::unique_ptr<models::qwen3vl::Encoder> qwen_;
+  std::unique_ptr<models::krea2::DiT> dit_;
+  std::unique_ptr<models::wan21::VAE> vae_;
   models::HostPromptCache prompt_cache_;
   double startup_load_ms_ = 0.0;
 };

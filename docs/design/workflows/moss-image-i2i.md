@@ -1,6 +1,6 @@
 # 工作流设计：`moss_image/i2i`（MOSS-Image Edit & SDEdit）
 
-> 对应源码：`csrc/mdit/cuda/quant/int8_convrot.{hpp,cu}`、`csrc/mdit/cuda/dit/{common,moss}.{hpp,cu}`、`csrc/mdit/models/moss_dit.{hpp,cpp}`、`csrc/mdit/models/flux2_vae.{hpp,cpp}`、`csrc/mdit-recipes/moss_image/{t2i,i2i,bridge}.{hpp,cpp}`、`src/ffi/moss_image.rs`、`src/recipes/moss_image/i2i.rs`
+> 对应源码：`csrc/mdit/cuda/quant/int8_convrot.{hpp,cu}`、`csrc/mdit/cuda/dit_ops.{hpp,cu}`、`csrc/mdit/models/moss/{dit.{hpp,cpp},ops.{hpp,cu}}`、`csrc/mdit/models/flux2/vae.{hpp,cpp}`、`csrc/mdit-recipes/moss_image/{t2i,i2i,bridge}.{hpp,cpp}`、`src/ffi/moss_image.rs`、`src/recipes/moss_image/i2i.rs`
 
 ## 1. 管线拓扑与双模式架构
 

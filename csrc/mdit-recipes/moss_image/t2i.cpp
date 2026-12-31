@@ -176,18 +176,18 @@ T2IRecipe::T2IRecipe(DeviceId dev, T2IRecipeConfig config)
   gpu::DeviceGuard guard(dev_);
 
   if (cfg_.residency == ResidencyMode::ALL_RESIDENT) {
-    qwen_ = std::make_unique<models::Qwen35Encoder>(dev_, stream_.get(),
+    qwen_ = std::make_unique<models::qwen35::Encoder>(dev_, stream_.get(),
                                                     cfg_.qwen35_path);
-    dit_ = std::make_unique<models::MossImageDiT>(
-        dev_, stream_.get(), cfg_.dit_path, models::MossDiTConfig{},
+    dit_ = std::make_unique<models::moss::DiT>(
+        dev_, stream_.get(), cfg_.dit_path, models::moss::DiTConfig{},
         blas_.get(), cfg_.loras);
-    vae_ = std::make_unique<models::Flux2VAE>(dev_, stream_.get(),
+    vae_ = std::make_unique<models::flux2::VAE>(dev_, stream_.get(),
                                               cfg_.vae_path);
   } else if (cfg_.residency == ResidencyMode::DIT_RESIDENT) {
-    dit_ = std::make_unique<models::MossImageDiT>(
-        dev_, stream_.get(), cfg_.dit_path, models::MossDiTConfig{},
+    dit_ = std::make_unique<models::moss::DiT>(
+        dev_, stream_.get(), cfg_.dit_path, models::moss::DiTConfig{},
         blas_.get(), cfg_.loras);
-    vae_ = std::make_unique<models::Flux2VAE>(dev_, stream_.get(),
+    vae_ = std::make_unique<models::flux2::VAE>(dev_, stream_.get(),
                                               cfg_.vae_path);
   }
   startup_load_ms_ = elapsed_ms(t0, Clock::now());
@@ -254,11 +254,11 @@ T2IResult T2IRecipe::generate(const T2IRequest &req,
         !use_cfg ||
         prompt_cache_.try_fetch(neg_key, dev_, stream_.get(), qwen_neg);
     if (!pos_hit || !neg_hit) {
-      std::unique_ptr<models::Qwen35Encoder> local_qwen;
-      models::Qwen35Encoder *qwen_ptr = qwen_.get();
+      std::unique_ptr<models::qwen35::Encoder> local_qwen;
+      models::qwen35::Encoder *qwen_ptr = qwen_.get();
       if (qwen_ptr == nullptr) {
         const auto t0 = Clock::now();
-        local_qwen = std::make_unique<models::Qwen35Encoder>(
+        local_qwen = std::make_unique<models::qwen35::Encoder>(
             dev_, stream_.get(), cfg_.qwen35_path);
         timings.load_text_ms = elapsed_ms(t0, Clock::now());
         qwen_ptr = local_qwen.get();
@@ -293,23 +293,23 @@ T2IResult T2IRecipe::generate(const T2IRequest &req,
   gpu::DeviceBuffer<float> latent(dev_, batch_latent_elems);
   {
     NvtxScope nvtx("stage2_moss_dit");
-    std::unique_ptr<models::MossImageDiT> local_dit;
-    models::MossImageDiT *dit_ptr = dit_.get();
+    std::unique_ptr<models::moss::DiT> local_dit;
+    models::moss::DiT *dit_ptr = dit_.get();
     if (dit_ptr == nullptr) {
       const auto t0 = Clock::now();
-      local_dit = std::make_unique<models::MossImageDiT>(
-          dev_, stream_.get(), cfg_.dit_path, models::MossDiTConfig{},
+      local_dit = std::make_unique<models::moss::DiT>(
+          dev_, stream_.get(), cfg_.dit_path, models::moss::DiTConfig{},
           blas_.get(), cfg_.loras);
       timings.load_dit_ms = elapsed_ms(t0, Clock::now());
       dit_ptr = local_dit.get();
     }
-    check_cancel(stream_, is_cancelled, "after MossImageDiT load");
+    check_cancel(stream_, is_cancelled, "after DiT load");
 
     const auto t_prep0 = Clock::now();
     auto cond_pos = dit_ptr->prepare_conditioning(
         blas_.get(), stream_.get(), qwen_pos.data(), pos_len, lat_h, lat_w);
     qwen_pos.reset();
-    models::MossConditioning cond_neg;
+    models::moss::Conditioning cond_neg;
     if (use_cfg) {
       cond_neg = dit_ptr->prepare_conditioning(
           blas_.get(), stream_.get(), qwen_neg.data(), neg_len, lat_h, lat_w);
@@ -539,19 +539,19 @@ T2IResult T2IRecipe::generate(const T2IRequest &req,
   std::vector<std::uint8_t> first_rgb;
   {
     NvtxScope nvtx("stage3_flux2_vae");
-    std::unique_ptr<models::Flux2VAE> local_vae;
-    models::Flux2VAE *vae_ptr = vae_.get();
+    std::unique_ptr<models::flux2::VAE> local_vae;
+    models::flux2::VAE *vae_ptr = vae_.get();
     if (vae_ptr == nullptr) {
       const auto t0 = Clock::now();
-      local_vae = std::make_unique<models::Flux2VAE>(dev_, stream_.get(),
+      local_vae = std::make_unique<models::flux2::VAE>(dev_, stream_.get(),
                                                      cfg_.vae_path);
       timings.load_vae_ms = elapsed_ms(t0, Clock::now());
       vae_ptr = local_vae.get();
     }
-    check_cancel(stream_, is_cancelled, "after Flux2VAE load");
+    check_cancel(stream_, is_cancelled, "after VAE load");
     const auto t_dec0 = Clock::now();
     for (int bi = 0; bi < batch_size; ++bi) {
-      check_cancel(stream_, is_cancelled, "before Flux2VAE item decode");
+      check_cancel(stream_, is_cancelled, "before VAE item decode");
       const double frac =
           0.92 + 0.07 * (static_cast<double>(bi) /
                          static_cast<double>(batch_size));

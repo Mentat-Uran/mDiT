@@ -16,10 +16,13 @@ class LlmSessionHandle;
 #include <memory>
 #include <string>
 
-namespace mdit::models {
-class Qwen3VLEncoder;
-class Qwen35Encoder;
-} // namespace mdit::models
+namespace mdit::models::qwen3vl {
+class Encoder;
+} // namespace mdit::models::qwen3vl
+
+namespace mdit::models::qwen35 {
+class Encoder;
+} // namespace mdit::models::qwen35
 
 namespace mdit::ffi {
 
@@ -73,14 +76,14 @@ create_llm_session(std::int32_t device_id, rust::Str model_path);
 // Shared C++ helpers for recipes to reuse an already-resident text encoder
 // (or temporarily load it on demand) without duplicating FFI plumbing.
 LlmGenerateOutFfi llm_generate_qwen3vl(
-    DeviceId dev, cudaStream_t stream, models::Qwen3VLEncoder *resident,
+    DeviceId dev, cudaStream_t stream, models::qwen3vl::Encoder *resident,
     const std::string &model_path, const LlmGenerateReqFfi &req,
     const models::LlmTokenCallback &on_tok,
     const models::LlmCancelCheck &on_cancel);
 
 LlmGenerateOutFfi llm_generate_qwen35(
     DeviceId dev, cublasHandle_t blas, cudaStream_t stream,
-    models::Qwen35Encoder *resident, const std::string &model_path,
+    models::qwen35::Encoder *resident, const std::string &model_path,
     const LlmGenerateReqFfi &req, const models::LlmTokenCallback &on_tok,
     const models::LlmCancelCheck &on_cancel);
 

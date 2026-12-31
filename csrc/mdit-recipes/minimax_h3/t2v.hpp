@@ -1,12 +1,12 @@
 #pragma once
 
 #include "cuda/runtime.hpp"
-#include "models/minimax_h3_audio_vae.hpp"
-#include "models/minimax_h3_dit.hpp"
-#include "models/minimax_h3_upscaler.hpp"
-#include "models/minimax_h3_vae.hpp"
+#include "models/minimax_h3/audio_vae.hpp"
+#include "models/minimax_h3/dit.hpp"
+#include "models/minimax_h3/upscaler.hpp"
+#include "models/minimax_h3/video_vae.hpp"
 #include "models/prompt_cache.hpp"
-#include "models/qwen3vl.hpp"
+#include "models/qwen3vl/qwen3vl.hpp"
 #include "models/weights_io.hpp"
 #include "types.hpp"
 
@@ -153,7 +153,7 @@ private:
   gpu::Stream stream_;
   gpu::CublasHandle blas_;
 
-  std::unique_ptr<models::MiniMaxH3DiT> dit_;
+  std::unique_ptr<models::minimax_h3::DiT> dit_;
   models::HostPromptCache prompt_cache_;
   double startup_load_ms_ = 0.0;
 };

@@ -1,6 +1,6 @@
 # 工作流设计：`moss_image/t2i`（MOSS-Image SFT）
 
-> 对应源码：`csrc/mdit/cuda/quant/int8_convrot.{hpp,cu}`、`csrc/mdit/cuda/text/qwen35.{hpp,cu}`、`csrc/mdit/cuda/dit/{common,moss}.{hpp,cu}`、`csrc/mdit/models/qwen35.{hpp,cpp}`、`csrc/mdit/models/moss_dit.{hpp,cpp}`、`csrc/mdit-recipes/moss_image/{t2i,bridge}.{hpp,cpp}`、`src/ffi/moss_image.rs`、`src/recipes/moss_image/t2i.rs`
+> 对应源码：`csrc/mdit/cuda/quant/int8_convrot.{hpp,cu}`、`csrc/mdit/cuda/dit_ops.{hpp,cu}`、`csrc/mdit/models/qwen35/{qwen35.{hpp,cpp},ops.{hpp,cu}}`、`csrc/mdit/models/moss/{dit.{hpp,cpp},ops.{hpp,cu}}`、`csrc/mdit-recipes/moss_image/{t2i,bridge}.{hpp,cpp}`、`src/ffi/moss_image.rs`、`src/recipes/moss_image/t2i.rs`
 
 ## 1. 管线拓扑与核心特性
 
